@@ -33,6 +33,12 @@ export function twilioVoiceEnabled() {
   return flagEnabled('TWILIO_VOICE_ENABLED', false) && voiceAgentEnabled();
 }
 
+// A phone call needs a LiveKit outbound SIP trunk. Twilio itself is wired in
+// the LiveKit console; this flag is true once that trunk id is in the env.
+export function phoneCallingReady() {
+  return Boolean(String(process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID || '').trim());
+}
+
 export function voiceRecordingEnabled() {
   return flagEnabled('VOICE_RECORDING_R2_ENABLED', false) && twilioVoiceEnabled();
 }

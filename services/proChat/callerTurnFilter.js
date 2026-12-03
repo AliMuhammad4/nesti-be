@@ -7,6 +7,9 @@ const MADE_UP = [
   /\bsubscribe to (my|the|our) channel\b/i,
   /\breal estate sales call in canada\b/i,
   /سبسکرائب/,
+  /may speak english,?\s*urdu/i,
+  /write urdu in urdu script/i,
+  /spelled n e s t i/i,
 ];
 
 function words(value) {
@@ -33,4 +36,14 @@ export function isPhantomTurn(transcript, { lastRaviText = '', lastCallerText = 
   const previous = words(lastCallerText);
   if (heard.length >= 3 && previous.length && now - lastCallerAt < 6000 && heard.join(' ') === previous.join(' ')) return true;
   return false;
+}
+
+// A partial that is only the start of Ravi's own line. Three words are enough
+// to move the voice, so this is caught before that move. The finished line
+// still uses the full echo check.
+export function isEchoFragment(transcript, lastRaviText = '') {
+  const heard = words(transcript);
+  const ravi = words(lastRaviText);
+  if (heard.length < 3 || ravi.length < 3) return false;
+  return overlap(heard, ravi) >= 0.9;
 }

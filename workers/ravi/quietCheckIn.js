@@ -87,7 +87,7 @@ export function watchQuiet(c) {
       return;
     }
     logger.info('Ravi ended the call after silence', { call_id: callId });
-    const goodbye = session.tts ? goodbyeLine(c.callLanguage) : '';
+    const goodbye = session.tts ? goodbyeLine(c.callLanguage, c.femaleVoice) : '';
     if (goodbye) {
       speakAside(goodbye);
     } else {
@@ -101,7 +101,7 @@ export function watchQuiet(c) {
   function askToRepeat(quietFor) {
     if (!missedCaller(c)) return false;
     c.missedAskedAtFinals = c.heard.allFinals;
-    const line = session.tts ? missedLine(c.callLanguage) : '';
+    const line = session.tts ? missedLine(c.callLanguage, c.femaleVoice) : '';
     if (line) {
       speakAside(line);
     } else {
@@ -119,7 +119,10 @@ export function watchQuiet(c) {
   };
   function sayCheckIn() {
     if (c.closing || c.closed || c.callerEnding || c.nudged || !c.greeted) return;
-    if (session.agentState === 'speaking' || session.agentState === 'thinking') return;
+    if (session.agentState === 'speaking' || session.agentState === 'thinking') {
+      armQuiet(HEARD_GRACE_MS);
+      return;
+    }
     if (wordsStillArriving(c) || callerBusy()) {
       armQuiet(HEARD_GRACE_MS);
       return;
@@ -133,7 +136,7 @@ export function watchQuiet(c) {
       return;
     }
     c.nudged = true;
-    const line = session.tts ? quietLine(c.callLanguage, c.declines) : '';
+    const line = session.tts ? quietLine(c.callLanguage, c.declines, c.femaleVoice) : '';
     if (line) {
       speakAside(line);
     } else {

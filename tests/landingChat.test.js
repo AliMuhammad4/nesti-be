@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { deriveLeadInquirySource, sourceFilter } from '../services/admin/adminLeadService.js';
 import { applyRegister, FORMALITY_LEVELS, guideForAudience, landingBotIdentity, landingChatPlanCards, landingSettingsView, landingWelcomeCopy, PERSONALITY_PROFILES, planFacts, sanitizeLandingGuideText, sanitizeLandingRoleCustomizations, settingsPayload } from '../services/chat/nestiLanding/landingChatConfig.js';
 import { landingChatFaqGenerateSchema, landingChatPreviewSchema, landingChatSettingsSchema } from '../schemas/opsSchemas.js';
-import { asksHowNestiIsDifferent, cleanLandingReply, enabledRoleCustomization, finishLandingSpokenReply, landingBackupTone, landingFallbackReply, landingGreetingFallback, landingRoleReply, nestiLandingFlow, replyFromSavedFaq, replyFromSavedKnowledge, replyWithoutVisitorName, roleCustomizationUsesModelForDifference, savedAnswerInstruction, scoreLandingLead, shapeLandingReply, shortenLandingReply, speakToVisitor } from '../services/chat/nestiLanding/nestiLandingFlow.js';
+import { asksHowNestiIsDifferent, cleanLandingReply, enabledRoleCustomization, finishLandingSpokenReply, landingBackupTone, landingEmojisOn, landingFallbackReply, landingGreetingFallback, landingLanguageRule, landingRoleReply, nestiLandingFlow, replyFromSavedFaq, replyFromSavedKnowledge, replyWithoutVisitorName, roleCustomizationUsesModelForDifference, savedAnswerInstruction, scoreLandingLead, shapeLandingReply, shortenLandingReply, speakToVisitor } from '../services/chat/nestiLanding/nestiLandingFlow.js';
 import { shouldReuseLandingInquiry } from '../services/chat/nestiLanding/landingChatTurnService.js';
 import { agreesToWalkthrough, askedForWalkthrough, detectPain, mentionsPricing, roleFallbackQuestion } from '../services/chat/nestiLanding/landingPainPoints.js';
 import { emptyChatState, nextChatState } from '../services/chat/nestiLanding/landingChatState.js';
@@ -878,4 +878,16 @@ test('an agent preview does not inherit client or investor answers', () => {
   assert.match(prompt, /new leads/);
   assert.doesNotMatch(prompt, /How does Nesti help me buy a home|Buyer journey answer|Investor journey answer|looking at the next property/);
   assert.doesNotMatch(prompt, /This visitor is a client|This visitor is an investor/);
+});
+
+test('a welcome emoji does not turn emojis on, and Urdu stays out of the landing chat', () => {
+  assert.equal(landingEmojisOn({ use_emojis: false }, 'Welcome 😊'), false);
+  assert.equal(landingEmojisOn({ use_emojis: true }), true);
+  assert.match(landingLanguageRule({ languages: [] }), /Reply in English/);
+  assert.match(landingLanguageRule({ languages: [] }), /Do not reply in Urdu/);
+  assert.match(landingLanguageRule({ languages: ['english'], auto_detect_language: true }), /Do not reply in Urdu/);
+  const saved = sanitizeLandingRoleCustomizations({
+    client: { languages: ['english', 'Urdu ', 'اردو', 'french'] },
+  });
+  assert.deepEqual(saved.client.languages, ['english', 'french']);
 });

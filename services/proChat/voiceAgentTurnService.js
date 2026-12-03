@@ -10,6 +10,7 @@ import { voiceAgentAutocommitEnabled } from './callProviders.js';
 import { applyVoiceSuggestion } from '../admin/adminVoiceActionService.js';
 import { canReactivateVoiceCall } from './raviAgentConstants.js';
 import { fieldsForVoiceOutcome } from '../admin/adminPipelineStage.js';
+import { loadCaller } from './voiceSalesBrief.js';
 
 const ALLOWED = new Set([
   'lead.patch',
@@ -81,10 +82,8 @@ export function subscriptionPitchFacts(role) {
 async function requestVoiceReply({ call, history, spoken, fallback }) {
   try {
     const guiding = call.voice_target_type === 'sales' || call.voice_target_type === 'client';
-    const inquiry = call.voice_target_type === 'sales'
-      ? await EnterpriseInquiry.findById(call.voice_target_id).select('interest_role').lean()
-      : null;
-    const role = call.voice_target_type === 'client' ? 'client' : inquiry?.interest_role;
+    const caller = call.voice_target_type === 'sales' ? await loadCaller(call) : null;
+    const role = call.voice_target_type === 'client' ? 'client' : (caller?.role || '');
     const completion = await openai().chat.completions.create({
       model: process.env.OPENAI_VOICE_AGENT_MODEL || 'gpt-4o-mini',
       response_format: { type: 'json_object' },

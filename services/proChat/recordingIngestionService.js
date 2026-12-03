@@ -20,6 +20,52 @@ export function recordingIdempotencyKey(recordingSid) {
   return `twilio-recording:${text(recordingSid)}`;
 }
 
+export function callAudioKey(callId) {
+  return `call-audio:${text(callId)}`;
+}
+
+export function chooseCallRecording(rows) {
+  const visible = (rows || []).filter((row) => !row?.deleted_at);
+  const ready = visible.filter((row) => row.ingest_status === 'ready' && row.r2_key);
+  if (ready.length <= 1) return visible;
+  const [keep] = [...ready].sort((a, b) => (
+    (Number(b.duration_seconds) || 0) - (Number(a.duration_seconds) || 0)
+    || (Number(b.bytes) || 0) - (Number(a.bytes) || 0)
+    || new Date(b.createdAt || 0) - new Date(a.createdAt || 0)
+  ));
+  return [keep];
+}
+
+export async function keepSingleCallRecording(callId) {
+  const rows = await ProfessionalCallRecording.find({ call_id: callId, deleted_at: null }).lean();
+  const chosen = chooseCallRecording(rows);
+  const ready = rows.filter((row) => row.ingest_status === 'ready' && row.r2_key);
+  if (ready.length <= 1 && chosen.length === rows.length) return chosen;
+  const keepIds = new Set(chosen.map((row) => String(row._id)));
+  const extraIds = rows.filter((row) => !keepIds.has(String(row._id))).map((row) => row._id);
+  if (extraIds.length) {
+    await ProfessionalCallRecording.updateMany(
+      { _id: { $in: extraIds } },
+      { $set: { deleted_at: new Date() } },
+    );
+  }
+  const keep = chosen.find((row) => row.ingest_status === 'ready' && row.r2_key);
+  if (keep) {
+    await ProfessionalCall.updateOne(
+      { _id: callId },
+      {
+        $set: {
+          recording_status: 'ready',
+          recording_count: 1,
+          recording_duration_seconds_total: Math.max(0, Number(keep.duration_seconds) || 0),
+          recording_last_error: '',
+        },
+      },
+    );
+  }
+  return chosen;
+}
+
 export async function enqueueRecordingFromWebhook({ callId, body = {} }) {
   const recordingSid = text(body.RecordingSid);
   if (!recordingSid) return { ok: false, reason: 'missing_recording_sid' };
@@ -64,7 +110,18 @@ export async function storeBrowserCallRecording({
     throw new Error('Recording storage is not configured');
   }
   if (!buffer?.length) throw new Error('Empty recording');
-  const recordingSid = `browser-${callId}-${Date.now()}`;
+  const already = await ProfessionalCallRecording.findOne({
+    call_id: callId,
+    deleted_at: null,
+    ingest_status: 'ready',
+    r2_key: { $ne: '' },
+  }).select('_id').lean();
+  if (already) {
+    await keepSingleCallRecording(callId);
+    logger.info('Call already has a recording', { call_id: String(callId) });
+    return { skipped: true };
+  }
+  const recordingSid = callAudioKey(callId);
   const checksum = createHash('sha256').update(buffer).digest('hex');
   const key = buildRecordingObjectKey({
     callId: String(callId),
@@ -76,7 +133,7 @@ export async function storeBrowserCallRecording({
     mimeType,
     metadata: { checksum, recording_sid: recordingSid },
   });
-  await ProfessionalCallRecording.create({
+  const saved = await ProfessionalCallRecording.create({
     call_id: callId,
     recording_sid: recordingSid,
     codec: 'opus',
@@ -87,23 +144,25 @@ export async function storeBrowserCallRecording({
     checksum_sha256: checksum,
     bytes: buffer.length,
     ingest_status: 'ready',
-    idempotency_key: `browser-recording:${recordingSid}`,
+    idempotency_key: recordingSid,
     delete_at: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+  }).catch(async (error) => {
+    if (error?.code !== 11000) throw error;
+    await deletePrivateRecording(key).catch(() => {});
+    logger.info('Call already has a recording', { call_id: String(callId) });
+    return null;
   });
-  const readyCount = await ProfessionalCallRecording.countDocuments({
-    call_id: callId,
-    ingest_status: 'ready',
-    deleted_at: null,
-  });
+  if (!saved) return { skipped: true };
+  await keepSingleCallRecording(callId);
   await ProfessionalCall.updateOne(
     { _id: callId },
     {
       $set: {
         recording_status: 'ready',
-        recording_count: readyCount,
+        recording_count: 1,
         recording_last_error: '',
+        recording_duration_seconds_total: Math.max(0, Number(durationSeconds) || 0),
       },
-      $inc: { recording_duration_seconds_total: Math.max(0, Number(durationSeconds) || 0) },
     },
   );
   logger.info('Browser call recording stored', { call_id: String(callId), bytes: buffer.length });

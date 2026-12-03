@@ -20,7 +20,10 @@ export function createAgent(c) {
   }, turnFilter(c));
   c.agent = agent;
   agent.pace = c.filterTurns ? createReplyPace(() => c.callLanguage) : null;
-  agent.replyCue = () => (c.languageSwitched ? `Call state: the caller just changed language. ${c.languageNow()}` : '');
+  agent.replyCue = () => {
+    if (!c.languageSwitched || c.languagePrepared) return '';
+    return `Call state: the caller just changed language. ${c.languageNow()}`;
+  };
   c.pipeline = createSalesPipeline(c.role, {
     roleKnown: Boolean(pipelineRole(c.role)),
     questions: c.settings?.[`${pipelineRole(c.role)}_questions`],
@@ -63,10 +66,10 @@ export function watchRoom(c) {
   });
 }
 
-export async function greetCaller(c) {
+export async function greetCaller(c, claimed) {
   const { session, caller } = c;
   const roomName = c.ctx?.room?.name || c.call?.room_name;
-  const first = await claimRaviGreeting(roomName);
+  const first = claimed === undefined ? await claimRaviGreeting(roomName) : claimed;
   if (!first) {
     c.greeted = true;
     logger.info('Ravi skipped the greeting because this call already has one', { call_id: c.callId });

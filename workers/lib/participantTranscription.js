@@ -68,7 +68,7 @@ function createSpeechToText() {
   const prompt =
     text(process.env.CALL_TRANSCRIPTION_PROMPT) ||
     'This is a professional real-estate and business phone call. Participants speak ' +
-      'English and/or Urdu. Transcribe only the words actually spoken; do not add ' +
+      'English, Urdu, and/or Punjabi. The company name is Nesti, spelled N E S T I, not Nasty. Transcribe only the words actually spoken; do not add ' +
       'greetings, sign-offs, or phrases that were not said.';
   const sttOptions = {
     apiKey: text(process.env.OPENAI_API_KEY),

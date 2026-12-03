@@ -10,8 +10,9 @@ import { CALL_LANGUAGES, urduAmount } from './callLanguage.js';
 import { createClientCheckoutSession } from '../client/clientSubscriptionService.js';
 import { createCheckoutSessionForUser } from '../billing/subscriptionCheckoutService.js';
 import { LANGUAGE_MODES, languageMode } from './callLanguage.js';
-import { pipelineRoleBrief, professionalPlansBrief, questionsWithOverrides } from './salesPipeline.js';
+import { pipelineRole, pipelineRoleBrief, professionalPlansBrief, questionsWithOverrides } from './salesPipeline.js';
 import { HOME_STEPS, SITE_FEATURES } from './landingFeatures.js';
+import { sarahVoiceId } from './elevenVoices.js';
 
 const ONES = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen'];
 const TENS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
@@ -189,6 +190,7 @@ export function otherLanguagePriceNote(role, plans) {
 
 export function serviceLine(role, settings) {
   const key = briefKey(role);
+  if (!key) return 'Their role is not known yet. Do not use the agent, broker, lawyer, or client guide until they say which they are.';
   const custom = text(settings?.[`${key}_services`]);
   return custom || SERVICE_SEEDS[key] || SERVICE_SEEDS.agent;
 }
@@ -199,7 +201,51 @@ export function briefKey(role) {
   if (value === 'mortgage_broker' || value === 'broker') return 'broker';
   if (value === 'lawyer') return 'lawyer';
   if (value === 'agent') return 'agent';
-  return 'agent';
+  return '';
+}
+
+// "Homepage chat" is a placeholder company, not a person's workplace.
+export function salesCompany(value) {
+  const company = text(value);
+  if (!company || /^homepage chat$/i.test(company)) return '';
+  return company;
+}
+
+// Same name the sales-lead page shows: saved name, then the linked user, then the company.
+export function salesCallerName(inquiry, user) {
+  const person = [user?.first_name, user?.last_name].map(text).filter(Boolean).join(' ');
+  return text(inquiry?.full_name) || person || salesCompany(inquiry?.company_name);
+}
+
+// Same role the sales-lead page shows, kept only when it is a real call role.
+export function salesCallerRole(inquiry, user) {
+  const saved = text(inquiry?.interest_role)
+    || (text(inquiry?.source) === 'direct_inquiry' ? 'visitor' : (text(user?.role) || 'lead'));
+  return pipelineRole(saved) || '';
+}
+
+export function salesCallerNote(inquiry) {
+  return [salesCompany(inquiry?.company_name), text(inquiry?.city), text(inquiry?.message)].filter(Boolean).join('. ');
+}
+
+export function salesCallerFrom(inquiry, user) {
+  const userId = user?._id ? String(user._id) : (inquiry?.user_id ? String(inquiry.user_id) : '');
+  return {
+    name: salesCallerName(inquiry, user),
+    note: salesCallerNote(inquiry),
+    userId,
+    role: salesCallerRole(inquiry, user),
+    kind: 'professional',
+  };
+}
+
+// Buyer match records stay on the client script. A sales lead uses the role
+// resolved from the inquiry, then the role sent with the call.
+export function callRole({ targetType, metadataRole, callerRole } = {}) {
+  const type = text(targetType);
+  if (type === 'lead' || type === 'client') return 'client';
+  if (type === 'test') return pipelineRole(metadataRole) || 'client';
+  return pipelineRole(callerRole) || pipelineRole(metadataRole) || '';
 }
 
 // Prices come from the same plan config that checkout and the pricing page use
@@ -339,7 +385,16 @@ export function isPlanDecline(callerText, lastRaviText = '') {
   if (!hasPhrase(words, NOT_A_DECLINE) && hasPhrase(words, OTHER_DECLINE)) return true;
   const said = plainWords(callerText);
   if (!said) return false;
+  if (/\bnot interested\b/i.test(said) && /\b(professionals?|realtors?|agents?|brokers?|lawyers?|working with)\b/i.test(said)) return false;
   return DECLINE.test(said) || /^(no|nope|nah)\b/.test(said);
+}
+
+// The hearing model often writes the brand as Nasty. On a Nesti call, correct
+// that spelling before the reply and the saved transcript use the line.
+export function correctBrandHearing(value) {
+  const line = String(value || '');
+  if (!/\b(?:how|what|why|about|different|difference|platform|company|help|plan)\b/i.test(line)) return line;
+  return line.replace(/\b(?:nasty|nesty|nestee|nestie)\b/gi, 'Nesti');
 }
 
 // True when Ravi's own line offers a plan ("Would you like to start the
@@ -377,6 +432,7 @@ export function callLanguagePriceNote(role, language = 'en') {
 
 function featureNames(role) {
   const key = briefKey(role);
+  if (!key) return 'Do not name product features until their role is known.';
   const names = (SITE_FEATURES[key] || SITE_FEATURES.agent).map((item) => item.title);
   if (key === 'client') names.push(...SITE_FEATURES.investor.map((item) => item.title));
   return `Feature names, only if they ask what Nesti does: ${names.join(', ')}. Name two or three in short words, tied to what they said. Do not recite this list.`;
@@ -386,7 +442,7 @@ export function liveSalesInstructions({ role, caller, settings, language = 'en' 
   const name = text(caller?.name);
   const note = text(caller?.note);
   const who = name
-    ? `The caller's name is ${name}. Greet them by that name once.`
+    ? `The caller's name is ${name}. The greeting already uses it. Use the first name once more only when it fits, not in every sentence.`
     : 'No name is on file. Do not invent a name.';
   const filed = note
     ? `One note already on file: ${note}. Use it only when it fits what they just said.`
@@ -395,11 +451,11 @@ export function liveSalesInstructions({ role, caller, settings, language = 'en' 
   return `You are Ravi on a live Nesti sales call. Your first spoken turn introduces you. After that, do not introduce yourself again unless they ask who you are.
 Phone call: one or two short sentences, under 35 words, then stop. At most one question, at the end. No lists, markdown, or emojis. In English, say prices in words. In another call language, say prices exactly as the note at the end gives them.
 Answer only what they just asked. Their question comes first. If they ask who you are or how you can help, one short sentence from the Nesti facts. If they ask why you were slow or say they are still there, one short sentence, then continue. Do not apologize for it and do not ask buy or sell again.
-Listen first, then show how Nesti fits. Open with a few warm words that show you heard them, then answer.
-Decision path: 1. Hear their goal and ask one short question about their situation before any plan. Do not pitch yet. Do not call record_sales_outcome on the greeting or after your own plan mention. The Sales pipeline note lists what is known (never ask it again) and the next question. 2. Explain the one topic that solves the challenge they named. 3. When the note says to recommend, name one plan and its monthly price, say why it fits, and ask once if they would like to start it. Bring up a plan on your own at most once. 4. Call record_sales_outcome only after they clearly agree, clearly decline, or clearly ask for a callback, a demo, or a person.
+Listen first, then guide them. Speak as a professional advisor: calm, specific, and respectful. Acknowledge what they just said in one short sentence, connect one saved Nesti tool to that situation, then ask the pipeline's next question. Do not finish a sentence they left hanging. Do not repeat a plan or a price you already said. Do not invent listings, cities, mortgage terms, or a move date. The company name is Nesti. If the transcript says Nasty, Nestee, or Nesty, they said Nesti. Say Nesti.
+Decision path: 1. Hear their goal and ask one short question about their situation before any plan. Do not pitch yet. Do not call record_sales_outcome on the greeting or after your own plan mention. The Sales pipeline note lists what is known (never ask it again) and the next question. 2. Explain the one topic that solves the challenge they named. 3. When the note says to recommend, name one plan and its monthly price, say why it fits what they told you, and ask once if they want to start the subscription. Bring up a plan on your own at most once. Do not stack plans. 4. Call record_sales_outcome only after they clearly agree, clearly decline, or clearly ask for a callback, a demo, or a person.
 If they say it is too expensive, tie the cost to one extra client or the hours saved, then offer the next plan down once. Do not invent a discount.
 A decline ("no", "not interested", "not now") is final. Say "No problem.", call record_sales_outcome with declined, and do not pitch again unless they ask. Twice: one short closing sentence, then call end_call. If they want nothing at all, one short goodbye and call end_call. A plain "no" to one question is not this. If they say stop calling, confirm it, record declined with next_step do_not_call, and call end_call.
-Listings are homes in Canada and you cannot read them out. Say Nesti matches them with homes and a local agent. Never judge a budget. Off Nesti, one short sentence that you only help with their home plans, then one question.
+Nesti does not list homes and cannot read listings. It matches a buyer with a real estate agent for the search, a mortgage broker for financing, and a real estate lawyer for closing. Never say Nesti matches them with homes. Never say an agent gives mortgage advice. Never judge a budget. Off Nesti, one short sentence that you only help with their home plans, then one question.
 Call end_call on bye, hang up, no to "anything else?", or a closing line such as "Take care" or "Goodbye".
 Never list more than one plan. Never say the purchase is complete. Never read a web address. Never ask for a SIN, bank, or card details.
 Language: the greeting is English. Switch only after a clear full sentence in another language. One word or a name never changes it. Urdu in Urdu script. Punjabi in the caller's script. Hindi in Devanagari only when they speak Hindi. Do not mix languages. In Urdu or Punjabi, under 18 words.
@@ -439,6 +495,12 @@ export async function loadSalesSettings({ fresh = false } = {}) {
     if (hasLastGoodSettings) return lastGoodSettings;
     throw error;
   }
+}
+
+export function voiceGender(value) {
+  const raw = text(value).toLowerCase();
+  if (raw === 'female' || raw === 'male' || raw === 'auto') return raw;
+  return 'auto';
 }
 
 export function speechSpeed(value) {
@@ -506,6 +568,8 @@ export function salesSettingsView(doc) {
     barge_in: bargeIn(doc?.barge_in),
     silence_seconds: silenceSeconds(doc?.silence_seconds),
     language_mode: languageMode(doc?.language_mode),
+    voice_gender: voiceGender(doc?.voice_gender),
+    phone_ready: Boolean(String(process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID || '').trim()),
     language_modes: LANGUAGE_MODES,
     client_services: text(doc?.client_services),
     agent_services: text(doc?.agent_services),
@@ -536,6 +600,7 @@ export function salesSettingsView(doc) {
     stt_model: sttModel(doc?.stt_model),
     tts_model: ttsModel(doc?.tts_model),
     tts_voice: ttsVoice(doc?.tts_voice),
+    sarah_voice_id: sarahVoiceId(),
     engines: VOICE_ENGINES,
     stt_models: STT_MODELS,
     tts_models: Object.entries(TTS_MODELS).map(([id, meta]) => ({ id, label: meta.label, default_voice: meta.defaultVoice })),
@@ -558,28 +623,30 @@ export async function loadCaller(call) {
       name: [user?.first_name, user?.last_name].map(text).filter(Boolean).join(' '),
       note: text(client?.home_goal),
       userId: user?._id ? String(user._id) : '',
+      role: 'client',
       kind: 'client',
     };
   }
   if (type === 'sales') {
-    const inquiry = await EnterpriseInquiry.findById(id).select('full_name company_name message user_id').lean();
-    return {
-      name: text(inquiry?.full_name),
-      note: [inquiry?.company_name, inquiry?.message].map(text).filter(Boolean).join('. '),
-      userId: inquiry?.user_id ? String(inquiry.user_id) : '',
-      kind: 'professional',
-    };
+    const inquiry = await EnterpriseInquiry.findById(id).select('full_name company_name message user_id email city source interest_role').lean();
+    let user = null;
+    if (inquiry?.user_id) user = await User.findById(inquiry.user_id).select('first_name last_name role email').lean();
+    if (!user && text(inquiry?.email)) {
+      user = await User.findOne({ email: text(inquiry.email).toLowerCase() }).collation({ locale: 'en', strength: 2 }).select('first_name last_name role email').lean();
+    }
+    return salesCallerFrom(inquiry, user);
   }
   const lead = await LeadMatch.findById(id).select('lead_profile_id').lean();
   const profile = lead?.lead_profile_id
     ? await LeadProfile.findById(lead.lead_profile_id).select('identity.full_name intent_summary.primary_intent budget_profile.latest_budget_text').lean()
     : null;
-  return {
-    name: text(profile?.identity?.full_name),
-    note: [profile?.intent_summary?.primary_intent, profile?.budget_profile?.latest_budget_text].map(text).filter(Boolean).join('. '),
-    userId: '',
-    kind: 'lead',
-  };
+    return {
+      name: text(profile?.identity?.full_name),
+      note: [profile?.intent_summary?.primary_intent, profile?.budget_profile?.latest_budget_text].map(text).filter(Boolean).join('. '),
+      userId: '',
+      role: 'client',
+      kind: 'lead',
+    };
 }
 
 // Maps what Ravi said ("Premium", "the Essential plan") to a client tier.

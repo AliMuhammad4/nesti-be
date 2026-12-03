@@ -79,12 +79,29 @@ const UKRAINIAN_LETTERS = /[іїєґ]/i;
 
 // Punjabi words in Urdu letters (Shahmukhi) that Urdu doesn't use. Two or
 // more in a turn: the caller speaks Punjabi.
-const SHAHMUKHI_PUNJABI = new Set('تسیں تساں تہاڈا تہاڈی تہاڈے تواڈا تواڈی تواڈے ساڈا ساڈی ساڈے کتھے ایتھے اوتھے ہن نئیں نیئں چنگا چنگی چنگے دسو دسیں دسنا لبھ لبھدا لبھدی لبھدے کول سکدا سکدی سکدے سکدیاں چاہندا چاہندی چاہندے کردا کردی کردے اے ہیگا ہیگی ہیگے ویکھ ویکھو ویکھنا جاندا جاندی جاندے رہیا رہی سی گل گلاں تے نوں توں اینا کنا کیہڑا کیہڑی کیوں جی ہووے ہوندا ہوندی'.split(' ').filter((w) => !['کیوں', 'جی', 'تے', 'رہی'].includes(w)));
+const SHAHMUKHI_PUNJABI = new Set('تسیں تساں تہاڈا تہاڈی تہاڈے تواڈا تواڈی تواڈے ساڈا ساڈی ساڈے سانوں تہانوں مینوں کتھے ایتھے اوتھے ہن نئیں نیئں چنگا چنگی چنگے دسو دسیں دسنا لبھ لبھدا لبھدی لبھدے کول سکدا سکدی سکدے سکدیاں چاہندا چاہندی چاہندے کردا کردی کردے اے ہیگا ہیگی ہیگے ویکھ ویکھو ویکھنا جاندا جاندی جاندے رہیا رہی سی گل گلاں تے نوں توں اینا کنا کیہڑا کیہڑی کیوں جی ہووے ہوندا ہوندی کداں کیویں اج کل فیر ول وچ نال لئی ایہہ اوہ کدی'.split(' ').filter((w) => !['کیوں', 'جی', 'تے', 'رہی'].includes(w)));
 
-function shahmukhiPunjabi(raw) {
+export function shahmukhiHits(raw) {
   let hits = 0;
   for (const word of String(raw || '').split(/[\s،؟.!,?]+/)) if (SHAHMUKHI_PUNJABI.has(word)) hits += 1;
-  return hits >= 2;
+  return hits;
+}
+
+function shahmukhiPunjabi(raw) {
+  return shahmukhiHits(raw) >= 2;
+}
+
+function englishWordShare(transcript) {
+  const words = wordsOf(transcript);
+  if (words.length < 5) return false;
+  let english = 0;
+  let roman = 0;
+  for (const word of words) {
+    if (ROMAN_URDU.has(word)) roman += 1;
+    if (LATIN_SETS.en.has(word)) english += 1;
+  }
+  if (roman > 0) return false;
+  return english * 2 > words.length;
 }
 
 // Common short words per Latin-script language, for telling them apart.
@@ -129,6 +146,20 @@ function latinLanguage(words, raw) {
   return top >= 2 && top > second && top > scores.en ? best : '';
 }
 
+const CLOSE_LANGUAGES = new Set(['ur', 'pa', 'hi']);
+
+// The hearing model's language code fills a gap the letters leave: no guess,
+// or the only disagreement is Urdu versus Punjabi (or Hindi).
+export function hintedLanguage(transcript, detected = '') {
+  const guess = detectTurnLanguage(transcript);
+  const code = String(detected || '').toLowerCase().split('-')[0];
+  const hint = CALL_LANGUAGES[code] ? code : '';
+  if (!hint) return guess;
+  if (!guess) return hint;
+  if (guess !== hint && CLOSE_LANGUAGES.has(guess) && CLOSE_LANGUAGES.has(hint)) return hint;
+  return guess;
+}
+
 // The language one caller turn is in, or '' when it is unclear.
 export function detectTurnLanguage(transcript) {
   const raw = String(transcript || '');
@@ -166,10 +197,11 @@ function isFullTurn(transcript, code) {
 
 // The call language after this caller turn. It stays the same unless the
 // caller clearly spoke a full sentence in another language.
-export function nextCallLanguage(current, transcript, mode = 'auto') {
+export function nextCallLanguage(current, transcript, mode = 'auto', detected = '') {
   const now = CALL_LANGUAGES[current] ? current : 'en';
   if (languageMode(mode) === 'english') return 'en';
-  const heard = detectTurnLanguage(transcript);
+  let heard = hintedLanguage(transcript, detected);
+  if (now === 'pa' && shahmukhiHits(transcript) >= 1 && heard === 'ur') heard = 'pa';
   if (!heard || heard === now || !CALL_LANGUAGES[heard]) return now;
   if (!isFullTurn(transcript, heard)) return now;
   return heard;
@@ -179,38 +211,73 @@ export function nextCallLanguage(current, transcript, mode = 'auto') {
 // same speaker in Urdu script one turn and Gurmukhi or Devanagari the next.
 // Moving between them needs two full turns in a row, so the reply language
 // (and the voice's accent) doesn't flip back and forth.
-const CLOSE_LANGUAGES = new Set(['ur', 'pa', 'hi']);
+function stepLanguage(state, transcript, mode, detected) {
+  let next = nextCallLanguage(state.current, transcript, mode, detected);
+  if (next === 'hi') next = 'ur';
+  if (next === state.current) {
+    const guess = hintedLanguage(transcript, detected);
+    return { current: state.current, pending: guess === state.current ? '' : state.pending };
+  }
+  // English to another language switches on one full sentence. Once the
+  // call is in another language, leaving it takes two full sentences in a
+  // row, so a stray line (or a mis-heard one) doesn't flip the reply
+  // language and the voice back and forth.
+  // Two exceptions: one English sentence of five or more words goes back to
+  // English, and only Urdu, Punjabi and Hindi (which sound alike) need two
+  // in a row between each other.
+  const backToEnglish = next === 'en' && englishWordShare(transcript);
+  const needsTwo = next === 'en' ? !backToEnglish : CLOSE_LANGUAGES.has(state.current) && CLOSE_LANGUAGES.has(next);
+  if (state.current !== 'en' && needsTwo && state.pending !== next) {
+    return { current: state.current, pending: next };
+  }
+  return { current: next, pending: '' };
+}
+
+export function punjabiScriptOf(transcript) {
+  const raw = String(transcript || '');
+  const gurmukhi = (raw.match(/[\u0A00-\u0A7F]/g) || []).length;
+  const shahmukhi = (raw.match(/[\u0600-\u06FF\u0750-\u077F]/g) || []).length;
+  if (gurmukhi >= 2 && gurmukhi > shahmukhi) return 'gurmukhi';
+  if (shahmukhi >= 2 && shahmukhi > gurmukhi) return 'shahmukhi';
+  return '';
+}
+
+// The first script sticks. A second turn in the other script is what changes it.
+export function stepPunjabiScript(current = '', pending = '', seen = '') {
+  if (!seen) return { current, pending };
+  if (!current || seen === current) return { current: seen, pending: '' };
+  if (pending === seen) return { current: seen, pending: '' };
+  return { current, pending: seen };
+}
 
 export function createLanguageTracker(mode = 'auto', start = 'en') {
   let current = CALL_LANGUAGES[start] ? start : 'en';
   let pending = '';
+  const apply = (transcript, detected, commit) => {
+    const stepped = stepLanguage({ current, pending }, transcript, mode, detected);
+    if (commit) {
+      current = stepped.current;
+      pending = stepped.pending;
+    }
+    return stepped;
+  };
   return {
     get current() {
       return current;
     },
-    heard(transcript) {
-      let next = nextCallLanguage(current, transcript, mode);
-      if (next === 'hi') next = 'ur';
-      if (next === current) {
-        if (detectTurnLanguage(transcript) === current) pending = '';
-        return current;
-      }
-      // English to another language switches on one full sentence. Once the
-      // call is in another language, leaving it takes two full sentences in a
-      // row, so a stray line (or a mis-heard one) doesn't flip the reply
-      // language and the voice back and forth.
-      // Two exceptions: one English sentence of five or more words goes back to
-      // English, and only Urdu, Punjabi and Hindi (which sound alike) need two
-      // in a row between each other.
-      const backToEnglish = next === 'en' && wordsOf(transcript).length >= 5;
-      const needsTwo = next === 'en' ? !backToEnglish : CLOSE_LANGUAGES.has(current) && CLOSE_LANGUAGES.has(next);
-      if (current !== 'en' && needsTwo && pending !== next) {
-        pending = next;
-        return current;
-      }
-      pending = '';
-      current = next;
-      return current;
+    heard(transcript, detected = '') {
+      return apply(transcript, detected, true).current;
+    },
+    preview(transcript, detected = '') {
+      return apply(transcript, detected, false);
+    },
+    checkpoint() {
+      return { current, pending };
+    },
+    restore(snapshot) {
+      if (!snapshot) return;
+      current = snapshot.current;
+      pending = snapshot.pending;
     },
   };
 }
@@ -244,21 +311,26 @@ export function urduAmount(cents) {
 // Told to the model on every turn, so it never guesses the language itself.
 // voiceCan: which languages the call's voice can speak (the ElevenLabs
 // voice passes its own list).
-export function languageCue(code, mode = 'auto', voiceCan = () => true) {
+function scriptFor(code, female) {
+  const script = (CALL_LANGUAGES[code] || CALL_LANGUAGES.en).script;
+  if (!female || code !== 'pa') return script;
+  return script.replace('کر سکدا ہاں', 'کر سکدی ہاں').replace('ਕਰ ਸਕਦਾ ਹਾਂ', 'ਕਰ ਸਕਦੀ ਹਾਂ');
+}
+
+export function languageCue(code, mode = 'auto', voiceCan = () => true, female = false) {
   if (languageMode(mode) === 'english') return 'Reply in English only, whatever language the caller uses.';
   const lang = CALL_LANGUAGES[code] || CALL_LANGUAGES.en;
   if (code && code !== 'en' && !voiceCan(code)) {
     return `The caller speaks ${lang.name}, which this voice cannot speak. Reply in English and say briefly that you can continue in English.`;
   }
-  // Urdu and Punjabi use the slower Multilingual v2 voice: shorter replies
-  // start and finish sooner.
+  // Urdu and Punjabi use the slower dialogue voice: shorter replies start sooner.
   const short = code === 'ur' || code === 'pa' ? ' Keep it under 18 words, one or two short sentences.' : '';
-  return `Reply in ${lang.name}, written in ${lang.script}. Do not mix languages; only plan names and Nesti stay as they are.${short}`;
+  return `Reply in ${lang.name}, written in ${scriptFor(code, female)}. Do not mix languages; only plan names and Nesti stay as they are.${short}`;
 }
 
-export function callLanguageNote(code, mode = 'auto', voiceCan = undefined) {
+export function callLanguageNote(code, mode = 'auto', voiceCan = undefined, female = false) {
   const lang = CALL_LANGUAGES[code] || CALL_LANGUAGES.en;
-  return `Call state: the call language is ${lang.name}. ${languageCue(code, mode, voiceCan)}`;
+  return `Call state: the call language is ${lang.name}. ${languageCue(code, mode, voiceCan, female)}`;
 }
 
 // Hint for speech recognition: which languages to expect and how each is written.

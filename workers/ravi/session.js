@@ -9,11 +9,16 @@ import { presenceVad } from './callerPresence.js';
 import { HearingSwitch } from './hearingSwitch.js';
 import { replyLlm } from './replyLlm.js';
 
-const HEARING_MODEL = 'gpt-4o-mini-transcribe';
+export const HEARING_MODEL = 'gpt-4o-mini-transcribe';
 const ENDPOINTING_MIN_DELAY = { low: 450, medium: 350, high: 300, auto: 300 };
 const ENDPOINTING_MAX_DELAY = 550;
 
-const HEARING_HINT = 'Nesti, Ravi, realtor, mortgage broker, lawyer';
+export const HEARING_HINT = 'The company is Nesti, spelled N E S T I, not Nasty. How is Nesti different from other platforms? Speakers say Nesti, Ravi, realtor, mortgage broker, and lawyer.';
+const HEARING_AUTO_HINT = `${HEARING_HINT} The caller may speak English, Urdu, or Punjabi. Write Urdu in Urdu script and Punjabi in the script that was spoken.`;
+
+export function hearingPrompt(mode) {
+  return languageMode(mode) === 'english' ? HEARING_HINT : HEARING_AUTO_HINT;
+}
 
 function openAiHearing(mode) {
   const vad = presenceVad();
@@ -22,7 +27,7 @@ function openAiHearing(mode) {
   const shared = {
     model: HEARING_MODEL,
     useRealtime: true,
-    prompt: HEARING_HINT,
+    prompt: hearingPrompt(mode),
     noiseReductionType: 'near_field',
     ...(vad ? { vad, turnDetection: null } : {}),
   };
@@ -37,7 +42,7 @@ function anyLanguageHearing(mode = 'auto', callId = '') {
 export function callEndpointing(isTest, eagerness) {
   return isTest
     ? { mode: 'dynamic', minDelay: 300, maxDelay: 550 }
-    : { mode: 'dynamic', minDelay: ENDPOINTING_MIN_DELAY[eagerness] || 600, maxDelay: ENDPOINTING_MAX_DELAY };
+    : { mode: 'dynamic', minDelay: ENDPOINTING_MIN_DELAY[eagerness] || ENDPOINTING_MIN_DELAY.medium, maxDelay: ENDPOINTING_MAX_DELAY };
 }
 
 function pipelineVoice(engine, speed, cloneVoiceId, voiceCheck, callId, onVoiceFail, onVoiceFallback) {

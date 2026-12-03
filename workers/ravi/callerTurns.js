@@ -1,7 +1,8 @@
 import { persistSalesOutcome } from '../../services/proChat/voiceAgentTurnService.js';
-import { callerDeclinesCall, callerWantsToEnd, isClosingLine, isPlanDecline, isPlanPitch } from '../../services/proChat/voiceSalesBrief.js';
-import { isPhantomTurn } from '../../services/proChat/callerTurnFilter.js';
+import { callerDeclinesCall, callerWantsToEnd, correctBrandHearing, isClosingLine, isPlanDecline, isPlanPitch } from '../../services/proChat/voiceSalesBrief.js';
+import { isEchoFragment, isPhantomTurn } from '../../services/proChat/callerTurnFilter.js';
 import logger from '../../utils/logger.js';
+import { punjabiScriptOf, stepPunjabiScript } from '../../services/proChat/callLanguage.js';
 import { declineGoodbyeLine } from './lines.js';
 import { dropFiller, rememberLine } from './transcript.js';
 import { text } from './text.js';
@@ -22,16 +23,84 @@ function endAfterGoodbye(c, transcript) {
   return true;
 }
 
-function followLanguage(c, transcript) {
+function revertPrepared(c) {
+  if (!c.languagePrepared || !c.languageCheckpoint) return;
+  c.languages.restore?.(c.languageCheckpoint);
+  const back = c.preparedFrom;
+  c.languageCheckpoint = null;
+  c.languagePrepared = false;
+  c.preparedFrom = '';
+  c.preparedTo = '';
+  c.languageSwitched = false;
+  c.languageSwitchedAt = 0;
+  if (back && back !== c.callLanguage) {
+    c.callLanguage = back;
+    c.switchVoice?.(back);
+    c.refreshCallState?.();
+  }
+}
+
+function followLanguage(c, transcript, detected, early = false) {
   const { session, callId } = c;
-  const heard = c.languages.heard(transcript);
-  if (heard === c.callLanguage) return;
+  if (!early && c.languagePrepared && c.languageCheckpoint) {
+    const preparedTo = c.preparedTo;
+    c.languages.restore(c.languageCheckpoint);
+    c.languageCheckpoint = null;
+    const heard = c.languages.heard(transcript, detected);
+    c.languagePrepared = heard === preparedTo;
+    if (heard === c.callLanguage) return;
+    c.callLanguage = heard;
+    if (heard !== 'en') c.spokeOtherLanguage = true;
+    if (heard === 'pa') {
+      const script = stepPunjabiScript(c.punjabiScript, c.punjabiScriptPending, punjabiScriptOf(transcript));
+      c.punjabiScript = script.current;
+      c.punjabiScriptPending = script.pending;
+    }
+    c.switchVoice(heard);
+    c.instructionsStale = true;
+    c.languageSwitched = true;
+    c.languageSwitchedAt = Date.now();
+    c.refreshCallState?.();
+    session.llm?.skipHedgeOnce?.();
+    logger.info(`Ravi call language ${heard}`, { call_id: callId });
+    return;
+  }
+  if (early) {
+    c.languageCheckpoint = c.languages.checkpoint?.() || null;
+    c.preparedFrom = c.callLanguage;
+  }
+  const heard = c.languages.heard(transcript, detected);
+  if (heard === c.callLanguage) {
+    if (early) c.languageCheckpoint = null;
+    return;
+  }
   c.callLanguage = heard;
+  if (heard !== 'en') c.spokeOtherLanguage = true;
+  if (heard === 'pa') {
+    const script = stepPunjabiScript(c.punjabiScript, c.punjabiScriptPending, punjabiScriptOf(transcript));
+    c.punjabiScript = script.current;
+    c.punjabiScriptPending = script.pending;
+  }
   c.switchVoice(heard);
   c.instructionsStale = true;
   c.languageSwitched = true;
+  c.languageSwitchedAt = Date.now();
+  c.languagePrepared = early;
+  if (early) c.preparedTo = heard;
+  else c.languageCheckpoint = null;
+  if (early) c.refreshCallState?.();
   session.llm?.skipHedgeOnce?.();
   logger.info(`Ravi call language ${heard}`, { call_id: callId });
+}
+
+export function applyHeardLanguage(c, { transcript = '', detected = '', early = false, phantom = false } = {}) {
+  const echo = phantom || isPhantomTurn(transcript, c) || (early && isEchoFragment(transcript, c.lastRaviText));
+  if (echo) {
+    revertPrepared(c);
+    return c.callLanguage;
+  }
+  followLanguage(c, transcript, detected, early);
+  return c.callLanguage;
 }
 
 function noteCallerEnding(c, transcript) {
@@ -60,11 +129,22 @@ export function watchCallerTurns(c) {
   const { session, callId } = c;
   session.on('user_input_transcribed', (event) => {
     clearTimeout(c.softTimer);
+    if (event?.transcript) event.transcript = correctBrandHearing(event.transcript);
     if (!event?.isFinal) {
       if (mostlyScript(event?.transcript)) session.tts?.warmScript?.();
+      const said = text(event?.transcript);
+      if (said && (isPhantomTurn(said, c) || isEchoFragment(said, c.lastRaviText))) {
+        applyHeardLanguage(c, { transcript: event?.transcript, early: true, phantom: true });
+        return;
+      }
+      const preview = c.languages?.preview?.(event?.transcript, event?.language);
+      if (preview && preview.current !== c.callLanguage) {
+        applyHeardLanguage(c, { transcript: event.transcript, detected: event.language, early: true });
+      }
       return;
     }
-    if (isPhantomTurn(event.transcript, { lastRaviText: c.lastRaviText, lastCallerText: c.lastCallerText, lastCallerAt: c.lastCallerAt })) {
+    if (isPhantomTurn(event.transcript, c)) {
+      applyHeardLanguage(c, { transcript: event.transcript, phantom: true });
       c.phantomLines.push(text(event.transcript));
       logger.info('Ravi ignored a phantom caller line', { call_id: callId, text: text(event.transcript).slice(0, 80) });
       return;
@@ -79,7 +159,7 @@ export function watchCallerTurns(c) {
     c.nudged = false;
     c.callerTurn += 1;
     void rememberLine(callId, 'caller', event.transcript);
-    followLanguage(c, event.transcript);
+    applyHeardLanguage(c, { transcript: event.transcript, detected: event.language });
     c.pipeline?.heard(event.transcript);
     if (isPlanDecline(event.transcript, c.lastRaviText)) c.noteDecline();
     noteCallerEnding(c, event.transcript);

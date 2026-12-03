@@ -354,6 +354,7 @@ export async function handleLandingChatTurn({
   if (!text(reply)) {
     reply = applyRegister(`Tell me a little more. I am ${botName}, and I can help with the next step.`, formalityKey);
   }
+  const storedReply = showPlans ? `${reply}\n[[plans]]` : reply;
   const featureUsed = greeting || failed ? '' : (pain?.feature || '');
   const chatState = nextChatState(state, {
     pain: detected || pain,
@@ -374,7 +375,7 @@ export async function handleLandingChatTurn({
       contact,
       audience,
       spoken,
-      reply,
+      reply: storedReply,
       score: scored.leadScore,
       grade: scored.leadGrade,
       skipUser: isOpening,
@@ -390,7 +391,7 @@ export async function handleLandingChatTurn({
     status: 200,
     body: {
       success: true,
-      reply: showPlans ? `${reply}\n[[plans]]` : reply,
+      reply: storedReply,
       session_id: sid,
       lead_id: '',
     },

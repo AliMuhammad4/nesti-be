@@ -137,8 +137,18 @@ function replySentences(value) {
     .filter(Boolean);
 }
 
-export function landingEmojisOn(roleCustomization, welcome = '') {
-  return roleCustomization?.use_emojis === true || replyHasEmoji(welcome);
+export function landingEmojisOn(roleCustomization) {
+  return roleCustomization?.use_emojis === true;
+}
+
+export function landingLanguageRule(roleCustomization = {}) {
+  const source = roleCustomization || {};
+  const approved = Array.isArray(source.languages) ? source.languages.filter(Boolean) : [];
+  if (!approved.length) return 'Reply in English. Do not reply in Urdu.';
+  const follow = source.auto_detect_language
+    ? 'Detect the visitor’s language and respond in it only when it is one of these languages. Otherwise stay in English.'
+    : 'Reply only in these languages. If the visitor writes in another language, answer in the closest approved language.';
+  return `Admin-approved response languages: ${approved.join(', ')}. ${follow} Do not reply in Urdu.`;
 }
 
 export function shapeLandingReply(reply, { useEmojis = false } = {}) {
@@ -610,12 +620,7 @@ export const nestiLandingFlow = {
         customizationLines.push(`Admin-selected role conversation tones: ${selectedTones.join(' ')} Apply these as style guidance for the ${lensKey} audience, while keeping the same Nesti facts, consent requirements, and role boundaries.`);
       }
     }
-    if (roleCustomization?.languages.length) {
-      const languageRule = roleCustomization.auto_detect_language
-        ? ' Detect the visitor’s language and respond in it only when it is one of these languages. Otherwise stay in English.'
-        : ' Reply only in these languages. If the visitor writes in another language, answer in the closest approved language.';
-      customizationLines.push(`Admin-approved response languages: ${roleCustomization.languages.join(', ')}.${languageRule}`);
-    }
+    customizationLines.push(landingLanguageRule(roleCustomization));
     const responseStyle = {
       quick: 'Keep answers concise and direct.',
       conversational: 'Use a natural, conversational style.',

@@ -9,8 +9,9 @@ import { startAdminVoiceCall, startAdminVoicePreview, startAdminLiveKitVoice, st
 import { normalizeE164 } from '../proChat/voicePhone.js';
 import { createPrivateRecordingReadUrl, isPrivateRecordingsConfigured, uploadPrivateRecordingBuffer } from '../media/r2Client.js';
 import VoiceAgentSalesSetting from '../../models/VoiceAgentSalesSetting.js';
-import { allowedVoice, bargeIn, invalidateSalesSettingsCache, responseEagerness, salesSettingsView, silenceSeconds, speechSpeed, sttModel, ttsModel, ttsVoice, voiceEngine } from '../proChat/voiceSalesBrief.js';
-import { storeBrowserCallRecording } from '../proChat/recordingIngestionService.js';
+import { allowedVoice, bargeIn, invalidateSalesSettingsCache, responseEagerness, salesSettingsView, silenceSeconds, speechSpeed, sttModel, ttsModel, ttsVoice, voiceEngine, voiceGender } from '../proChat/voiceSalesBrief.js';
+import { phoneCallingReady } from '../proChat/callProviders.js';
+import { keepSingleCallRecording, storeBrowserCallRecording } from '../proChat/recordingIngestionService.js';
 import { recordAdminAudit } from './adminAuditService.js';
 import { decideVoiceSuggestion } from './adminVoiceActionService.js';
 import { testCallMinutes } from './voiceTestMinutesService.js';
@@ -39,6 +40,8 @@ function serializeCall(call) {
     voice_outcome_note: call.voice_outcome_note || '',
     voice_outcome_at: call.voice_outcome_at || null,
     minutes_status: call.minutes_status,
+    transcript_segment_count: call.transcript_segment_count || 0,
+    transcription_error_code: call.transcription_error_code || '',
     started_at: call.started_at,
     ended_at: call.ended_at,
     createdAt: call.createdAt,
@@ -129,16 +132,21 @@ export async function adminListVoiceCallsService(query, actorUser) {
   const filter = { provider: { $in: ['twilio', 'preview', 'livekit'] }, voice_target_type: targetType };
   if (query.target_id) filter.voice_target_id = String(query.target_id);
   const items = await ProfessionalCall.find(filter).sort({ createdAt: -1 }).limit(50).lean();
-  return ok({ items: items.map(serializeCall) });
+  const doubled = items.filter((call) => (call.recording_count || 0) > 1);
+  if (doubled.length) {
+    await Promise.all(doubled.map((call) => keepSingleCallRecording(call._id)));
+    const fresh = await ProfessionalCall.find({ _id: { $in: doubled.map((call) => call._id) } }).lean();
+    const byId = new Map(fresh.map((call) => [String(call._id), call]));
+    return ok({ items: items.map((call) => serializeCall(byId.get(String(call._id)) || call)), phone_ready: phoneCallingReady() });
+  }
+  return ok({ items: items.map(serializeCall), phone_ready: phoneCallingReady() });
 }
 
 export async function adminListCallRecordingsService(callId, actorUser) {
   const call = await ProfessionalCall.findById(callId).lean();
   if (!call) return fail(404, 'Voice call not found');
   if (!canRead(actorUser, call.voice_target_type)) return fail(403, 'Missing read permission');
-  const items = await ProfessionalCallRecording.find({ call_id: callId, deleted_at: null })
-    .sort({ createdAt: -1 })
-    .lean();
+  const items = await keepSingleCallRecording(callId);
   const listed = await Promise.all(items.map(async (row) => {
     const ready = row.ingest_status === 'ready' && row.r2_key;
     const url = ready
@@ -271,6 +279,7 @@ function testCallOverrides(body) {
   if (body?.speech_speed !== undefined) overrides.speech_speed = speechSpeed(body.speech_speed);
   if (body?.vad_eagerness !== undefined) overrides.vad_eagerness = responseEagerness(body.vad_eagerness);
   if (body?.barge_in !== undefined) overrides.barge_in = bargeIn(body.barge_in);
+  if (body?.voice_gender !== undefined) overrides.voice_gender = voiceGender(body.voice_gender);
   return overrides;
 }
 
@@ -302,6 +311,7 @@ export async function adminSaveSalesSettingsService(body, actorUser) {
         barge_in: bargeIn(body?.barge_in),
         silence_seconds: silenceSeconds(body?.silence_seconds),
         language_mode: languageMode(body?.language_mode),
+        voice_gender: voiceGender(body?.voice_gender),
         voice_engine: voiceEngine(body?.voice_engine),
         stt_model: sttModel(body?.stt_model),
         tts_model: ttsModel(body?.tts_model),

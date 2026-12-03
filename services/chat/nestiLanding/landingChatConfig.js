@@ -78,7 +78,7 @@ const ROLE_CUSTOMIZATION_LANGUAGES = [
   'punjabi', 'arabic',
 ];
 const REMOVED_LANDING_LANGUAGES = new Set([
-  'mandarin', 'cantonese', 'urdu', 'portuguese', 'tagalog', 'italian', 'german', 'japanese', 'vietnamese', 'other',
+  'mandarin', 'cantonese', 'urdu', 'اردو', 'portuguese', 'tagalog', 'italian', 'german', 'japanese', 'vietnamese', 'other',
 ]);
 
 const SAMPLE_VISITOR = {

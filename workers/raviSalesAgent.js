@@ -15,6 +15,7 @@ import { watchPipeline } from './ravi/pipelineSave.js';
 import { watchQuiet } from './ravi/quietCheckIn.js';
 import { watchReplies } from './ravi/replyWatchdog.js';
 import { prewarmHearing } from './ravi/session.js';
+import { claimRaviGreeting } from '../services/proChat/liveKitRoomService.js';
 import { createAgent, greetCaller, logJoined, watchRoom } from './ravi/startCall.js';
 import { isDebugOn } from './ravi/text.js';
 import { trackTurnLatency } from './ravi/turnLatency.js';
@@ -83,19 +84,22 @@ const raviSalesAgent = defineAgent({
       outputOptions: c.isTest ? { syncTranscription: false } : undefined,
     });
     watchRoom(c);
+    const greetingClaim = claimRaviGreeting(ctx.room?.name || c.call?.room_name);
     c.join?.stage('caller');
     const startedAt = Date.now();
+    let joinTimer;
     const callerAt = await Promise.race([
       ctx.waitForParticipant().then(() => Date.now()),
-      new Promise((resolve) => setTimeout(() => resolve(0), 60_000)),
+      new Promise((resolve) => { joinTimer = setTimeout(() => resolve(0), 60_000); }),
     ]);
+    clearTimeout(joinTimer);
     c.join?.done();
     if (!callerAt) {
       logger.info('Ravi ended the call, caller never joined', { call_id: c.callId });
       await c.finish('caller never joined');
       return;
     }
-    const voiceMissing = c.voiceFailed ? true : await greetCaller(c);
+    const voiceMissing = c.voiceFailed ? true : await greetCaller(c, await greetingClaim);
     logJoined(c, { startedAt, callerAt, voiceMissing });
   },
 });

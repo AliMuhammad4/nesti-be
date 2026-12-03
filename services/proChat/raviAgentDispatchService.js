@@ -38,7 +38,7 @@ export function raviDispatchIsAlive(item) {
   if (!item || !isRaviDispatch(item)) return false;
   if (Number(item?.state?.deletedAt || item?.state?.deleted_at || 0) > 0) return false;
   const jobs = item?.state?.jobs || [];
-  if (!jobs.length) return true;
+  if (!jobs.length) return false;
   return jobs.some(jobIsAlive);
 }
 
@@ -83,7 +83,7 @@ export async function dispatchRaviAgent({ roomName, callId, role, greeting, test
   const reuseExisting = async () => {
     try {
       const listed = await listRoomDispatches(client, roomName);
-      const live = existingRaviDispatch(listed, { aliveOnly: true }) || existingRaviDispatch(listed);
+      const live = existingRaviDispatch(listed, { aliveOnly: true });
       return live?.id ? { ok: true, dispatchId: text(live.id), kept: true } : null;
     } catch (error) {
       logger.warn('Ravi dispatch list failed after a timeout', { call_id: text(callId), message: error?.message });

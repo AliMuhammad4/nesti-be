@@ -4,11 +4,16 @@ import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
 import Subscription from '../../models/Subscription.js';
 import ClientSubscription from '../../models/ClientSubscription.js';
+import ChatConversation from '../../models/ChatConversation.js';
+import ChatMessage from '../../models/ChatMessage.js';
+import ProfessionalCall from '../../models/ProfessionalCall.js';
+import ProfessionalCallMinutes from '../../models/ProfessionalCallMinutes.js';
+import ProfessionalCallTranscriptSegment from '../../models/ProfessionalCallTranscriptSegment.js';
 import { fail, ok } from './adminCommon.js';
 import sendEmail from '../../utils/sendEmail.js';
 import logger from '../../utils/logger.js';
 import { formalityFor, guideForAudience, landingBotIdentity, landingChatPlanCards, loadLandingChatSettings, personalityFor } from '../chat/nestiLanding/landingChatConfig.js';
-import { EMAIL_BRAND, EMAIL_FONT, renderBrandedEmailShell } from '../email/emailTheme.js';
+import { EMAIL_BRAND, EMAIL_FONT, renderBrandedEmailShell } from '../email/emailTheme.js';
 import { supportEmail } from '../../constants/support.js';
 
 export const salesEmailDeps = { sendEmail };
@@ -249,12 +254,103 @@ async function loadLead(id) {
   return row;
 }
 
-function chatTranscript(row) {
-  return (row.transcript || [])
-    .slice(-12)
-    .map((item) => `${item.role}: ${text(item.text).split('###META###')[0]}`)
-    .filter((line) => line.trim().length > line.indexOf(':') + 1)
-    .join('\n');
+function transcriptLines(items) {
+  return (items || [])
+    .map((item) => `${item.role}: ${text(item.text || item.content).split('###META###')[0]}`)
+    .filter((line) => line.trim().length > line.indexOf(':') + 1);
+}
+
+async function conversationForLead(row) {
+  const saved = transcriptLines(row?.transcript).slice(-40).join('\n');
+  if (saved) return saved;
+  const email = text(row?.email).toLowerCase();
+  const sessionId = text(row?.session_id);
+  let convo = null;
+  if (sessionId) {
+    convo = await ChatConversation.findOne({ channel: 'landing', session_id: sessionId }).sort({ createdAt: -1 }).select('_id').lean();
+  }
+  if (!convo?._id && email) {
+    convo = await ChatConversation.findOne({ channel: 'landing', 'form_data.email': email }).sort({ createdAt: -1 }).select('_id').lean();
+  }
+  if (!convo?._id) {
+    const note = text(row?.message);
+    return note ? `user: ${note}` : '';
+  }
+  const messages = await ChatMessage.find({ conversation_id: convo._id })
+    .sort({ createdAt: 1 })
+    .limit(100)
+    .select('role content')
+    .lean();
+  const chat = transcriptLines(messages.map((item) => ({
+    role: item.role === 'assistant' ? 'assistant' : 'user',
+    text: item.content,
+  }))).slice(-40).join('\n');
+  if (chat) return chat;
+  const note = text(row?.message);
+  return note ? `user: ${note}` : '';
+}
+
+export function formatLeadMinutes(minutes) {
+  if (!minutes) return '';
+  const actions = (minutes.action_items || []).map((item) => text(item?.task)).filter(Boolean);
+  return [
+    text(minutes.summary) ? `Summary: ${text(minutes.summary)}` : '',
+    (minutes.topics || []).map(text).filter(Boolean).length ? `Topics: ${(minutes.topics || []).map(text).filter(Boolean).join('; ')}` : '',
+    (minutes.decisions || []).map(text).filter(Boolean).length ? `Decisions: ${(minutes.decisions || []).map(text).filter(Boolean).join('; ')}` : '',
+    (minutes.follow_ups || []).map(text).filter(Boolean).length ? `Follow-ups: ${(minutes.follow_ups || []).map(text).filter(Boolean).join('; ')}` : '',
+    actions.length ? `Action items: ${actions.join('; ')}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+async function minutesForLead(id) {
+  const calls = await ProfessionalCall.find({
+    voice_target_type: 'sales',
+    voice_target_id: String(id),
+  }).sort({ createdAt: -1 }).limit(8).select('_id').lean();
+  if (!calls.length) return '';
+  const minutes = await ProfessionalCallMinutes.findOne({
+    call_id: { $in: calls.map((item) => item._id) },
+    status: 'ready',
+  }).sort({ ready_at: -1, updatedAt: -1 }).lean();
+  const written = formatLeadMinutes(minutes);
+  if (!minutes?.call_id) return written;
+  const segments = await ProfessionalCallTranscriptSegment.find({
+    call_id: minutes.call_id,
+    final: true,
+  }).sort({ createdAt: 1 }).limit(30).select('speaker_name text').lean();
+  const spoken = segments.map((item) => {
+    const line = text(item.text);
+    if (!line) return '';
+    const who = /nesti voice/i.test(text(item.speaker_name)) ? 'Ravi' : 'Caller';
+    return `${who}: ${line}`;
+  }).filter(Boolean).join('\n');
+  return [written, spoken ? `What was said on the last call:\n${spoken}` : ''].filter(Boolean).join('\n\n');
+}
+
+// A nurture draft uses one source the admin picked: the chat, or the saved minutes.
+export function nurtureContext({ source = '', conversation = '', minutes = '' } = {}) {
+  const chosen = text(source).toLowerCase();
+  if (chosen === 'minutes') {
+    return text(minutes)
+      ? { ok: true, source: 'minutes', label: 'Meeting minutes', text: text(minutes) }
+      : { ok: false, message: 'No meeting minutes are ready for this lead yet.' };
+  }
+  if (chosen === 'conversation') {
+    return text(conversation)
+      ? { ok: true, source: 'conversation', label: 'Conversation', text: text(conversation) }
+      : { ok: false, message: 'No conversation is saved for this lead yet.' };
+  }
+  if (text(conversation)) return { ok: true, source: 'conversation', label: 'Conversation', text: text(conversation) };
+  if (text(minutes)) return { ok: true, source: 'minutes', label: 'Meeting minutes', text: text(minutes) };
+  return { ok: true, source: '', label: 'Lead note', text: '' };
+}
+
+export async function leadNurtureSources(row) {
+  const [conversation, minutes] = await Promise.all([
+    conversationForLead(row),
+    minutesForLead(row?._id),
+  ]);
+  return { conversation: Boolean(conversation), minutes: Boolean(minutes) };
 }
 
 async function readInsights(row, settings) {
@@ -262,7 +358,7 @@ async function readInsights(row, settings) {
   const services = guideForAudience(settings || {}, audience);
   const plans = planLines(audience);
     const fromRequest = row.source === 'direct_inquiry';
-    const chat = fromRequest ? '' : chatTranscript(row);
+    const chat = fromRequest ? '' : await conversationForLead(row);
     const requestNote = [text(row.inquiry_topic) ? `Topic: ${text(row.inquiry_topic)}` : '', text(row.city) ? `City: ${text(row.city)}` : '', text(row.country) ? `Country: ${text(row.country)}` : '', text(row.company_name) ? `Company: ${text(row.company_name)}` : ''].filter(Boolean).join('\n');
     const fallback = fallbackInsights({ audience, services, plans });
   try {
@@ -298,7 +394,7 @@ async function readInsights(row, settings) {
   }
 }
 
-async function readEmail({ row, insight, instruction = '', currentSubject = '', currentBody = '' }) {
+async function readEmail({ row, insight, instruction = '', currentSubject = '', currentBody = '', sourceLabel = 'Lead note', sourceText = '' }) {
   const audience = audienceKey(row.interest_role);
   const settings = await loadLandingChatSettings().catch(() => null);
   const services = guideForAudience(settings || {}, audience);
@@ -317,11 +413,11 @@ async function readEmail({ row, insight, instruction = '', currentSubject = '', 
       messages: [
         {
           role: 'system',
-          content: `You are ${botName} at Nesti. ${persona.directive} ${register.directive} Write the subscription email in that voice. Return only JSON with keys subject and body. Body is plain text. Open with their name and one paragraph that acknowledges their situation from the insight summary. Then one line per service, each starting with "- ", then the service name, a colon, and two sentences. For a professional, include all of these lines even when the chat mentioned only one: Chatbot, Storefront, Voice agent, Pipeline, Email marketing, and Support. The chatbot line must say they can place it on their own site or any page. The storefront line must say it is their own web page. The voice agent line must describe answering calls. The pipeline line must describe tracking each lead through follow-up. The email marketing line must describe personal campaigns. The support line must describe the support module for notes and client questions. You may add other relevant service lines after these. For a client, include matched professionals, progress tracking, budget tools, and support, and do not add those professional modules. Then a short paragraph that names the recommended plan, its price, and why it fits. Close by inviting them once to create an account and start that subscription. Never use asterisks or markdown. Do not mention a score. Do not say the purchase is complete. If a revision note is present, revise the current email to follow it, keep the same person, and still include every required service line.`,
+          content: `You are ${botName} at Nesti. ${persona.directive} ${register.directive} Write the subscription email in that voice. Return only JSON with keys subject and body. Body is plain text. When Current email is None yet, write a new email from the note and do not reuse an older pitch. Open with their name and one paragraph taken from the provided ${sourceLabel.toLowerCase()}. When that note is meeting minutes, write about the last call and what the caller asked for, using the minutes and the spoken lines. Do not invent a call, a chat, or a request that is not in that note. Then one line per service, each starting with "- ", then the service name, a colon, and two sentences. For a professional, include all of these lines even when the chat mentioned only one: Chatbot, Storefront, Voice agent, Pipeline, Email marketing, and Support. The chatbot line must say they can place it on their own site or any page. The storefront line must say it is their own web page. The voice agent line must describe answering calls. The pipeline line must describe tracking each lead through follow-up. The email marketing line must describe personal campaigns. The support line must describe the support module for notes and client questions. You may add other relevant service lines after these. For a client, include matched professionals, progress tracking, budget tools, and support, and do not add those professional modules. Then a short paragraph that names the recommended plan, its price, and why it fits. Close by inviting them once to create an account and start that subscription. Never use asterisks or markdown. Do not mention a score. Do not say the purchase is complete. If a revision note is present, revise the current email to follow it, keep the same person, and still include every required service line.`,
         },
         {
           role: 'user',
-          content: `Name: ${text(row.full_name) || 'there'}\nRole: ${audience}\nInsight summary: ${text(insight?.summary)}\nServices:\n${serviceLines || services}\nPlan fit: ${text(insight?.plan_fit)}\nNext step: ${text(insight?.next_step)}\nPlan list:\n${plans}\nConversation:\n${chatTranscript(row) || 'No chat saved.'}\nRevision note: ${text(instruction) || 'None.'}\nCurrent subject: ${text(currentSubject) || 'None.'}\nCurrent email:\n${cleanEmailBody(currentBody) || 'None yet.'}`,
+          content: `Name: ${text(row.full_name) || 'there'}\nRole: ${audience}\nInsight summary: ${text(insight?.summary)}\nServices:\n${serviceLines || services}\nPlan fit: ${text(insight?.plan_fit)}\nNext step: ${text(insight?.next_step)}\nPlan list:\n${plans}\n${sourceLabel}:\n${text(sourceText) || 'None saved.'}\nRevision note: ${text(instruction) || 'None.'}\nCurrent subject: ${text(currentSubject) || 'None.'}\nCurrent email:\n${cleanEmailBody(currentBody) || 'None yet.'}`,
         },
       ],
     });
@@ -355,12 +451,22 @@ export async function draftAdminLeadEmailService(id, input = {}) {
   if (!row.insights?.summary) {
     row.insights = { ...insight, generated_at: new Date() };
   }
+  const requested = text(input.source).toLowerCase();
+  const source = requested === 'minutes' || requested === 'conversation' ? requested : '';
+  const [conversation, minutes] = await Promise.all([
+    conversationForLead(row),
+    source === 'conversation' ? '' : minutesForLead(row._id),
+  ]);
+  const context = nurtureContext({ source, conversation, minutes });
+  if (source && !context.ok) return fail(400, context.message);
   const drafted = await readEmail({
     row,
     insight,
     instruction: text(input.instruction).slice(0, 800),
     currentSubject: text(input.subject).slice(0, 200),
     currentBody: cleanEmailBody(input.body).slice(0, 6000),
+    sourceLabel: context.label,
+    sourceText: context.ok ? context.text : '',
   });
   assignEmailDraft(row, drafted.subject, drafted.body, 'auto');
   await row.save();
@@ -415,7 +521,17 @@ export async function prepareAdminLeadFollowUp(id) {
   row.insights = { ...insight, generated_at: new Date() };
   const hasDraft = text(row.email_draft?.subject) || text(row.email_draft?.body);
   if (!hasDraft || row.email_draft?.origin === 'auto') {
-    const drafted = await readEmail({ row, insight });
+    const [conversation, minutes] = await Promise.all([
+      conversationForLead(row),
+      minutesForLead(row._id),
+    ]);
+    const context = nurtureContext({ conversation, minutes });
+    const drafted = await readEmail({
+      row,
+      insight,
+      sourceLabel: context.label,
+      sourceText: context.text,
+    });
     assignEmailDraft(row, drafted.subject, drafted.body, 'auto');
   }
   row.follow_up_pending = false;
@@ -449,15 +565,22 @@ export async function sendAdminLeadEmailService(id, body) {
   if (!to) return fail(400, 'This lead has no email address.');
   if (!subject || !message) return fail(400, 'Subject and message are required.');
   row.guide_emails = row.guide_emails || [];
-  let attempt = [...row.guide_emails].reverse().find((item) => (
-    item.status === 'sending'
-    && item.to_email === to
-    && item.subject === subject
-    && item.body === message
-    && item.idempotency_key
-  ));
-  if (!attempt) {
-    attempt = {
+  let index = -1;
+  for (let i = row.guide_emails.length - 1; i >= 0; i -= 1) {
+    const item = row.guide_emails[i];
+    if (
+      item.status === 'sending'
+      && item.to_email === to
+      && item.subject === subject
+      && item.body === message
+      && item.idempotency_key
+    ) {
+      index = i;
+      break;
+    }
+  }
+  if (index < 0) {
+    row.guide_emails.push({
       to_email: to,
       subject,
       body: message,
@@ -465,10 +588,12 @@ export async function sendAdminLeadEmailService(id, body) {
       status: 'sending',
       idempotency_key: crypto.randomUUID(),
       sent_at: new Date(),
-    };
-    row.guide_emails.push(attempt);
+    });
+    index = row.guide_emails.length - 1;
+    if (typeof row.markModified === 'function') row.markModified('guide_emails');
     await row.save();
   }
+  const stored = row.guide_emails[index];
   const result = await salesEmailDeps.sendEmail({
     email: to,
     subject,
@@ -476,15 +601,21 @@ export async function sendAdminLeadEmailService(id, body) {
     htmlMessage: emailHtml(subject, message),
     // The From inbox is not monitored; replies ("Reply to this email…") go to support.
     replyTo: supportEmail(),
-    idempotencyKey: attempt.idempotency_key,
+    idempotencyKey: stored.idempotency_key,
   });
-  attempt.status = result?.success ? 'sent' : 'failed';
+  // Write the result onto the stored row. A copied object would leave the email stuck on "sending".
+  stored.status = result?.success ? 'sent' : (result?.uncertain ? 'sending' : 'failed');
   if (result?.success) {
-    attempt.sent_at = new Date();
+    stored.sent_at = new Date();
     assignEmailDraft(row, subject, message, row.email_draft?.origin === 'manual' ? 'manual' : 'auto');
   }
+  if (typeof row.markModified === 'function') row.markModified('guide_emails');
   await row.save();
-  if (!result?.success) return fail(502, 'The email could not be sent. The attempt has been recorded.');
+  if (!result?.success) {
+    return fail(502, result?.uncertain
+      ? 'The email is still being sent. It will show in sent history when it goes out.'
+      : 'The email could not be sent. The attempt has been recorded.');
+  }
   return ok({
     sent: true,
     guide_emails: row.guide_emails.map((item) => ({

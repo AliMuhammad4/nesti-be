@@ -36,7 +36,23 @@ export function attachCallEnd(c) {
     c.voiceFailed = true;
     logger.error(`Ravi voice: ElevenLabs can't speak (${reason}); ending the call`, { call_id: callId });
     c.markCall('voice_failed');
-    c.timers.push(setTimeout(() => void c.finish('voice failed', 'voice_failed'), 1500));
+    const hangUp = () => { if (!c.closed) void c.finish('voice failed', 'voice_failed'); };
+    try {
+      if (typeof session.tts?.speakLanguage === 'function') session.tts.speakLanguage('en');
+      if (typeof session.say === 'function') {
+        session.say('Sorry, the voice stopped working. I have to end the call.');
+        const onState = (event) => {
+          if (event?.oldState === 'speaking' && event?.newState !== 'speaking') {
+            session.off?.('agent_state_changed', onState);
+            hangUp();
+          }
+        };
+        session.on?.('agent_state_changed', onState);
+      }
+    } catch {
+      // The timer still ends the call.
+    }
+    c.timers.push(setTimeout(hangUp, 6000));
   };
   c.hangUpAfterSpeech = (reason) => {
     if (c.closing || c.closed) return;

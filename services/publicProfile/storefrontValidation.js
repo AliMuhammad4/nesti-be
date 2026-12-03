@@ -58,10 +58,7 @@ const SHARED_PROOF_BLOCK_TYPES = Object.freeze([
 ]);
 
 const AGENT_SHARED_PROOF_TEMPLATE_IDS = new Set([
-  'agent-seller-expert',
-  'agent-luxury-advisor',
   'agent-first-home',
-  'agent-community-expert',
   'agent-newcomer',
 ]);
 
@@ -79,6 +76,7 @@ const BROKER_CLASSIC_BLOCK_TYPES = Object.freeze([
   'practice-snapshot',
   'mortgage-programs',
   'services',
+  'guidance',
   'role-details',
   'broker-compensation',
   'faq',
@@ -180,6 +178,55 @@ const BROKER_EMBER_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const AGENT_ATELIER_TEMPLATE_ID = 'agent-atelier';
+const AGENT_FRONT_DOOR_TEMPLATE_ID = 'agent-front-door';
+const AGENT_FRONT_DOOR_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'about',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_OPEN_PLACE_TEMPLATE_ID = 'agent-open-place';
+const AGENT_OPEN_PLACE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'cta',
+  'footer',
+]);
+const AGENT_NORTHMERE_TEMPLATE_ID = 'agent-northmere';
+const AGENT_NORTHMERE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_ATELIER_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'role-details',
+  'about',
+  'featured-listings',
+  'expertise',
+  'guidance',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
 const AGENT_REALEST_PRIME_TEMPLATE_ID = 'agent-realest-prime';
 const AGENT_REALEST_PRIME_BLOCK_TYPES = Object.freeze([
   'hero',
@@ -206,7 +253,9 @@ const AGENT_REALEST_PATH_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
-const MAX_CONTENT_DEPTH = 4;
+// 5 allows case/item collections with a nested specs/meta object of string fields
+// (e.g. agent-atelier testimonials cases[].specs[].{label,value}).
+const MAX_CONTENT_DEPTH = 5;
 // Heroes and specialty sections accumulate dual CTAs, design versions, slides,
 // proof fields, and migration leftovers. 30 was rejecting newer templates.
 const MAX_CONTENT_KEYS = 60;
@@ -217,6 +266,8 @@ const COLOR_VALUE_PATTERN = /^#[0-9A-Fa-f]{6}$/;
 const EMPTY_SURFACE_COLORS = new Set(['transparent', 'none', 'inherit', 'initial']);
 const SAFE_BLOCK_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const URL_KEY_PATTERN = /(?:url|uri|href|link|image|logo|target)$/i;
+// Legacy atelier CTA labels were authored under *link keys; keep them as plain text.
+const PLAIN_TEXT_LINK_KEYS = new Set(['rail_end_link', 'kit_link']);
 const MEDIA_URL_KEY_PATTERN = /(?:image|logo|photo|avatar|cover)(?:[_-]?(?:url|uri|href|link))?$/i;
 const COLOR_KEY_PATTERN = /(?:color|colour|background)$/i;
 const CSS_VAR_HEX_FALLBACK_PATTERN = /^var\(\s*--[a-zA-Z0-9_-]+\s*,\s*(#[0-9A-Fa-f]{3,8})\s*\)$/;
@@ -284,7 +335,7 @@ function sanitizeStorefrontContent(value, depth = 0, key = '') {
     if (value.length > (URL_KEY_PATTERN.test(key) ? MAX_URL_LENGTH : MAX_CONTENT_TEXT_LENGTH)) {
       return { value, error: 'contains text that is too long' };
     }
-    if (URL_KEY_PATTERN.test(key) && value) {
+    if (URL_KEY_PATTERN.test(key) && value && !PLAIN_TEXT_LINK_KEYS.has(key)) {
       if (!MEDIA_URL_KEY_PATTERN.test(key) && isSafeNavigationValue(value)) {
         return { value, error: null };
       }
@@ -675,6 +726,30 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === AGENT_REALEST_PATH_TEMPLATE_ID
   ) {
     return [...AGENT_REALEST_PATH_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_ATELIER_TEMPLATE_ID
+  ) {
+    return [...AGENT_ATELIER_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_FRONT_DOOR_TEMPLATE_ID
+  ) {
+    return [...AGENT_FRONT_DOOR_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_OPEN_PLACE_TEMPLATE_ID
+  ) {
+    return [...AGENT_OPEN_PLACE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_NORTHMERE_TEMPLATE_ID
+  ) {
+    return [...AGENT_NORTHMERE_BLOCK_TYPES];
   }
   return [
     ...SHARED_BLOCK_TYPES,

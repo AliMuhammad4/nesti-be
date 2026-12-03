@@ -1,18 +1,32 @@
+/**
+ * Five-tier ladder (Free → Basic → Standard → Premium → Elite).
+ * Stripe template amounts stay $0 / $25 / $75 / $99.
+ * Nesti plans include storefront tiers additively (see PLAN_INCLUDED_STOREFRONT_TIER_MAX).
+ * Elite stays à-la-carte at $99 — never plan-included.
+ */
+export const STOREFRONT_TIER_ORDER = Object.freeze({
+  free: 0,
+  basic: 1,
+  standard: 2,
+  premium: 3,
+  elite: 4,
+});
+
+/** Highest storefront template tier unlocked by each Nesti plan_key. */
+export const PLAN_INCLUDED_STOREFRONT_TIER_MAX = Object.freeze({
+  basic: 'free',
+  standard: 'standard',
+  enterprise: 'premium',
+});
+
 export const STOREFRONT_TEMPLATE_TIERS = {
-  'agent-investor': {
-    template_id: 'agent-investor',
-    name: 'Investor Specialist',
+  'agent-newcomer': {
+    template_id: 'agent-newcomer',
+    name: 'Newcomer Home Guide',
     tier: 'free',
+    flagship: true,
+    ladder_label: 'Newcomer Welcome',
     amount: 0,
-    currency: 'usd',
-    interval: 'month',
-    professional_type: 'agent',
-  },
-  'agent-classic': {
-    template_id: 'agent-classic',
-    name: 'Realtor Classic',
-    tier: 'basic',
-    amount: 2500,
     currency: 'usd',
     interval: 'month',
     professional_type: 'agent',
@@ -21,42 +35,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'agent-first-home',
     name: 'First Home Specialist',
     tier: 'standard',
-    amount: 7500,
-    currency: 'usd',
-    interval: 'month',
-    professional_type: 'agent',
-  },
-  'agent-community-expert': {
-    template_id: 'agent-community-expert',
-    name: 'Community Expert',
-    tier: 'standard',
-    amount: 7500,
-    currency: 'usd',
-    interval: 'month',
-    professional_type: 'agent',
-  },
-  'agent-luxury-advisor': {
-    template_id: 'agent-luxury-advisor',
-    name: 'Luxury Advisor',
-    tier: 'premium',
-    amount: 9900,
-    currency: 'usd',
-    interval: 'month',
-    professional_type: 'agent',
-  },
-  'agent-seller-expert': {
-    template_id: 'agent-seller-expert',
-    name: 'Seller Expert',
-    tier: 'premium',
-    amount: 9900,
-    currency: 'usd',
-    interval: 'month',
-    professional_type: 'agent',
-  },
-  'agent-newcomer': {
-    template_id: 'agent-newcomer',
-    name: 'Newcomer Home Guide',
-    tier: 'standard',
+    flagship: true,
+    ladder_label: 'Lead Generation',
     amount: 7500,
     currency: 'usd',
     interval: 'month',
@@ -74,7 +54,7 @@ export const STOREFRONT_TEMPLATE_TIERS = {
   'agent-premium-estate': {
     template_id: 'agent-premium-estate',
     name: 'Premium Estate',
-    tier: 'premium',
+    tier: 'elite',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
@@ -84,6 +64,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'agent-neighborhood',
     name: 'Neighborhood',
     tier: 'premium',
+    flagship: true,
+    ladder_label: 'Smart Property Experience',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
@@ -92,7 +74,7 @@ export const STOREFRONT_TEMPLATE_TIERS = {
   'agent-realest-prime': {
     template_id: 'agent-realest-prime',
     name: 'Realest Prime',
-    tier: 'premium',
+    tier: 'elite',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
@@ -116,27 +98,27 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     interval: 'month',
     professional_type: 'agent',
   },
-  'agent-consultant': {
-    template_id: 'agent-consultant',
-    name: 'Modern Property Consultant',
+  'agent-front-door': {
+    template_id: 'agent-front-door',
+    name: 'Front Door',
     tier: 'premium',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
     professional_type: 'agent',
   },
-  'agent-brokerage-luxury': {
-    template_id: 'agent-brokerage-luxury',
-    name: 'Luxury Real Estate Brokerage',
+  'agent-open-place': {
+    template_id: 'agent-open-place',
+    name: 'Open Place',
     tier: 'premium',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
     professional_type: 'agent',
   },
-  'agent-brokerage-modern': {
-    template_id: 'agent-brokerage-modern',
-    name: 'Modern Real Estate Agency',
+  'agent-northmere': {
+    template_id: 'agent-northmere',
+    name: 'Northmere',
     tier: 'premium',
     amount: 9900,
     currency: 'usd',
@@ -147,6 +129,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'mortgage_broker-renewal',
     name: 'Renewal and Refinance',
     tier: 'free',
+    flagship: true,
+    ladder_label: 'Professional Profile',
     amount: 0,
     currency: 'usd',
     interval: 'month',
@@ -156,6 +140,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'mortgage_broker-classic',
     name: 'Mortgage Lead Storefront',
     tier: 'basic',
+    flagship: true,
+    ladder_label: 'Mortgage Advisor',
     amount: 2500,
     currency: 'usd',
     interval: 'month',
@@ -173,7 +159,9 @@ export const STOREFRONT_TEMPLATE_TIERS = {
   'mortgage_broker-commercial': {
     template_id: 'mortgage_broker-commercial',
     name: 'Commercial Financing',
-    tier: 'premium',
+    tier: 'elite',
+    flagship: true,
+    ladder_label: 'Investor Wealth Studio',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
@@ -182,7 +170,9 @@ export const STOREFRONT_TEMPLATE_TIERS = {
   'mortgage_broker-investor': {
     template_id: 'mortgage_broker-investor',
     name: 'Investor Financing',
-    tier: 'standard',
+    tier: 'premium',
+    flagship: true,
+    ladder_label: 'Mortgage Intelligence',
     amount: 7500,
     currency: 'usd',
     interval: 'month',
@@ -201,6 +191,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'mortgage_broker-clarity',
     name: 'Clarity Mortgage Landing',
     tier: 'standard',
+    flagship: true,
+    ladder_label: 'Mortgage Calculator Hub',
     amount: 7500,
     currency: 'usd',
     interval: 'month',
@@ -246,6 +238,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'lawyer-newcomer',
     name: 'Newcomer Counsel',
     tier: 'free',
+    flagship: true,
+    ladder_label: 'Professional Profile',
     amount: 0,
     currency: 'usd',
     interval: 'month',
@@ -255,6 +249,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'lawyer-investor',
     name: 'Investor Counsel',
     tier: 'basic',
+    flagship: true,
+    ladder_label: 'Modern Legal Practice',
     amount: 2500,
     currency: 'usd',
     interval: 'month',
@@ -264,6 +260,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'lawyer-classic',
     name: 'Real Estate Counsel',
     tier: 'standard',
+    flagship: true,
+    ladder_label: 'Closing Experience',
     amount: 7500,
     currency: 'usd',
     interval: 'month',
@@ -281,7 +279,7 @@ export const STOREFRONT_TEMPLATE_TIERS = {
   'lawyer-commercial': {
     template_id: 'lawyer-commercial',
     name: 'Commercial Real Estate Lawyer',
-    tier: 'premium',
+    tier: 'elite',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
@@ -299,7 +297,9 @@ export const STOREFRONT_TEMPLATE_TIERS = {
   'lawyer-chambers': {
     template_id: 'lawyer-chambers',
     name: 'Premium Law Firm',
-    tier: 'premium',
+    tier: 'elite',
+    flagship: true,
+    ladder_label: 'Premier Legal Experience',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
@@ -309,6 +309,8 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     template_id: 'lawyer-counsel',
     name: 'Modern Legal Consultant',
     tier: 'premium',
+    flagship: true,
+    ladder_label: 'Smart Legal Intake',
     amount: 9900,
     currency: 'usd',
     interval: 'month',
@@ -338,6 +340,14 @@ export function isStorefrontTemplateFree(templateId) {
   return FREE_TEMPLATE_IDS.has(normalizeTemplateId(templateId));
 }
 
+export function isStorefrontTemplateFlagship(templateId) {
+  return Boolean(getStorefrontTemplateTier(templateId)?.flagship);
+}
+
+export function listStorefrontFlagshipTemplates() {
+  return listStorefrontTemplateTiers().filter((template) => template.flagship);
+}
+
 export function storefrontTemplateSupportsProfile(template, profile) {
   return Boolean(
     template
@@ -351,6 +361,33 @@ export function displayAmountForTemplate(template) {
   return `$${Math.round(template.amount / 100)}/mo`;
 }
 
+export function storefrontTierRank(tier) {
+  const key = String(tier || '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(STOREFRONT_TIER_ORDER, key)
+    ? STOREFRONT_TIER_ORDER[key]
+    : 99;
+}
+
+export function maxStorefrontTierForPlan(planKey) {
+  const key = String(planKey || '').trim().toLowerCase();
+  return PLAN_INCLUDED_STOREFRONT_TIER_MAX[key] || 'free';
+}
+
+export function planIncludesStorefrontTemplateTier(planKey, templateTier) {
+  return storefrontTierRank(templateTier) <= storefrontTierRank(maxStorefrontTierForPlan(planKey));
+}
+
+export function planLabelForStorefrontInclusion(planKey) {
+  const key = String(planKey || '').trim().toLowerCase();
+  if (key === 'enterprise') return 'Enterprise';
+  if (key === 'standard') return 'Standard';
+  if (key === 'basic') return 'Basic';
+  return '';
+}
+
 export function lockedTemplateMessage(template) {
-  return `${template.name} is a ${template.tier} template. Subscribe for ${template.amount / 100} USD/month before publishing.`;
+  if (String(template?.tier || '').toLowerCase() === 'elite') {
+    return `${template.name} is an Elite template. Subscribe for ${template.amount / 100} USD/month before publishing. Elite is not included in Nesti plans.`;
+  }
+  return `${template.name} is a ${template.tier} template. Subscribe for ${template.amount / 100} USD/month before publishing, or upgrade your Nesti plan if this tier is included.`;
 }

@@ -6,7 +6,7 @@ import { normalizeSuggestions } from '../services/proChat/voiceAgentTurnService.
 import { chooseCallRecording, recordingIdempotencyKey } from '../services/proChat/recordingIngestionService.js';
 import { buildRecordingObjectKey } from '../services/media/r2Client.js';
 import { flagEnabled, voiceAgentAutocommitEnabled } from '../services/proChat/callProviders.js';
-import { mapTwilioStatus, buildVoiceTwiml, placePhoneCall, shouldAdvanceCallStatus, startAdminVoiceCall, terminalVoiceUpdate } from '../services/proChat/twilioVoiceService.js';
+import { mapTwilioStatus, buildVoiceTwiml, confirmTwilioTrunk, explainPhoneFailure, placePhoneCall, shouldAdvanceCallStatus, startAdminVoiceCall, terminalVoiceUpdate } from '../services/proChat/twilioVoiceService.js';
 import { normalizeE164, pickSalesPhone } from '../services/proChat/voicePhone.js';
 import { subscriptionPitchFacts, raviSalesInstructions } from '../services/proChat/voiceAgentTurnService.js';
 import { callRole, composeGuide, correctBrandHearing, isPlanDecline, liveSalesInstructions, parseGuide, salesCallerName, salesCallerRole, SERVICE_SEEDS, serviceLine, speakAmount } from '../services/proChat/voiceSalesBrief.js';
@@ -453,10 +453,91 @@ test('a phone call uses Ravi once the trunk is set, and says so before that', as
     },
   });
   assert.equal(placed.ok, true);
+  await placed.dialing;
   assert.equal(dialed.job.roomName, 'phone:room');
   assert.equal(dialed.sip.trunk, 'trunk-1');
   assert.equal(dialed.sip.number, '+15551212');
   assert.equal(dialed.sip.room, 'phone:room');
   if (previous === undefined) delete process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID;
   else process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID = previous;
+  assert.match(explainPhoneFailure({ message: 'quota exceeded for the free plan', status: 429 }), /plan limit/);
+  assert.match(explainPhoneFailure({ message: 'busy', sipStatusCode: 486, sipStatus: 'Busy Here' }), /Number busy.*SIP 486/);
+  assert.match(explainPhoneFailure({ message: 'The operation was aborted due to timeout', code: 23, name: 'TimeoutError' }), /Couldn't reach LiveKit/);
+  assert.doesNotMatch(explainPhoneFailure({ message: 'The operation was aborted due to timeout', code: 23, name: 'TimeoutError' }), /code 23|aborted/);
+});
+
+test('phone leg failure explains why the phone never connected', async () => {
+  const { phoneFailureReason, isPhoneRoom } = await import('../workers/ravi/phoneCall.js');
+  assert.match(phoneFailureReason({ disconnectReason: 13, attributes: { 'sip.callStatus': 'hangup', 'sip.phoneNumber': '+15550000000' } }), /SIP trunk refused.*sip\.callStatus=hangup/);
+  assert.doesNotMatch(phoneFailureReason({ disconnectReason: 13, attributes: { 'sip.phoneNumber': '+15550000000' } }), /5550000000/);
+  assert.match(phoneFailureReason({ disconnectReason: 11 }), /not answered/);
+  assert.equal(isPhoneRoom({ isTest: true, ctx: { room: { name: 'phone:test:1:x' } } }), false);
+  assert.equal(isPhoneRoom({ isTest: false, ctx: { room: { name: 'phone:sales_lead:1:x' } } }), true);
+  assert.equal(isPhoneRoom({ isTest: false, ctx: { room: { name: 'call:1' } } }), false);
+});
+
+test('twilio trial errors are printed from the error log', async () => {
+  const { formatTwilioAlert, recentTwilioErrors } = await import('../services/proChat/twilioErrorLog.js');
+  const line = formatTwilioAlert({
+    error_code: '32100',
+    alert_text: 'SIP: Trial accounts can only call verified caller IDs +15550001111',
+  });
+  assert.match(line, /Code: 32100/);
+  assert.match(line, /verified caller IDs/);
+  const { callFailureMessage, uniqueTwilioLines } = await import('../services/proChat/twilioErrorLog.js');
+  assert.equal(callFailureMessage(line), 'Twilio 32100. Trial accounts can only call verified caller IDs. Verify the number in the Twilio console, or upgrade the account.');
+  assert.deepEqual(uniqueTwilioLines([line, line, line]), [line]);
+  assert.doesNotMatch(line, /15550001111/);
+  const previousSid = process.env.TWILIO_ACCOUNT_SID;
+  const previousToken = process.env.TWILIO_AUTH_TOKEN;
+  process.env.TWILIO_ACCOUNT_SID = 'ACtest';
+  process.env.TWILIO_AUTH_TOKEN = 'token-secret';
+  const seen = new Set();
+  const fetched = await recentTwilioErrors({
+    since: Date.parse('2026-12-03T14:20:00Z'),
+    seen,
+    fetchImpl: async (url, options) => {
+      assert.match(String(url), /monitor\.twilio\.com\/v1\/Alerts/);
+      assert.match(options.headers.Authorization, /^Basic /);
+      assert.doesNotMatch(JSON.stringify(options), /token-secret/);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          alerts: [
+            { sid: 'NO1', error_code: '32100', alert_text: 'Trial', date_created: '2026-12-03T14:21:00Z' },
+            { sid: 'NO1', error_code: '32100', alert_text: 'Trial', date_created: '2026-12-03T14:21:00Z' },
+            { sid: 'NO0', error_code: '99999', alert_text: 'old', date_created: '2026-12-01T00:00:00Z' },
+          ],
+        }),
+      };
+    },
+  });
+  assert.deepEqual(fetched.lines, [formatTwilioAlert({ error_code: '32100' })]);
+  if (previousSid === undefined) delete process.env.TWILIO_ACCOUNT_SID;
+  else process.env.TWILIO_ACCOUNT_SID = previousSid;
+  if (previousToken === undefined) delete process.env.TWILIO_AUTH_TOKEN;
+  else process.env.TWILIO_AUTH_TOKEN = previousToken;
+});
+
+test('startup check confirms the livekit trunk points at twilio', async () => {
+  const sip = {
+    listSipOutboundTrunk: async () => [{
+      sipTrunkId: 'ST_test',
+      name: 'nesti-livekit',
+      address: 'nesti.pstn.twilio.com',
+      authUsername: 'livekit',
+      authPassword: 'secret-value',
+      numbers: ['+15550001111'],
+    }],
+  };
+  const line = await confirmTwilioTrunk({ sip, trunkId: 'ST_test' });
+  assert.equal(line, 'LiveKit SIP connected. Trunk: nesti-livekit. Provider: Twilio. Address: nesti.pstn.twilio.com. Authentication: saved. Numbers: 1');
+  assert.doesNotMatch(line, /secret-value|15550001111/);
+  const missing = await confirmTwilioTrunk({
+    sip: { listSipOutboundTrunk: async () => [] },
+    trunkId: 'ST_missing',
+  });
+  assert.equal(missing, 'LiveKit SIP not connected. Trunk: not found');
+  assert.equal(await confirmTwilioTrunk({ sip, trunkId: '' }), 'LiveKit SIP not connected. Trunk: missing');
 });

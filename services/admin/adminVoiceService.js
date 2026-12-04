@@ -11,6 +11,7 @@ import { createPrivateRecordingReadUrl, isPrivateRecordingsConfigured, uploadPri
 import VoiceAgentSalesSetting from '../../models/VoiceAgentSalesSetting.js';
 import { allowedVoice, bargeIn, invalidateSalesSettingsCache, responseEagerness, salesSettingsView, silenceSeconds, speechSpeed, sttModel, ttsModel, ttsVoice, voiceEngine, voiceGender } from '../proChat/voiceSalesBrief.js';
 import { phoneCallingReady } from '../proChat/callProviders.js';
+import { cachedTwilioErrors, callFailureMessage } from '../proChat/twilioErrorLog.js';
 import { keepSingleCallRecording, storeBrowserCallRecording } from '../proChat/recordingIngestionService.js';
 import { recordAdminAudit } from './adminAuditService.js';
 import { decideVoiceSuggestion } from './adminVoiceActionService.js';
@@ -25,6 +26,7 @@ function serializeCall(call) {
   return {
     id: String(call._id),
     provider: call.provider,
+    room_name: call.room_name || '',
     status: call.status,
     target_type: call.voice_target_type,
     target_id: call.voice_target_id,
@@ -126,12 +128,63 @@ export async function adminStopVoiceCallService(callId, actorUser) {
   return stopAdminVoiceCall({ actorUser, callId });
 }
 
+function phoneCallNeedsReason(call) {
+  if (String(call?.transcription_error_message || '').trim()) return false;
+  if (!String(call?.room_name || '').startsWith('phone:')) return false;
+  if ((call.transcript_segment_count || 0) > 0 || call.minutes_status === 'ready') return false;
+  const age = Date.now() - new Date(call.createdAt).getTime();
+  if (age > 24 * 60 * 60 * 1000) return false;
+  if (call.status === 'active') return false;
+  if (['connecting', 'ringing'].includes(call.status) && age < 15_000) return false;
+  return ['ended', 'failed', 'connecting', 'ringing'].includes(call.status);
+}
+
+function nearestTwilioError(call, alerts) {
+  const at = new Date(call.createdAt).getTime();
+  let best = null;
+  let gap = 2 * 60 * 1000;
+  for (const alert of alerts) {
+    if (!alert?.at || alert.at < at - 5_000) continue;
+    const diff = alert.at - at;
+    if (diff >= 0 && diff < gap) {
+      gap = diff;
+      best = alert;
+    }
+  }
+  return best;
+}
+
+async function fillPhoneFailures(items) {
+  const waiting = items.filter(phoneCallNeedsReason);
+  if (!waiting.length) return;
+  const oldest = Math.min(...waiting.map((call) => new Date(call.createdAt).getTime()));
+  const result = await cachedTwilioErrors({ since: oldest - 60_000 }).catch(() => ({ items: [] }));
+  const alerts = result.items || [];
+  if (!alerts.length) return;
+  await Promise.all(waiting.map(async (call) => {
+    const alert = nearestTwilioError(call, alerts);
+    if (!alert) return;
+    const message = callFailureMessage(alert.line).slice(0, 500);
+    const stuck = ['connecting', 'ringing'].includes(call.status);
+    const update = {
+      transcription_error_message: message,
+      ...(stuck ? { status: 'ended', ended_at: new Date(), active_thread_key: null, minutes_status: 'not_ready' } : {}),
+    };
+    await ProfessionalCall.updateOne(
+      { _id: call._id, transcription_error_message: { $in: ['', null] } },
+      { $set: update },
+    );
+    Object.assign(call, update);
+  }));
+}
+
 export async function adminListVoiceCallsService(query, actorUser) {
   const targetType = query.target_type === 'client' || query.target_type === 'sales' ? query.target_type : 'lead';
   if (!canRead(actorUser, targetType)) return fail(403, 'Missing read permission');
   const filter = { provider: { $in: ['twilio', 'preview', 'livekit'] }, voice_target_type: targetType };
   if (query.target_id) filter.voice_target_id = String(query.target_id);
   const items = await ProfessionalCall.find(filter).sort({ createdAt: -1 }).limit(50).lean();
+  void fillPhoneFailures(items).catch(() => {});
   const doubled = items.filter((call) => (call.recording_count || 0) > 1);
   if (doubled.length) {
     await Promise.all(doubled.map((call) => keepSingleCallRecording(call._id)));

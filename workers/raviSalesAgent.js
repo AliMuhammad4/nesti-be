@@ -10,6 +10,7 @@ import { watchCallerTurns, watchRaviLines } from './ravi/callerTurns.js';
 import { keepRecording, watchCallLifecycle, watchClosing, watchReplyFailures } from './ravi/callLifecycle.js';
 import { createCallTools } from './ravi/callTools.js';
 import { connectMongo, markMongoPrewarm } from './ravi/mongo.js';
+import { isPhoneRoom, watchPhoneCall } from './ravi/phoneCall.js';
 import { prepareCall } from './ravi/prepareCall.js';
 import { watchPipeline } from './ravi/pipelineSave.js';
 import { watchQuiet } from './ravi/quietCheckIn.js';
@@ -76,6 +77,7 @@ const raviSalesAgent = defineAgent({
     watchPipeline(c);
     const recordAudio = keepRecording(c);
     const agent = createAgent(c);
+    const phoneAnswer = isPhoneRoom(c) ? watchPhoneCall(c) : null;
     c.join?.stage('session start');
     await session.start({
       agent,
@@ -88,7 +90,7 @@ const raviSalesAgent = defineAgent({
     c.join?.stage('caller');
     const startedAt = Date.now();
     let joinTimer;
-    const callerAt = await Promise.race([
+    let callerAt = await Promise.race([
       ctx.waitForParticipant().then(() => Date.now()),
       new Promise((resolve) => { joinTimer = setTimeout(() => resolve(0), 60_000); }),
     ]);
@@ -98,6 +100,15 @@ const raviSalesAgent = defineAgent({
       logger.info('Ravi ended the call, caller never joined', { call_id: c.callId });
       await c.finish('caller never joined');
       return;
+    }
+    if (phoneAnswer) {
+      if ((await phoneAnswer) !== 'answered') {
+        await c.finish('phone was not answered');
+        return;
+      }
+      callerAt = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (c.closed) return;
     }
     const voiceMissing = c.voiceFailed ? true : await greetCaller(c, await greetingClaim);
     logJoined(c, { startedAt, callerAt, voiceMissing });

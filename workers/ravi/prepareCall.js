@@ -196,6 +196,7 @@ export async function prepareCall(ctx) {
     engine: tuned,
     voiceCheck,
     callId,
+    phone: /^phone:/.test(text(ctx.job?.room?.name)),
   });
   const mode = languageMode(tuned.language_mode);
   prewarmSession(session, { urdu: mode !== 'english' });

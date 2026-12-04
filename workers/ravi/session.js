@@ -72,7 +72,7 @@ function withHearing(session) {
   return session;
 }
 
-function pipelineSession({ engine, interrupt, awaySeconds, speed, cloneVoiceId, voiceCheck, callId, onVoiceFail, onVoiceFallback, endpointing }) {
+function pipelineSession({ engine, interrupt, awaySeconds, speed, cloneVoiceId, voiceCheck, callId, onVoiceFail, onVoiceFallback, endpointing, phone }) {
   return withHearing(new voice.AgentSession({
     stt: anyLanguageHearing(engine.language_mode, callId),
     llm: replyLlm(),
@@ -84,25 +84,25 @@ function pipelineSession({ engine, interrupt, awaySeconds, speed, cloneVoiceId, 
       endpointing,
       interruption: {
         enabled: interrupt,
-        minDuration: 500,
-        minWords: 3,
+        minDuration: phone ? 800 : 500,
+        minWords: phone ? 4 : 3,
         falseInterruptionTimeout: 1500,
         resumeFalseInterruption: true,
       },
-      preemptiveGeneration: { enabled: true, maxRetries: 1 },
+      preemptiveGeneration: { enabled: !phone, maxRetries: 1 },
     },
   }));
 }
 
-export function openSession({ builtinVoice, speechSpeed: speed, cloneVoiceId, eagerness, interrupt, awaySeconds, engine, voiceCheck, callId, onVoiceFail, onVoiceFallback, endpointing }) {
+export function openSession({ builtinVoice, speechSpeed: speed, cloneVoiceId, eagerness, interrupt, awaySeconds, engine, voiceCheck, callId, onVoiceFail, onVoiceFallback, endpointing, phone }) {
   if (voiceEngine(engine?.voice_engine) === 'pipeline') {
     try {
-      return pipelineSession({ engine, eagerness, interrupt, awaySeconds, speed, cloneVoiceId, voiceCheck, callId, onVoiceFail, onVoiceFallback, endpointing });
+      return pipelineSession({ engine, eagerness, interrupt, awaySeconds, speed, cloneVoiceId, voiceCheck, callId, onVoiceFail, onVoiceFallback, endpointing, phone });
     } catch (error) {
       logger.warn('Ravi pipeline voice failed, using realtime', { error: error?.message });
     }
   }
-  const shared = { userAwayTimeout: awaySeconds, turnHandling: { interruption: { enabled: interrupt, minDuration: 600 } } };
+  const shared = { userAwayTimeout: awaySeconds, turnHandling: { interruption: { enabled: interrupt, minDuration: phone ? 800 : 600, minWords: phone ? 4 : 3 } } };
   if (cloneVoiceId && elevenLabsKey()) {
     return withHearing(new voice.AgentSession({
       stt: anyLanguageHearing(engine?.language_mode, callId),

@@ -75,10 +75,10 @@ const ROLE_CUSTOMIZATION_COMMUNICATION = ['quick', 'conversational', 'educationa
 const ROLE_CUSTOMIZATION_ACTIONS = LANDING_NEXT_ACTIONS;
 const ROLE_CUSTOMIZATION_LANGUAGES = [
   'english', 'french', 'spanish', 'hindi', 'tamil',
-  'punjabi', 'arabic', 'other',
+  'punjabi', 'arabic',
 ];
 const REMOVED_LANDING_LANGUAGES = new Set([
-  'mandarin', 'cantonese', 'urdu', 'portuguese', 'tagalog', 'italian', 'german', 'japanese', 'vietnamese',
+  'mandarin', 'cantonese', 'urdu', 'اردو', 'portuguese', 'tagalog', 'italian', 'german', 'japanese', 'vietnamese', 'other',
 ]);
 
 const SAMPLE_VISITOR = {
@@ -485,12 +485,15 @@ export function sanitizeLandingGuideText(value, { maxLength = 2000 } = {}) {
     .trim();
 
   if (!next) return '';
-  if (next.length > maxLength) next = next.slice(0, maxLength).trim();
+  if (next.length > maxLength) next = clip(next, maxLength).trim();
   return next.replace(/\s+([,.!?])/g, '$1');
 }
 
 function clip(value, max = 2000) {
-  return text(value).slice(0, max);
+  const raw = text(value);
+  if (raw.length <= max) return raw;
+  const cut = raw.slice(0, max);
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
 
 const CLIENT_PLAN_CARDS = {
@@ -611,6 +614,20 @@ export function landingSettingsView(doc, embed = null) {
   };
 }
 
+function faqBelongsToRole(id, role) {
+  const owner = String(id || '').match(/^(client|investor|agent|broker|lawyer)(?=-)/);
+  return !owner || owner[1] === role;
+}
+
+function questionOwnedByAnotherRole(question, role) {
+  const asked = String(question || '').trim().toLowerCase();
+  if (!asked) return false;
+  return LANDING_ROLE_CUSTOMIZATIONS.some((other) => (
+    other !== role
+    && (LANDING_CHAT_FAQS[other] || []).some((faq) => String(faq.question || '').trim().toLowerCase() === asked)
+  ));
+}
+
 export function normalizeLandingContactFields(raw) {
   if (!Array.isArray(raw)) return [...DEFAULT_CONTACT_FIELDS];
   return [...new Set(raw.map((item) => clip(String(item || '').trim(), 40)).filter((item) => LANDING_CONTACT_FIELDS.includes(item)))].slice(0, 4);
@@ -659,7 +676,12 @@ export function sanitizeLandingRoleCustomizations(input = {}) {
         answer: clip(faq?.answer, 1200),
         is_default: faq?.is_default === true,
       }))
-      .filter((faq) => faq.question && faq.answer);
+      .filter((faq) => (
+        faq.question
+        && faq.answer
+        && faqBelongsToRole(faq.id, role)
+        && !questionOwnedByAnotherRole(faq.question, role)
+      ));
     const defaultFaqs = LANDING_CHAT_FAQS[role].map((faq, index) => {
       const id = `${role}-faq-${String(index + 1).padStart(2, '0')}`;
       const saved = savedFaqs.find((item) => (

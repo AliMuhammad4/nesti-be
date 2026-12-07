@@ -10,6 +10,8 @@ const voiceAgentSalesSettingSchema = new mongoose.Schema(
     silence_seconds: { type: Number, default: 12 },
     // "auto": Ravi answers in the caller's language; "english": English only.
     language_mode: { type: String, default: 'auto' },
+    // auto: Sarah is feminine and every other voice is masculine.
+    voice_gender: { type: String, default: 'auto' },
     voice_engine: { type: String, default: 'pipeline' },
     stt_model: { type: String, default: 'openai/gpt-4o-mini-transcribe' },
     tts_model: { type: String, default: 'eleven_flash_v2_5' },

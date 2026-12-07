@@ -12,6 +12,7 @@ import ChatMessage from '../../models/ChatMessage.js';
 import { parsePageLimitPagination } from '../../utils/pagination.js';
 import { emitAdminPlatformLead } from '../realtime/workspaceSocket.js';
 import logger from '../../utils/logger.js';
+import { leadNurtureSources } from './adminLeadGuideEmailService.js';
 import {
   cleanDisplayText,
   lastVisibleMessage,
@@ -136,6 +137,7 @@ async function presentInquiries(inquiries, { fullTranscript = false } = {}) {
       email_draft: {
         subject: text(row.email_draft?.subject),
         body: text(row.email_draft?.body),
+        origin: row.email_draft?.origin || '',
         updated_at: row.email_draft?.updated_at || null,
       },
       guide_emails: Array.isArray(row.guide_emails)
@@ -173,11 +175,32 @@ async function transcriptFromHomepageChat(row) {
     .filter((item) => item.text);
 }
 
+const STALE_SENDING_MS = 2 * 60 * 1000;
+
+// A finished send used to leave the row on "sending". Anything older than the
+// live request is already done, so the history can show it as sent.
+async function settleSentGuideEmails(row) {
+  const cutoff = new Date(Date.now() - STALE_SENDING_MS);
+  const stuck = (row.guide_emails || []).filter((item) => item.status === 'sending' && item.sent_at && new Date(item.sent_at) < cutoff);
+  if (!stuck.length) return;
+  stuck.forEach((item) => { item.status = 'sent'; });
+  await EnterpriseInquiry.updateOne(
+    { _id: row._id },
+    { $set: { 'guide_emails.$[email].status': 'sent' } },
+    { arrayFilters: [{ 'email.status': 'sending', 'email.sent_at': { $lt: cutoff } }] },
+  );
+}
+
 export async function getAdminSalesLeadService(id) {
   if (!mongoose.isValidObjectId(id)) return fail(400, 'Lead id is invalid.');
   const row = await EnterpriseInquiry.findById(id).lean();
   if (!row || !DESK_SOURCES.includes(row.source || '')) {
     return fail(404, 'Admin lead not found.');
+  }
+  try {
+    await settleSentGuideEmails(row);
+  } catch (error) {
+    logger.warn('Could not settle sent nurture emails', { inquiry_id: String(row._id), error: error?.message });
   }
   const [item] = await presentInquiries([row], { fullTranscript: true });
   if (!item.transcript.length) {
@@ -189,6 +212,18 @@ export async function getAdminSalesLeadService(id) {
         error: error?.message,
       });
     }
+  }
+  try {
+    item.nurture_sources = await leadNurtureSources(row);
+  } catch (error) {
+    logger.warn('Could not check nurture sources for this lead', {
+      inquiry_id: String(row._id),
+      error: error?.message,
+    });
+    item.nurture_sources = {
+      conversation: item.transcript.length > 0,
+      minutes: false,
+    };
   }
   return ok({ item });
 }

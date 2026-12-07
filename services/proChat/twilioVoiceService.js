@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
-import { AccessToken, TrackSource } from 'livekit-server-sdk';
+import { AccessToken, SipClient, TrackSource } from 'livekit-server-sdk';
 import ProfessionalCall from '../../models/ProfessionalCall.js';
 import LeadMatch from '../../models/LeadMatch.js';
 import LeadProfile from '../../models/LeadProfile.js';
@@ -10,18 +10,24 @@ import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import logger from '../../utils/logger.js';
 import { fail, ok } from '../admin/adminCommon.js';
 import { recordAdminAudit } from '../admin/adminAuditService.js';
-import { CALL_PROVIDERS, twilioVoiceEnabled, voiceAgentEnabled, voiceRecordingEnabled } from './callProviders.js';
+import { CALL_PROVIDERS, phoneCallingReady, voiceAgentEnabled, voiceRecordingEnabled } from './callProviders.js';
 import { isPrivateRecordingsConfigured } from '../media/r2Client.js';
 import { emitMayaIncomingCall } from '../realtime/workspaceSocket.js';
 import { ingestFinalTranscriptSegment } from './transcriptSegmentService.js';
 import { handleVoiceGather } from './voiceAgentTurnService.js';
 import { dispatchRaviAgent } from './raviAgentDispatchService.js';
 import { normalizeE164, pickSalesPhone } from './voicePhone.js';
+import { salesCallerFrom } from './voiceSalesBrief.js';
 import ProfessionalProfile from '../../models/ProfessionalProfile.js';
 import { TERMINAL_RETENTION_MS } from './callRegistryShared.js';
 import { deleteLiveKitRoom } from './liveKitRoomService.js';
 
 const ACTIVE_TTL_MS = 2 * 60 * 60 * 1000;
+const PHONE_RING_SECONDS = 45;
+const PHONE_DIAL_TIMEOUT_SECONDS = 60;
+const PHONE_MAX_CALL_SECONDS = 20 * 60;
+const PHONE_RING_DEADLINE_MS = 60 * 1000;
+const EARLY_DIAL_MS = 8_000;
 
 function text(value) {
   return String(value || '').trim();
@@ -32,12 +38,47 @@ function twilioConfig() {
     accountSid: text(process.env.TWILIO_ACCOUNT_SID),
     authToken: text(process.env.TWILIO_AUTH_TOKEN),
     from: text(process.env.TWILIO_FROM_NUMBER),
-    webhookBase: text(process.env.TWILIO_WEBHOOK_BASE_URL).replace(/\/+$/, ''),
   };
 }
 
 export function twilioConfigured(config = twilioConfig()) {
-  return Boolean(config.accountSid && config.authToken && config.from && config.webhookBase);
+  return Boolean(config.accountSid && config.authToken);
+}
+
+function sipStatus(status, fields) {
+  const details = Object.entries(fields)
+    .filter(([, value]) => text(value))
+    .map(([label, value]) => `${label}: ${text(value)}`);
+  return [`LiveKit SIP ${status}`, ...details].join('. ');
+}
+
+export async function confirmTwilioTrunk({ sip = null, trunkId = text(process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID) } = {}) {
+  const id = text(trunkId);
+  if (!id) return sipStatus('not connected', { Trunk: 'missing' });
+  const host = liveKitHttpUrl();
+  const apiKey = text(process.env.LIVEKIT_API_KEY);
+  const apiSecret = text(process.env.LIVEKIT_API_SECRET);
+  const client = sip || (host && apiKey && apiSecret ? new SipClient(host, apiKey, apiSecret) : null);
+  if (!client) return sipStatus('not connected', { Configuration: 'missing' });
+  let trunks;
+  try {
+    trunks = await client.listSipOutboundTrunk({ trunkIds: [id] });
+  } catch (error) {
+    return sipStatus('not connected', { Reason: text(error?.message) || 'LiveKit did not answer' });
+  }
+  const trunk = (trunks || []).find((item) => text(item?.sipTrunkId) === id);
+  if (!trunk) return sipStatus('not connected', { Trunk: 'not found' });
+  const address = text(trunk.address);
+  const name = text(trunk.name) || 'unnamed';
+  const numbers = Array.isArray(trunk.numbers) ? trunk.numbers.filter(Boolean).length : 0;
+  const provider = /twilio/i.test(address) ? 'Twilio' : 'other';
+  return sipStatus(provider === 'Twilio' && text(trunk.authUsername) ? 'connected' : 'not connected', {
+    Trunk: name,
+    Provider: provider,
+    Address: address,
+    Authentication: text(trunk.authUsername) ? 'saved' : 'missing',
+    Numbers: String(numbers),
+  });
 }
 
 export function agentVoice(value) {
@@ -108,10 +149,14 @@ async function loadTarget({ targetType, targetId }) {
   if (targetType === 'sales') {
     const inquiry = await EnterpriseInquiry.findById(targetId).lean();
     if (!inquiry) return { error: fail(404, 'Sales lead not found') };
-    const user = inquiry.user_id ? await User.findById(inquiry.user_id).select('phone').lean() : null;
-    const profile = inquiry.user_id
-      ? await ProfessionalProfile.findOne({ user_id: inquiry.user_id }).select('phone').lean()
+    let user = inquiry.user_id ? await User.findById(inquiry.user_id).select('phone first_name last_name role email').lean() : null;
+    if (!user && text(inquiry.email)) {
+      user = await User.findOne({ email: text(inquiry.email).toLowerCase() }).collation({ locale: 'en', strength: 2 }).select('phone first_name last_name role email').lean();
+    }
+    const profile = user?._id
+      ? await ProfessionalProfile.findOne({ user_id: user._id }).select('phone').lean()
       : null;
+    const caller = salesCallerFrom(inquiry, user);
     return {
       phone: pickSalesPhone({
         inquiryPhone: inquiry.phone,
@@ -120,7 +165,7 @@ async function loadTarget({ targetType, targetId }) {
       }),
       leadIds: [],
       label: 'sales',
-      role: inquiry.interest_role || '',
+      role: caller.role,
     };
   }
   const client = await ClientProfile.findById(targetId).populate('user_id', 'phone first_name last_name email').lean();
@@ -134,6 +179,184 @@ async function loadTarget({ targetType, targetId }) {
   };
 }
 
+function liveKitHttpUrl() {
+  return text(process.env.LIVEKIT_URL).replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+}
+
+function sipLabel(code, status) {
+  const number = text(code);
+  const name = text(status);
+  if (!number && !name) return '';
+  if (name && (name.length > 24 || /\d{5}/.test(name))) {
+    return number ? ` (SIP ${number})` : '';
+  }
+  return ` (SIP ${[number, name].filter(Boolean).join(' ')})`;
+}
+
+function sipCodeReason(code) {
+  const value = Number(code);
+  if (value === 486 || value === 600 || value === 603) return 'Number busy';
+  if (value === 480 || value === 408 || value === 487) return 'Phone rang but nobody answered';
+  if (value === 404 || value === 484 || value === 604) return 'The number is not valid or does not exist';
+  return '';
+}
+
+function isLiveKitTimeout(error, haystack, code) {
+  const name = text(error?.name);
+  return name === 'TimeoutError'
+    || name === 'AbortError'
+    || code === '23'
+    || code === 'TIMEOUT_ERR'
+    || /deadline[_ ]exceeded/i.test(haystack)
+    || /aborted due to timeout/i.test(haystack)
+    || /the operation was aborted/i.test(haystack);
+}
+
+export function explainPhoneFailure(error) {
+  const message = text(error?.message);
+  const code = text(error?.code);
+  const httpStatus = error?.status || error?.statusCode || '';
+  const sipCode = error?.sipStatusCode || error?.metadata?.sip_status_code || '';
+  const sipStatus = text(error?.sipStatus || error?.metadata?.sip_status);
+  const haystack = [message, code, sipStatus, JSON.stringify(error?.metadata || {})].join(' ').toLowerCase();
+  const sipNote = sipLabel(sipCode, sipStatus);
+  if (/21219|32100|verified caller|trial account can only call verified/.test(haystack)) {
+    return `Number not verified on Twilio trial. Verify this number in the Twilio console, or upgrade the account.${sipNote}`.slice(0, 500);
+  }
+  if (/21216|geo permission|geographic permission/.test(haystack)) {
+    return (/pakistan|\+92/.test(haystack) ? 'Pakistan calling not enabled' : 'This country is not enabled in Twilio geo permissions') + sipNote;
+  }
+  const sipReason = sipCodeReason(sipCode);
+  if (sipReason) return `${sipReason}${sipNote}`.slice(0, 500);
+  if (['401', '403', '407'].includes(text(sipCode))) {
+    return `Twilio refused the call: check the trunk username and password, geo permissions, and that a trial account only calls verified numbers${sipNote}`.slice(0, 500);
+  }
+  if (isLiveKitTimeout(error, haystack, code)) {
+    return "Couldn't reach LiveKit (network/timeout)";
+  }
+  if (/quota|credit|billing|free plan|plan limit|insufficient|limit reached|exceed/.test(haystack)) {
+    return 'The LiveKit or Twilio plan limit blocked the call';
+  }
+  if (/unauth|forbidden|permission|invalid api/.test(haystack)) {
+    return httpStatus ? `LiveKit refused the request (HTTP ${httpStatus})` : 'LiveKit refused the request';
+  }
+  if (sipCode) {
+    return `Twilio refused the call: ${message || sipStatus || 'no reason was returned'}${sipNote}`.slice(0, 500);
+  }
+  return `Couldn't start the call: ${message || 'No reason was returned'}`.slice(0, 500);
+}
+
+function logPhoneFailure(reason) {
+  logger.warn(`Phone call failed. ${text(reason) || 'No reason was returned'}`);
+}
+
+// Puts the phone on the same LiveKit room as a browser call, then Ravi joins it.
+// The SIP trunk is created in the LiveKit console; this makes no Twilio API call.
+export async function placePhoneCall({
+  roomName,
+  phone,
+  callId,
+  role,
+  greeting,
+  dispatch = dispatchRaviAgent,
+  sip = null,
+} = {}) {
+  if (!phoneCallingReady()) return { ok: false, status: 503, message: 'Phone calling is not set up yet' };
+  const destination = normalizeE164(phone);
+  if (!destination) {
+    logPhoneFailure('A destination phone number is required. The saved number is missing or not a full international number.');
+    return { ok: false, status: 400, message: 'A destination phone number is required' };
+  }
+  const trunk = text(process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID);
+  const host = liveKitHttpUrl();
+  const apiKey = text(process.env.LIVEKIT_API_KEY);
+  const apiSecret = text(process.env.LIVEKIT_API_SECRET);
+  const client = sip || (host && apiKey && apiSecret ? new SipClient(host, apiKey, apiSecret, { failover: false }) : null);
+  if (!client) return { ok: false, status: 503, message: 'LiveKit is not configured' };
+  // Ravi is sent in only after Twilio accepts the call. A trial rejection must not leave Ravi waiting in an empty room.
+  const dialing = Promise.resolve().then(() => client.createSipParticipant(trunk, destination, roomName, {
+    fromNumber: text(process.env.TWILIO_FROM_NUMBER) || undefined,
+    participantIdentity: `phone:${destination}`,
+    participantName: 'Caller',
+    participantMetadata: JSON.stringify({ call_id: String(callId || '') }),
+    playDialtone: false,
+    waitUntilAnswered: true,
+    ringingTimeout: PHONE_RING_SECONDS,
+    maxCallDuration: PHONE_MAX_CALL_SECONDS,
+    timeout: PHONE_DIAL_TIMEOUT_SECONDS,
+    krispEnabled: true,
+  })).then(async () => {
+    try {
+      const dispatched = await dispatch({ roomName, callId, role, greeting });
+      if (!dispatched?.ok) return { ok: false, detail: dispatched?.message || 'Ravi could not join the call' };
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, detail: explainPhoneFailure(error) };
+    }
+  }, (error) => ({ ok: false, detail: explainPhoneFailure(error) }));
+  return { ok: true, dialing };
+}
+
+function earlyDialResult(dialing) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ pending: true });
+    }, EARLY_DIAL_MS);
+    timer.unref?.();
+    Promise.resolve(dialing).then((result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result || { ok: true });
+    }, () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, detail: 'The phone call could not be started' });
+    });
+  });
+}
+
+function watchPhoneDial({ callId, roomName, dialing }) {
+  const endUnanswered = async (reason) => {
+    const message = text(reason).slice(0, 500);
+    const ended = await ProfessionalCall.updateOne(
+      { _id: callId, status: { $in: ['connecting', 'ringing'] } },
+      { $set: { ...terminalVoiceUpdate({}), transcription_error_message: message } },
+    ).then((result) => Boolean(result?.modifiedCount)).catch(() => false);
+    if (ended || !message) return ended;
+    if (/rang (for \d+ seconds )?without an answer|hung up before answering|was not answered/i.test(message)) return false;
+    await ProfessionalCall.updateOne(
+      {
+        _id: callId,
+        status: 'ended',
+        $or: [
+          { transcription_error_message: { $in: [null, ''] } },
+          { transcription_error_message: { $exists: false } },
+          { transcription_error_message: /rang (for \d+ seconds )?without an answer|hung up before answering|was not answered/i },
+        ],
+      },
+      { $set: { transcription_error_message: message } },
+    ).catch(() => {});
+    return false;
+  };
+  const deadline = setTimeout(() => {
+    void endUnanswered('The phone rang without an answer').then((ended) => {
+      if (ended) closeLiveKitRoomSoon(roomName);
+    });
+  }, PHONE_RING_DEADLINE_MS);
+  deadline.unref?.();
+  Promise.resolve(dialing).then((result) => {
+    clearTimeout(deadline);
+    if (result?.ok !== false) return;
+    logPhoneFailure(result.detail);
+    void endUnanswered(result.detail).then(() => closeLiveKitRoomSoon(roomName));
+  });
+}
+
 export async function startAdminVoiceCall({
   actorUser,
   targetType,
@@ -141,23 +364,69 @@ export async function startAdminVoiceCall({
   toPhone,
   transcriptionConsent,
   voice,
-  fetchImpl = fetch,
+  dispatch,
+  sip,
 }) {
-  if (!twilioVoiceEnabled()) return fail(503, 'Voice agent is disabled');
+  if (!['lead', 'client', 'sales'].includes(targetType)) return fail(400, 'Invalid voice target');
   if (transcriptionConsent !== true) {
     return fail(400, 'Recording and transcription consent is required');
   }
-  if (!['lead', 'client', 'sales'].includes(targetType)) return fail(400, 'Invalid voice target');
-  const config = twilioConfig();
-  if (!twilioConfigured(config)) return fail(503, 'Twilio is not configured');
+  if (!phoneCallingReady()) {
+    logPhoneFailure('Phone calling is not set up yet. The LiveKit outbound trunk id is missing.');
+    return fail(503, 'Phone calling is not set up yet');
+  }
+  if (!voiceAgentEnabled()) {
+    logPhoneFailure('Voice agent is disabled.');
+    return fail(503, 'Voice agent is disabled');
+  }
+  const livekitUrl = text(process.env.LIVEKIT_URL);
+  if (!livekitUrl || !text(process.env.LIVEKIT_API_KEY) || !text(process.env.LIVEKIT_API_SECRET)) {
+    return fail(503, 'LiveKit is not configured');
+  }
   const loaded = await loadTarget({ targetType, targetId });
   if (loaded.error) return loaded.error;
   if (await askedNotToCall(targetType, targetId)) return fail(409, 'This contact asked not to be called again');
-  const destination = normalizeE164(toPhone) || loaded.phone;
-  if (!destination) return fail(400, 'A destination phone number is required');
+  const destination = normalizeE164(toPhone) || normalizeE164(loaded.phone);
+  if (!destination) {
+    logPhoneFailure('A destination phone number is required. The saved number is missing or not a full international number.');
+    return fail(400, 'A destination phone number is required');
+  }
 
-  const roomName = `twilio:${targetType}:${targetId}:${randomUUID()}`;
   const threadId = `admin-voice:${targetType}:${targetId}`;
+  const olderPhoneRooms = await ProfessionalCall.find({
+    thread_id: threadId,
+    provider: CALL_PROVIDERS.LIVEKIT,
+    status: { $in: ['connecting', 'ringing', 'active'] },
+    room_name: /^phone:/,
+  }).select('room_name').lean();
+  await ProfessionalCall.updateMany(
+    { thread_id: threadId, provider: CALL_PROVIDERS.LIVEKIT, status: { $in: ['connecting', 'ringing', 'active'] }, room_name: { $not: /^phone:/ } },
+    { $set: { status: 'ended', ended_at: new Date(), active_thread_key: null } },
+  );
+  const phoneEndedAt = new Date();
+  await ProfessionalCall.updateMany(
+    {
+      thread_id: threadId,
+      provider: CALL_PROVIDERS.LIVEKIT,
+      status: { $in: ['connecting', 'ringing', 'active'] },
+      room_name: /^phone:/,
+      $or: [{ started_at: { $ne: null } }, { transcription_started_at: { $ne: null } }],
+    },
+    { $set: { status: 'ended', ended_at: phoneEndedAt, active_thread_key: null, transcription_status: 'completed', minutes_status: 'pending' } },
+  );
+  await ProfessionalCall.updateMany(
+    {
+      thread_id: threadId,
+      provider: CALL_PROVIDERS.LIVEKIT,
+      status: { $in: ['connecting', 'ringing', 'active'] },
+      room_name: /^phone:/,
+    },
+    { $set: { status: 'ended', ended_at: phoneEndedAt, active_thread_key: null, transcription_status: 'completed', minutes_status: 'not_ready' } },
+  );
+  for (const older of olderPhoneRooms || []) {
+    if (older?.room_name) closeLiveKitRoomSoon(older.room_name);
+  }
+  const roomName = `phone:${targetType}:${targetId}:${randomUUID()}`;
   const actorId = String(actorUser?._id || actorUser?.id || '');
   const now = new Date();
   const call = await ProfessionalCall.create({
@@ -177,7 +446,7 @@ export async function startAdminVoiceCall({
     }],
     call_scope: 'direct',
     call_type: 'voice',
-    provider: CALL_PROVIDERS.TWILIO,
+    provider: CALL_PROVIDERS.LIVEKIT,
     voice_target_type: targetType,
     voice_target_id: String(targetId),
     voice_to_phone: destination,
@@ -186,67 +455,53 @@ export async function startAdminVoiceCall({
     transcription_policy_version: '1',
     transcription_status: 'pending',
     minutes_status: 'not_ready',
-    recording_status: voiceRecordingEnabled() ? 'pending' : 'not_requested',
+    recording_status: isPrivateRecordingsConfigured() ? 'pending' : 'not_requested',
     status: 'connecting',
     connecting_at: now,
     expires_at: new Date(Date.now() + ACTIVE_TTL_MS),
     delete_at: new Date(Date.now() + ACTIVE_TTL_MS + TERMINAL_RETENTION_MS),
   });
-
-  const voiceUrl = `${config.webhookBase}/api/webhooks/twilio/voice?callId=${call._id}`;
-  const statusUrl = `${config.webhookBase}/api/webhooks/twilio/status?callId=${call._id}`;
-  const recordingUrl = `${config.webhookBase}/api/webhooks/twilio/recording?callId=${call._id}`;
-  const body = new URLSearchParams({
-    To: destination,
-    From: config.from,
-    Url: voiceUrl,
-    Method: 'POST',
-    StatusCallback: statusUrl,
-    StatusCallbackMethod: 'POST',
-    Record: voiceRecordingEnabled() ? 'true' : 'false',
-    RecordingStatusCallback: recordingUrl,
-    RecordingStatusCallbackMethod: 'POST',
+  const greeting = spokenGreeting();
+  const placed = await placePhoneCall({
+    roomName,
+    phone: destination,
+    callId: call._id,
+    role: targetType === 'client' || targetType === 'lead' ? 'client' : (loaded.role || 'unknown'),
+    greeting,
+    dispatch,
+    sip,
   });
-  ['initiated', 'ringing', 'answered', 'completed'].forEach((eventName) => body.append('StatusCallbackEvent', eventName));
-  let response;
-  try {
-    response = await fetchImpl(
-      `https://api.twilio.com/2010-04-01/Accounts/${config.accountSid}/Calls.json`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${Buffer.from(`${config.accountSid}:${config.authToken}`).toString('base64')}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body,
-        signal: AbortSignal.timeout(15000),
-      },
-    );
-  } catch (error) {
+  if (!placed.ok) {
     await ProfessionalCall.updateOne(
       { _id: call._id },
-      { $set: { ...terminalVoiceUpdate(call), transcription_error_code: 'twilio_create_failed', transcription_error_message: text(error?.message).slice(0, 500) } },
+      { $set: { ...terminalVoiceUpdate(call), transcription_error_message: text(placed.detail || placed.message).slice(0, 500) } },
     );
-    return fail(502, 'Twilio could not start the call');
+    closeLiveKitRoomSoon(roomName);
+    return fail(placed.status || 503, placed.message);
   }
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
+  const early = await earlyDialResult(placed.dialing);
+  if (early?.ok === false) {
+    const reason = text(early.detail) || 'The phone call could not be started';
+    logPhoneFailure(reason);
     await ProfessionalCall.updateOne(
-      { _id: call._id },
-      {
-        $set: {
-          ...terminalVoiceUpdate(call),
-          transcription_error_code: 'twilio_create_failed',
-          transcription_error_message: text(payload?.message).slice(0, 500),
-        },
-      },
+      { _id: call._id, status: { $in: ['connecting', 'ringing'] } },
+      { $set: { ...terminalVoiceUpdate(call), transcription_error_message: reason.slice(0, 500) } },
     );
-    return fail(502, payload?.message || 'Twilio could not start the call');
+    closeLiveKitRoomSoon(roomName);
+    return fail(502, reason);
   }
-  await ProfessionalCall.updateOne(
-    { _id: call._id },
-    { $set: { provider_call_sid: text(payload.sid), status: 'ringing', invited_at: new Date() } },
-  );
+  if (early?.pending) {
+    await ProfessionalCall.updateOne(
+      { _id: call._id, status: 'connecting' },
+      { $set: { status: 'ringing', invited_at: new Date() } },
+    );
+    watchPhoneDial({ callId: call._id, roomName, dialing: placed.dialing });
+  } else {
+    await ProfessionalCall.updateOne(
+      { _id: call._id, status: { $in: ['connecting', 'ringing'] } },
+      { $set: { status: 'active', started_at: new Date(), invited_at: new Date() } },
+    );
+  }
   if (targetType === 'sales') {
     await EnterpriseInquiry.updateOne(
       { _id: targetId, status: 'pending' },
@@ -258,10 +513,10 @@ export async function startAdminVoiceCall({
     action: 'voice.call.start',
     targetType: targetType === 'lead' ? 'LeadMatch' : targetType === 'sales' ? 'EnterpriseInquiry' : 'ClientProfile',
     targetId,
-    meta: { call_id: String(call._id), provider: 'twilio' },
+    meta: { call_id: String(call._id), provider: 'livekit', phone: true },
   });
-  logger.info('Twilio voice call started', { call_id: String(call._id) });
-  return ok({ call: { id: String(call._id), status: 'ringing', provider: 'twilio', to: destination } });
+  logger.info('Phone call started through Ravi', { call_id: String(call._id) });
+  return ok({ call: { id: String(call._id), status: early?.pending ? 'ringing' : 'active', provider: 'livekit', to: destination }, phone: true });
 }
 
 export async function startAdminVoicePreview({ actorUser, targetType, targetId, voice }) {
@@ -382,7 +637,7 @@ export async function startAdminLiveKitVoice({ actorUser, targetType, targetId, 
   const dispatched = await dispatchRaviAgent({
     roomName,
     callId: call._id,
-    role: targetType === 'client' ? 'client' : loaded.role || 'professional',
+    role: targetType === 'client' || targetType === 'lead' ? 'client' : (loaded.role || 'unknown'),
     greeting,
   });
   if (!dispatched.ok) {
@@ -458,7 +713,7 @@ export async function startAdminTestVoice({ actorUser, role, overrides }) {
     canPublishSources: [TrackSource.MICROPHONE],
   });
   const jwt = await token.toJwt();
-  (async () => {
+  const saved = (async () => {
     try {
       const stale = await ProfessionalCall.find(openFilter).select('room_name').lean();
       if (stale.length) {
@@ -505,23 +760,23 @@ export async function startAdminTestVoice({ actorUser, role, overrides }) {
       logger.warn('Test call save failed', { call_id: String(callId), message: error?.message });
     }
   })();
-  (async () => {
-    const dispatched = await dispatchRaviAgent({
-      roomName,
-      callId,
-      role,
-      greeting: spokenGreeting(),
-      test: overrides || {},
-    });
-    if (!dispatched.ok) {
-      await ProfessionalCall.updateOne(
-        { _id: callId },
-        { $set: { status: 'ended', ended_at: new Date(), active_thread_key: null, transcription_error_message: dispatched.message } },
-      ).catch(() => {});
-      closeLiveKitRoomSoon(roomName);
-      logger.warn('Test call dispatch failed', { call_id: String(callId), message: dispatched.message });
-    }
-  })();
+  const dispatched = await dispatchRaviAgent({
+    roomName,
+    callId,
+    role,
+    greeting: spokenGreeting(),
+    test: overrides || {},
+  });
+  if (!dispatched.ok || !dispatched.dispatchId) {
+    await saved;
+    await ProfessionalCall.updateOne(
+      { _id: callId },
+      { $set: { status: 'ended', ended_at: new Date(), active_thread_key: null, transcription_error_message: dispatched.message || 'Ravi could not join the call.' } },
+    ).catch(() => {});
+    closeLiveKitRoomSoon(roomName);
+    logger.warn('Test call dispatch failed', { call_id: String(callId), message: dispatched.message });
+    return fail(503, dispatched.message || 'Ravi could not join the call.');
+  }
   Promise.resolve().then(() => recordAdminAudit({
     actorUserId: actorUser?._id,
     action: 'voice.test.start',

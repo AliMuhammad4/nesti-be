@@ -17,7 +17,7 @@ export function watchReplyFailures(c) {
   const sayDrop = (retry) => {
     if (c.closing || c.closed) return;
     if (!retry && Date.now() - c.dropLineAt < DROP_LINE_GAP_MS) return;
-    const line = session.tts ? dropLine(c.callLanguage) : '';
+    const line = session.tts ? dropLine(c.callLanguage, c.femaleVoice) : '';
     if (!line) return;
     c.dropLineAt = Date.now();
     try {

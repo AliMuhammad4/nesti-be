@@ -10,11 +10,13 @@ import { watchCallerTurns, watchRaviLines } from './ravi/callerTurns.js';
 import { keepRecording, watchCallLifecycle, watchClosing, watchReplyFailures } from './ravi/callLifecycle.js';
 import { createCallTools } from './ravi/callTools.js';
 import { connectMongo, markMongoPrewarm } from './ravi/mongo.js';
+import { isPhoneRoom, watchPhoneCall } from './ravi/phoneCall.js';
 import { prepareCall } from './ravi/prepareCall.js';
 import { watchPipeline } from './ravi/pipelineSave.js';
 import { watchQuiet } from './ravi/quietCheckIn.js';
 import { watchReplies } from './ravi/replyWatchdog.js';
 import { prewarmHearing } from './ravi/session.js';
+import { claimRaviGreeting } from '../services/proChat/liveKitRoomService.js';
 import { createAgent, greetCaller, logJoined, watchRoom } from './ravi/startCall.js';
 import { isDebugOn } from './ravi/text.js';
 import { trackTurnLatency } from './ravi/turnLatency.js';
@@ -33,12 +35,12 @@ function prewarmDatabase() {
 
 const raviSalesAgent = defineAgent({
   prewarm: async () => {
-    try {
-      os.setPriority(0, os.constants.priority.PRIORITY_ABOVE_NORMAL);
-    } catch (error) {
-      const message = `Ravi call process could not raise its priority (${error?.message || 'unknown error'})`;
-      if (error?.code === 'EACCES' || /EACCES/i.test(String(error?.message || ''))) logger.info(message);
-      else logger.warn(message);
+    if (!process.env.RENDER && process.platform === 'win32') {
+      try {
+        os.setPriority(0, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+      } catch {
+        // A laptop that refuses the boost still runs the call.
+      }
     }
     prewarmDatabase();
     prewarmHearing();
@@ -75,6 +77,7 @@ const raviSalesAgent = defineAgent({
     watchPipeline(c);
     const recordAudio = keepRecording(c);
     const agent = createAgent(c);
+    const phoneAnswer = isPhoneRoom(c) ? watchPhoneCall(c) : null;
     c.join?.stage('session start');
     await session.start({
       agent,
@@ -83,19 +86,31 @@ const raviSalesAgent = defineAgent({
       outputOptions: c.isTest ? { syncTranscription: false } : undefined,
     });
     watchRoom(c);
+    const greetingClaim = claimRaviGreeting(ctx.room?.name || c.call?.room_name);
     c.join?.stage('caller');
     const startedAt = Date.now();
-    const callerAt = await Promise.race([
+    let joinTimer;
+    let callerAt = await Promise.race([
       ctx.waitForParticipant().then(() => Date.now()),
-      new Promise((resolve) => setTimeout(() => resolve(0), 60_000)),
+      new Promise((resolve) => { joinTimer = setTimeout(() => resolve(0), 60_000); }),
     ]);
+    clearTimeout(joinTimer);
     c.join?.done();
     if (!callerAt) {
       logger.info('Ravi ended the call, caller never joined', { call_id: c.callId });
       await c.finish('caller never joined');
       return;
     }
-    const voiceMissing = c.voiceFailed ? true : await greetCaller(c);
+    if (phoneAnswer) {
+      if ((await phoneAnswer) !== 'answered') {
+        await c.finish('phone was not answered');
+        return;
+      }
+      callerAt = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (c.closed) return;
+    }
+    const voiceMissing = c.voiceFailed ? true : await greetCaller(c, await greetingClaim);
     logJoined(c, { startedAt, callerAt, voiceMissing });
   },
 });

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { idleProcessCount, startupWarnings } from '../workers/raviSalesWorker.js';
-import { SHUTDOWN_WAIT_MS, waitForChildExit } from '../services/proChat/transcriptionWorkerLifecycle.js';
+import { launcherStopWait, SHUTDOWN_WAIT_MS, waitForChildExit } from '../services/proChat/transcriptionWorkerLifecycle.js';
+import { raviDispatchIsAlive } from '../services/proChat/raviAgentDispatchService.js';
 
 function fakeChild() {
   const child = new EventEmitter();
@@ -40,4 +41,10 @@ test('shutdown waits for a live worker to exit, and gives up after the limit', a
   assert.equal(await waiting, true);
   assert.equal(await waitForChildExit(fakeChild(), 30), false);
   assert.equal(await waitForChildExit(null, 30), true);
+  assert.equal(launcherStopWait(true), 6_000);
+  assert.equal(launcherStopWait(false), SHUTDOWN_WAIT_MS);
+  assert.equal(raviDispatchIsAlive({ state: { jobs: [] } }), false);
+  assert.equal(raviDispatchIsAlive({ state: { jobs: [{ status: 'JS_SUCCESS' }] } }), false);
+  assert.equal(raviDispatchIsAlive({ state: { jobs: [{ status: 'JS_PENDING' }] } }), true);
+  assert.equal(raviDispatchIsAlive({ state: { jobs: [{ status: 'JS_RUNNING' }] } }), true);
 });

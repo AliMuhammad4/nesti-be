@@ -13,6 +13,7 @@ import { ensureTranscriptionWorkerRunning, ensureRaviWorkerRunning } from './ser
 import { assertJwtSecretConfigured } from './utils/jwtSecret.js';
 import { dedupeCredentialDocuments, grandfatherExistingCredentials } from './services/credentials/credentialMigration.js';
 import { resumePendingAdminLeadFollowUps } from './services/admin/adminLeadGuideEmailService.js';
+import { confirmTwilioTrunk } from './services/proChat/twilioVoiceService.js';
 import { ensureDefaultAdmin } from './scripts/ensureDefaultAdmin.js';
 import './models/index.js';
 
@@ -43,6 +44,9 @@ async function startServer() {
   await initWorkspaceSocket(httpServer);
   httpServer.listen(PORT, () => {
     logger.info(`Server running on port ${PORT} (HTTP + WebSocket)`);
+    void confirmTwilioTrunk()
+      .then((line) => (line.includes('not connected') ? logger.warn(line) : logger.info(line)))
+      .catch((error) => logger.warn(`LiveKit SIP not connected. Reason: ${error?.message || 'trunk check failed'}`));
     scheduleMonthlyRewardJob();
     scheduleNurtureFollowupJob();
     scheduleTrialNoticeJob();

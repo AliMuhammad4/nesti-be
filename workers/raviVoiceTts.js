@@ -1,4 +1,5 @@
 import { tokenize, tts } from '@livekit/agents';
+import { DialogueTts } from './ravi/dialogueTts.js';
 
 let elevenlabs = null;
 try {
@@ -29,7 +30,9 @@ export function elevenLabsSpeaks(code) {
   return Boolean(FLASH_LANGUAGES[code]);
 }
 
-const SCRIPT_MODEL = 'eleven_multilingual_v2';
+// Multilingual v2 does not list Urdu or Punjabi. Eleven v4 does, so the
+// caller's detected Urdu or Punjabi is spoken on this model.
+const SCRIPT_MODEL = 'eleven_v4';
 const SCRIPT_LANGUAGES = new Set(['ur', 'pa']);
 
 export function elevenLabsCanSay(code) {
@@ -169,6 +172,7 @@ export class RaviVoice extends tts.TTS {
     this.onSecond = false;
     this.secondVoice = null;
     this.fastFails = 0;
+    this.scriptFails = 0;
     this.gaveUp = false;
     this.language = 'en';
     this.throughHindi = false;
@@ -180,6 +184,17 @@ export class RaviVoice extends tts.TTS {
     inner.on('error', (error) => {
       if (inner !== this.current || this.gaveUp) return;
       const reason = reasonOf(error);
+      if (SCRIPT_LANGUAGES.has(this.language)) {
+        this.scriptFails += 1;
+        if (this.scriptFails >= FAST_FAILS_TO_STAY) {
+          this.gaveUp = true;
+          this.onGiveUp?.(reason);
+          return;
+        }
+        if (typeof this.scriptVoice?.reopenCurrent === 'function') this.scriptVoice.reopenCurrent();
+        else this.scriptVoice?.dropConnection?.();
+        return;
+      }
       if (!this.onSecond) {
         let next = this.secondVoice;
         if (!next) {
@@ -232,7 +247,7 @@ export class RaviVoice extends tts.TTS {
   speakLanguage(code) {
     this.language = code;
     this.throughHindi = false;
-    const script = SCRIPT_LANGUAGES.has(code) && !this.onSecond && this.primary.model !== SCRIPT_MODEL;
+    const script = SCRIPT_LANGUAGES.has(code) && this.primary.model !== SCRIPT_MODEL;
     if (script) {
       if (!this.scriptVoice) {
         try {
@@ -249,17 +264,19 @@ export class RaviVoice extends tts.TTS {
         }
       }
       if (this.scriptVoice) {
+        this.scriptVoice.updateOptions?.({ language: code });
         this.current = this.scriptVoice;
         this.#connectNow(this.scriptVoice);
         return 'elevenlabs';
       }
-    } else if (!this.onSecond) {
-      this.current = this.primary;
+      this.gaveUp = true;
+      this.onGiveUp?.('Urdu and Punjabi voice is not available');
+      return 'elevenlabs';
     }
-    if (!this.onSecond) {
-      this.primary.updateOptions({ language: FLASH_LANGUAGES[code] || 'en' });
-      this.#connectNow(this.primary);
-    }
+    const englishVoice = this.onSecond && this.secondVoice ? this.secondVoice : this.primary;
+    this.current = englishVoice;
+    englishVoice.updateOptions?.({ language: FLASH_LANGUAGES[code] || 'en' });
+    this.#connectNow(englishVoice);
     return 'elevenlabs';
   }
 
@@ -279,7 +296,8 @@ export class RaviVoice extends tts.TTS {
         }
       }
     }
-    if (this.scriptVoice) this.#connectNow(this.scriptVoice);
+    if (this.scriptVoice?.warmAll) this.scriptVoice.warmAll();
+    else if (this.scriptVoice) this.#connectNow(this.scriptVoice);
   }
 
   retryFast() {
@@ -289,7 +307,7 @@ export class RaviVoice extends tts.TTS {
     return true;
   }
 
-  prewarm({ urdu = true } = {}) {
+  prewarm({ urdu = false } = {}) {
     try {
       this.primary.prewarm?.();
     } catch {
@@ -324,14 +342,14 @@ export function secondElevenLabsOptions({ voiceId = '', model = '', speed = 1, e
 
 export function scriptElevenLabsOptions({ voiceId = '', speed = 1, env = process.env } = {}) {
   const options = elevenLabsOptions({ voiceId, speed, env });
-  return { ...options, model: SCRIPT_MODEL, language: undefined };
+  return { ...options, model: SCRIPT_MODEL, language: 'ur' };
 }
 
 export function createElevenLabsVoice({ voiceId, model, speed, onFallback, onGiveUp, plugin = elevenlabs, env = process.env }) {
   return new RaviVoice(
     new plugin.TTS(elevenLabsOptions({ voiceId, model, speed, env })),
     () => new plugin.TTS(secondElevenLabsOptions({ voiceId, model, speed, env })),
-    () => new plugin.TTS(scriptElevenLabsOptions({ voiceId, speed, env })),
+    () => new DialogueTts(scriptElevenLabsOptions({ voiceId, speed, env })),
     { onFallback, onGiveUp },
   );
 }

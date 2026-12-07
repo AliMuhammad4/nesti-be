@@ -812,3 +812,26 @@ test('sendAdminLeadEmailService records sent and failed attempts', async () => {
     bag.restoreAll();
   }
 });
+
+test('nurture drafts can be written from the conversation or the meeting minutes', async () => {
+  const { formatLeadMinutes, nurtureContext } = await import('../services/admin/adminLeadGuideEmailService.js');
+  const minutes = formatLeadMinutes({
+    summary: 'Amina wants the storefront and asked about the Essential plan.',
+    topics: ['storefront'],
+    decisions: ['Look at Essential'],
+    follow_ups: ['Send the signup note'],
+    action_items: [{ task: 'Email the plan' }],
+  });
+  assert.match(minutes, /storefront/);
+  assert.match(minutes, /Email the plan/);
+  const fromChat = nurtureContext({ source: 'conversation', conversation: 'user: I sell homes in Calgary', minutes });
+  assert.equal(fromChat.ok, true);
+  assert.equal(fromChat.source, 'conversation');
+  assert.match(fromChat.text, /Calgary/);
+  const fromMinutes = nurtureContext({ source: 'minutes', conversation: 'user: I sell homes in Calgary', minutes });
+  assert.equal(fromMinutes.ok, true);
+  assert.equal(fromMinutes.label, 'Meeting minutes');
+  assert.match(fromMinutes.text, /Essential/);
+  assert.equal(nurtureContext({ source: 'minutes', conversation: 'user: hi', minutes: '' }).ok, false);
+  assert.equal(nurtureContext({ source: 'conversation', conversation: '', minutes }).ok, false);
+});

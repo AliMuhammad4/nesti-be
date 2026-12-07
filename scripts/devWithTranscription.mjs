@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { freeDisk } from './freeDisk.mjs';
 import {
   appendTranscriptionWorkerLog,
   probeTranscriptionWorkerHealth,
@@ -18,6 +19,7 @@ import {
   transcriptionWorkerLogPath,
   waitForTranscriptionWorkerHealth,
 } from '../services/proChat/transcriptionWorkerRuntime.js';
+import { launcherStopWait } from '../services/proChat/transcriptionWorkerLifecycle.js';
 
 const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const isDevLaunch = process.env.npm_lifecycle_event === 'dev' && !process.argv.includes('--production');
@@ -466,13 +468,14 @@ function wireServerLifecycle(child) {
   });
 }
 
-// Ask the Ravi worker to leave LiveKit cleanly, so LiveKit doesn't keep
-// sending calls to a worker that is gone; force it after 6 s.
+// Ask the Ravi worker to leave LiveKit cleanly. A local restart waits 6 s.
+// A production deploy waits for the worker's drain before it is forced off.
 let raviStopRequested = false;
 
 function stopRaviWorker(child) {
   if (!child || child.exitCode !== null) return Promise.resolve();
   raviStopRequested = true;
+  const waitMs = launcherStopWait(isDevLaunch);
   return new Promise((resolve) => {
     const force = setTimeout(() => {
       try {
@@ -481,16 +484,17 @@ function stopRaviWorker(child) {
         // ignore
       }
       resolve();
-    }, 6000);
+    }, waitMs);
     child.once('exit', () => {
       clearTimeout(force);
       raviStopRequested = false;
       resolve();
     });
     try {
-      child.stdin?.write('shutdown\n');
+      if (isDevLaunch) child.stdin?.write('shutdown\n');
+      else child.kill('SIGTERM');
     } catch {
-      child.kill('SIGTERM');
+      try { child.kill('SIGTERM'); } catch { /* already gone */ }
     }
   });
 }
@@ -559,7 +563,7 @@ function shutdown(code = 0) {
       // ignore
     }
   }
-  const exit = setTimeout(() => process.exit(code), 7000);
+  const exit = setTimeout(() => process.exit(code), launcherStopWait(isDevLaunch) + 2000);
   stopRaviWorker(raviWorker).finally(() => {
     clearTimeout(exit);
     process.exit(code);
@@ -567,9 +571,9 @@ function shutdown(code = 0) {
 }
 
 const RAVI_WATCHED = {
-  workers: ['raviSalesAgent.js', 'raviSalesWorker.js'],
-  'workers/ravi': ['callBrief.js', 'callEnd.js', 'callLifecycle.js', 'callState.js', 'callTools.js', 'callerTurns.js', 'cloneVoice.js', 'lines.js', 'mongo.js', 'pipelineSave.js', 'prepareCall.js', 'quietCheckIn.js', 'raviAgent.js', 'replyLlm.js', 'session.js', 'startCall.js', 'text.js', 'transcript.js', 'turnLatency.js'],
-  'services/proChat': ['voiceSalesBrief.js', 'voiceAgentTurnService.js', 'spokenScript.js', 'replyPace.js', 'salesPipeline.js', 'salesQuestionGuides.js', 'voiceCallSummaryEmail.js'],
+  workers: ['raviSalesAgent.js', 'raviSalesWorker.js', 'raviVoiceTts.js'],
+  'workers/ravi': ['callBrief.js', 'callEnd.js', 'callLifecycle.js', 'callState.js', 'callTools.js', 'callerTurns.js', 'cloneVoice.js', 'dialogueTts.js', 'lines.js', 'mongo.js', 'pipelineSave.js', 'prepareCall.js', 'quietCheckIn.js', 'raviAgent.js', 'replyLlm.js', 'session.js', 'startCall.js', 'text.js', 'transcript.js', 'turnLatency.js'],
+  'services/proChat': ['callLanguage.js', 'voiceSalesBrief.js', 'voiceAgentTurnService.js', 'spokenScript.js', 'replyPace.js', 'salesPipeline.js', 'salesQuestionGuides.js', 'voiceCallSummaryEmail.js', 'recordingIngestionService.js'],
   'services/client': ['plans.js', 'entitlements.js'],
   'services/billing': ['plans.js', 'entitlements.js'],
 };
@@ -690,6 +694,13 @@ function watchRaviCode() {
 }
 
 if (isDevLaunch) takeLauncherLock();
+if (!isDevLaunch) {
+  const cleaned = freeDisk();
+  if (cleaned.freed > 0) {
+    const mb = (bytes) => `${Math.round(bytes / 1048576)} MB`;
+    console.log(`[${logTag}] Freed ${mb(cleaned.freed)} of disk. ${cleaned.free == null ? '' : `${mb(cleaned.free)} still free.`}`);
+  }
+}
 if (!isDevLaunch && ports.apiPort) {
   console.log(`[${logTag}] API port ${ports.apiPort}`);
 }
@@ -700,6 +711,10 @@ if (!isDevLaunch) {
     console.log(`[${logTag}] Worker ports moved off the API port: transcription ${ports.transcriptionPort}, Ravi ${ports.raviPort}`);
   }
 }
+// Open the API port before the workers finish registering. Each worker can
+// take up to 45 seconds, and Render needs the port open before that.
+server = startServer();
+wireServerLifecycle(server);
 worker = await startWorker();
 raviWorker = await startRaviWorker();
 // npm run dev restarts when code changes. npm start runs the same workers
@@ -708,8 +723,6 @@ if (isDevLaunch) {
   watchRaviCode();
   watchApiCode();
 }
-server = startServer();
-wireServerLifecycle(server);
 startHealthWatch();
 
 process.on('SIGINT', () => shutdown(0));

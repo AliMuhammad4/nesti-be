@@ -14,9 +14,11 @@ import {
   ttsModel,
   ttsVoice,
   voiceEngine,
+  callRole,
 } from '../../services/proChat/voiceSalesBrief.js';
 import { createLanguageTracker, languageMode } from '../../services/proChat/callLanguage.js';
 import { checkElevenLabs, voiceSetupProblem } from '../raviVoiceTts.js';
+import { resolveElevenVoice } from '../../services/proChat/elevenVoices.js';
 import { newCallState } from './callState.js';
 import { connectMongo, dbWaitMs, markMongoPrewarm, mongoReady, waitForMongo } from './mongo.js';
 import { callEndpointing, openSession, prewarmSession } from './session.js';
@@ -86,17 +88,37 @@ function offlineCall(metadata) {
   };
 }
 
+function keepLookingForCall(callId) {
+  let tries = 0;
+  const attempt = () => {
+    tries += 1;
+    ProfessionalCall.findById(callId).select('status').lean().then((row) => {
+      if (row || tries >= 6) return;
+      const timer = setTimeout(attempt, 200);
+      timer.unref?.();
+    }).catch(() => {});
+  };
+  const timer = setTimeout(attempt, 200);
+  timer.unref?.();
+}
+
 async function findCall(callId, metadata) {
   const isTest = /^admin-voice:test:/.test(text(metadata?.room_name)) || Boolean(metadata?.test);
-  // Test calls are saved in the background, so a fast click may reach here
-  // before the row exists. Three quick looks, then the offline fallback.
-  const tries = isTest ? 3 : 6;
-  for (let i = 0; callId && i < tries; i += 1) {
+  if (!callId) return isTest ? offlineCall(metadata) : null;
+  const first = await ProfessionalCall.findById(callId).select('status voice_target_type voice_target_id voice_agent_voice').lean();
+  if (first) return first;
+  // A test call is saved in the background, so the first miss uses the metadata
+  // and the row is checked again without holding the greeting.
+  if (isTest) {
+    keepLookingForCall(callId);
+    return offlineCall(metadata);
+  }
+  for (let i = 1; i < 6; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
     const row = await ProfessionalCall.findById(callId).select('status voice_target_type voice_target_id voice_agent_voice').lean();
     if (row) return row;
-    await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  return isTest ? offlineCall(metadata) : null;
+  return null;
 }
 
 export async function prepareCall(ctx) {
@@ -104,13 +126,21 @@ export async function prepareCall(ctx) {
   const metadata = parseMetadata(ctx.job.metadata);
   const callId = text(metadata.call_id);
   const join = watchJoin(callId);
-  const roomReady = connectRoom(ctx, callId);
+  const roomReady = connectRoom(ctx, callId).catch((error) => {
+    logger.warn(`Ravi could not join the room (${error?.message || 'unknown error'})`, { call_id: callId });
+    return { failed: true };
+  });
   join.stage('database');
   const dbReady = await waitForMongo(dbWaitMs());
   join.stage('call record');
   let call;
   let settings = null;
-  if (dbReady) {
+  const cached = lastCachedSettings();
+  if (dbReady && cached) {
+    settings = cached;
+    loadSalesSettings({ fresh: true }).catch(() => {});
+    call = await findCall(callId, metadata).catch(() => offlineCall(metadata));
+  } else if (dbReady) {
     [call, settings] = await Promise.all([
       findCall(callId, metadata).catch(() => offlineCall(metadata)),
       loadSalesSettings({ fresh: true }).catch(() => lastCachedSettings()),
@@ -129,8 +159,13 @@ export async function prepareCall(ctx) {
     return null;
   }
   const pipelineCall = voiceEngine({ ...(settings || {}), ...(metadata.test || {}) }.voice_engine) === 'pipeline';
-  const voicePrefs = { ...(settings || {}), ...(metadata.test || {}) };
-  const pickedVoice = text(settings?.clone_voice_id) || ttsVoice(voicePrefs.tts_voice);
+  const isTest = call.voice_target_type === 'test';
+  const testOverrides = isTest && metadata.test && typeof metadata.test === 'object' ? metadata.test : {};
+  const voicePrefs = { ...(settings || {}), ...testOverrides };
+  const testVoice = text(testOverrides.tts_voice);
+  const pickedVoice = isTest && testVoice
+    ? resolveElevenVoice(ttsVoice(testVoice))
+    : (text(settings?.clone_voice_id) || resolveElevenVoice(ttsVoice(voicePrefs.tts_voice)));
   const pickedModel = ttsModel(voicePrefs.tts_model);
   const loadedAt = Date.now();
   const elevenCall = pipelineCall;
@@ -141,8 +176,6 @@ export async function prepareCall(ctx) {
   // Open the session and the ElevenLabs socket BEFORE waiting on the room, so
   // the first greeting doesn't pay for the socket handshake. The session is
   // only started after the room and caller lookups come back.
-  const isTest = call.voice_target_type === 'test';
-  const testOverrides = isTest && metadata.test && typeof metadata.test === 'object' ? metadata.test : {};
   const tuned = { ...(settings || {}), ...testOverrides };
   const builtinVoice = allowedVoice(tuned.voice, allowedVoice(call.voice_agent_voice));
   const voiceCheck = setupProblem ? { ok: false, problem: setupProblem } : null;
@@ -163,14 +196,21 @@ export async function prepareCall(ctx) {
     engine: tuned,
     voiceCheck,
     callId,
+    phone: /^phone:/.test(text(ctx.job?.room?.name)),
   });
   const mode = languageMode(tuned.language_mode);
   prewarmSession(session, { urdu: mode !== 'english' });
   join.stage('room and caller');
-  const [caller] = await Promise.all([
+  const [caller, room] = await Promise.all([
     (dbReady ? loadCaller(call) : Promise.resolve({ name: '', note: '', userId: '', kind: call.voice_target_type })).catch(() => ({ name: '', note: '', userId: '', kind: call.voice_target_type })),
     roomReady,
   ]);
+  if (room?.failed) {
+    join.done();
+    try { await session.close?.(); } catch { /* already closed */ }
+    ctx.shutdown('room connect failed');
+    return null;
+  }
   const roomAt = Date.now();
   const otherRavi = [...(ctx.room?.remoteParticipants?.values?.() || [])].some((p) => p?.kind === ParticipantKind.AGENT);
   if (otherRavi) {
@@ -203,9 +243,11 @@ export async function prepareCall(ctx) {
   c.session = session;
   c.mode = mode;
   c.filterTurns = !(session.llm instanceof openai.realtime.RealtimeModel);
-  c.role = call.voice_target_type === 'lead'
-    ? 'client'
-    : (metadata.role || (call.voice_target_type === 'client' ? 'client' : 'agent'));
+  c.role = callRole({
+    targetType: call.voice_target_type,
+    metadataRole: metadata.role,
+    callerRole: caller?.role,
+  });
   c.languages = createLanguageTracker(c.mode);
   return c;
 }

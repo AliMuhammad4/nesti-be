@@ -5,8 +5,12 @@ const QUIET_LINES = {
   ur: ['کیا آپ لائن پر ہیں؟ میں آپ کی کیا مدد کر سکتا ہوں؟', 'کیا میں کسی اور چیز میں آپ کی مدد کر سکتا ہوں؟'],
 };
 
-export function quietLine(code, declines) {
-  const lines = QUIET_LINES[code];
+const QUIET_LINES_FEMALE = {
+  ur: ['کیا آپ لائن پر ہیں؟ میں آپ کی کیا مدد کر سکتی ہوں؟', 'کیا میں کسی اور چیز میں آپ کی مدد کر سکتی ہوں؟'],
+};
+
+export function quietLine(code, declines, female = false) {
+  const lines = (female && QUIET_LINES_FEMALE[code]) || QUIET_LINES[code];
   return lines ? lines[declines ? 1 : 0] : '';
 }
 
@@ -16,8 +20,13 @@ const MISSED_LINES = {
   pa: 'معاف کرنا، میں سن نئیں سکیا۔ تسیں اک وار فیر دس سکدے او؟',
 };
 
-export function missedLine(code) {
-  return MISSED_LINES[code] || '';
+const MISSED_LINES_FEMALE = {
+  ur: 'معاف کیجیے، میں سن نہیں سکی۔ کیا آپ ایک بار پھر کہہ سکتے ہیں؟',
+  pa: 'معاف کرنا، میں سن نئیں سکی۔ تسیں اک وار فیر دس سکدے او؟',
+};
+
+export function missedLine(code, female = false) {
+  return (female && MISSED_LINES_FEMALE[code]) || MISSED_LINES[code] || '';
 }
 
 const GOODBYE_LINES = {
@@ -25,8 +34,12 @@ const GOODBYE_LINES = {
   ur: 'ٹھیک ہے، میں اب کال ختم کرتا ہوں۔ اپنا خیال رکھیں۔',
 };
 
-export function goodbyeLine(code) {
-  return GOODBYE_LINES[code] || '';
+const GOODBYE_LINES_FEMALE = {
+  ur: 'ٹھیک ہے، میں اب کال ختم کرتی ہوں۔ اپنا خیال رکھیں۔',
+};
+
+export function goodbyeLine(code, female = false) {
+  return (female && GOODBYE_LINES_FEMALE[code]) || GOODBYE_LINES[code] || '';
 }
 
 const DECLINE_GOODBYE_LINES = {
@@ -45,8 +58,13 @@ const DROP_LINES = {
   pa: 'معاف کرنا، لائن اک پل لئی کٹ گئی سی، تسیں فیر دس سکدے او؟',
 };
 
-export function dropLine(code) {
-  return DROP_LINES[code] || DROP_LINES.en;
+const DROP_LINES_FEMALE = {
+  ur: 'معاف کیجیے، لائن ایک لمحے کے لیے کٹ گئی تھی، کیا آپ دوبارہ کہہ سکتے ہیں؟',
+  pa: 'معاف کرنا، لائن اک پل لئی کٹ گئی سی، تسیں فیر دس سکدے او؟',
+};
+
+export function dropLine(code, female = false) {
+  return (female && DROP_LINES_FEMALE[code]) || DROP_LINES[code] || DROP_LINES.en;
 }
 
 export const DROP_LINE_GAP_MS = 8000;

@@ -10,6 +10,20 @@ function reject(res) {
   return res.status(403).type('text/plain').send('Invalid Twilio signature');
 }
 
+function openWebhook(route, req, res) {
+  logger.info(`Twilio webhook received: ${route}`);
+  if (authorized(req)) {
+    logger.info(`Twilio webhook accepted: ${route}`);
+    return true;
+  }
+  const reason = String(process.env.TWILIO_AUTH_TOKEN || '').trim()
+    ? 'signature did not match'
+    : 'auth token missing';
+  logger.warn(`Twilio webhook rejected: ${route}. ${reason}`);
+  reject(res);
+  return false;
+}
+
 function authorized(req) {
   const authToken = String(process.env.TWILIO_AUTH_TOKEN || '').trim();
   if (!authToken) return false;
@@ -19,7 +33,7 @@ function authorized(req) {
 }
 
 export async function twilioVoiceWebhook(req, res) {
-  if (!authorized(req)) return reject(res);
+  if (!openWebhook('voice', req, res)) return;
   const call = await matchingCall(req.query.callId, req.body?.CallSid);
   const callId = call ? String(call._id) : String(req.query.callId || '');
   const twiml = buildVoiceTwiml({
@@ -30,7 +44,7 @@ export async function twilioVoiceWebhook(req, res) {
 }
 
 export async function twilioGatherWebhook(req, res) {
-  if (!authorized(req)) return reject(res);
+  if (!openWebhook('gather', req, res)) return;
   const call = await matchingCall(req.query.callId, req.body?.CallSid);
   const callId = call ? String(call._id) : '';
   const turn = await handleVoiceGather({
@@ -50,7 +64,7 @@ async function matchingCall(callId, callSid) {
 }
 
 export async function twilioStatusWebhook(req, res) {
-  if (!authorized(req)) return reject(res);
+  if (!openWebhook('status', req, res)) return;
   const call = await matchingCall(req.query.callId, req.body?.CallSid);
   const next = mapTwilioStatus(req.body?.CallStatus);
   if (call && next && shouldAdvanceCallStatus(call.status, next)) {
@@ -70,7 +84,7 @@ export async function twilioStatusWebhook(req, res) {
 }
 
 export async function twilioRecordingWebhook(req, res) {
-  if (!authorized(req)) return reject(res);
+  if (!openWebhook('recording', req, res)) return;
   const call = await matchingCall(req.query.callId, req.body?.CallSid);
   if (req.body?.RecordingStatus === 'completed' && call) {
     try {
@@ -84,7 +98,7 @@ export async function twilioRecordingWebhook(req, res) {
 }
 
 export async function twilioTranscriptionWebhook(req, res) {
-  if (!authorized(req)) return reject(res);
+  if (!openWebhook('transcription', req, res)) return;
   const callId = String(req.query.callId || req.body?.callId || '');
   const transcript = String(req.body?.TranscriptionText || req.body?.transcript || '').trim();
   if (callId && transcript) {

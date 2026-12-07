@@ -89,6 +89,11 @@ function killTrackedTranscriptionWorker() {
 
 // Under Render's default 30 s shutdown window, so live calls can finish on a deploy.
 export const SHUTDOWN_WAIT_MS = 25_000;
+export const DEV_STOP_MS = 6_000;
+
+export function launcherStopWait(isDev) {
+  return isDev ? DEV_STOP_MS : SHUTDOWN_WAIT_MS;
+}
 let shuttingDown = false;
 
 export function waitForChildExit(child, ms) {

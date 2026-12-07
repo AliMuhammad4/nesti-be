@@ -131,7 +131,7 @@ const PAIN_POINTS = [
   { id: 'find_pro', roles: ['client'], pattern: /\b(find|need|want|looking for) (a |an |the right )?(good )?(realtor|agent|broker|lawyer|professional)s?\b|\btrust\w*\b/i, label: 'finding the right professional', connect: { client: 'professional matching with an agent, broker, or lawyer who fits them' }, follow: ['pros', 'matching', 'compatibility'], plan: 'essential' },
   { id: 'first_time', roles: ['client'], pattern: /\bfirst[- ]time\b|\bfirst (home|house|property)\b|\b(don'?t|do not) know (where|how) to start\b|\bconfus\w*|\boverwhelm\w*/i, label: 'first-time uncertainty', connect: { client: 'a personalized planning dashboard that walks them through each step' }, follow: ['learn', 'confidence', 'dashboard'], plan: 'planning' },
   { id: 'investing', roles: ['client'], pattern: /\binvest\w*|\brental\b|\bcash ?flow\b|\broi\b|\bportfolio\b/i, label: 'investing', connect: { client: 'investment scenario calculators and property comparisons' }, follow: ['learn', 'budget'], plan: 'analysis' },
-  { id: 'home_search', roles: ['client'], pattern: /\b(looking for|want|need|find|buy|have) (a |an )?(house|home|condo|townhouse|property|place|apartment)\b|\blistings?\b|\bavailable\b/i, label: 'finding a home', connect: { client: 'property recommendations and a matched local agent who can share listings' }, follow: ['areas', 'budget', 'timeline'], plan: 'essential' },
+  { id: 'home_search', roles: ['client'], pattern: /\b(looking for|want|need|find|buy|have) (a |an )?(house|home|condo|townhouse|property|place|apartment)\b|\blistings?\b|\bavailable\b/i, label: 'finding a home', connect: { client: 'a match with a real estate agent for the search, a mortgage broker for financing, and a real estate lawyer for closing' }, follow: ['areas', 'budget', 'timeline'], plan: 'essential' },
 ];
 
 const ROLE_HINTS = [
@@ -469,6 +469,10 @@ export function createSalesPipeline(role, { roleKnown, questions, faqAnswer } = 
     const p = pipeline();
     const parts = [`Sales pipeline (${state.roleKnown ? p.label : 'role not known yet'}).`];
     if (!state.roleKnown) parts.push('First learn whether they are a realtor, a mortgage broker, or a real estate lawyer.');
+    if (/(?:\.\.\.|…)\s*$|\b(?:so currently|i'?m not|i am not)\s*[.]*$/i.test(state.lastCaller || '')) {
+      parts.push('They stopped mid-sentence. Ask them to finish, in one short sentence. Do not guess the rest. Do not name a plan or a price.');
+      return parts.join(' ');
+    }
     const known = Object.entries(state.answers).slice(-5).map(([id, value]) => `${id}: "${short(value)}"`);
     parts.push(known.length ? `Already known, never ask again: ${known.join('; ')}.` : 'Nothing is known yet.');
     if (state.ack) parts.push(`They just answered your question. Open with a short warm acknowledgement in your own words, like: "${state.ack}"`);
@@ -495,8 +499,7 @@ export function createSalesPipeline(role, { roleKnown, questions, faqAnswer } = 
     } else if (why) {
       state.offered = '';
       const picks = pickSiteFeatures(audience, { pains: state.pains, questions: Object.keys(state.answers) }).map((item) => `${item.title} (${item.description})`);
-      const plan = state.pitched || state.outcome === 'declined' ? null : recommendPlan(state.role, state.pains, state.answers);
-      parts.push(`They asked why they need Nesti. Answer in two short sentences with these features from the Nesti website, tied to what they told you: ${picks.join('; ')}.${plan ? ` Then name the ${plan.name} plan with its monthly price from the plan facts, and ask if they would like to start it or see a demo.` : ' Do not pitch a plan again.'}`);
+      parts.push(`They asked how Nesti is different or why they need it. Answer in two short sentences with these features from the Nesti website, tied to what they told you: ${picks.join('; ')}. Do not name a plan or a price in this reply. Then ask one short question about what they want next.`);
     } else if (state.pitched) {
       state.offered = '';
       parts.push(state.nextStep || state.nextOffered

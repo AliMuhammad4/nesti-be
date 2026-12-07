@@ -1,7 +1,7 @@
 import { PROFESSIONAL_TYPE } from '../../constants/roles.js';
 
 const DEFAULT_STOREFRONT_TEMPLATE_IDS = Object.freeze({
-  [PROFESSIONAL_TYPE.AGENT]: 'agent-investor',
+  [PROFESSIONAL_TYPE.AGENT]: 'agent-newcomer',
   [PROFESSIONAL_TYPE.MORTGAGE_BROKER]: 'mortgage_broker-renewal',
   [PROFESSIONAL_TYPE.LAWYER]: 'lawyer-newcomer',
 });

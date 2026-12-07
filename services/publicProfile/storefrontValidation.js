@@ -178,6 +178,33 @@ const BROKER_EMBER_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const BROKER_NORTHMERE_TEMPLATE_ID = 'mortgage_broker-northmere';
+const BROKER_NORTHMERE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'mortgage-calculator',
+  'mortgage-programs',
+  'services',
+  'guidance',
+  'credentials',
+  'testimonials',
+  'about',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_ASHFORD_TEMPLATE_ID = 'mortgage_broker-ashford';
+const BROKER_ASHFORD_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'mortgage-calculator',
+  'mortgage-programs',
+  'services',
+  'guidance',
+  'credentials',
+  'testimonials',
+  'about',
+  'cta',
+  'footer',
+]);
 const AGENT_ATELIER_TEMPLATE_ID = 'agent-atelier';
 const AGENT_FRONT_DOOR_TEMPLATE_ID = 'agent-front-door';
 const AGENT_FRONT_DOOR_BLOCK_TYPES = Object.freeze([
@@ -213,6 +240,72 @@ const AGENT_NORTHMERE_BLOCK_TYPES = Object.freeze([
   'guidance',
   'faq',
   'cta',
+  'footer',
+]);
+const AGENT_ASHFORD_TEMPLATE_ID = 'agent-ashford';
+const AGENT_ASHFORD_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_SOLENNE_TEMPLATE_ID = 'agent-solenne';
+const AGENT_SOLENNE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'guidance',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_SOLENNE_TEMPLATE_ID = 'mortgage_broker-solenne';
+const BROKER_SOLENNE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'mortgage-programs',
+  'services',
+  'mortgage-calculator',
+  'guidance',
+  'testimonials',
+  'credentials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const LAWYER_SOLENNE_TEMPLATE_ID = 'lawyer-solenne';
+const LAWYER_SOLENNE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'practice-areas',
+  'services',
+  'role-details',
+  'guidance',
+  'testimonials',
+  'credentials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const LAWYER_JUSTICA_TEMPLATE_ID = 'lawyer-justica';
+const LAWYER_JUSTICA_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'role-details',
+  'practice-areas',
+  'credentials',
+  'services',
+  'testimonials',
+  'guidance',
   'footer',
 ]);
 const AGENT_ATELIER_BLOCK_TYPES = Object.freeze([
@@ -716,6 +809,24 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     return [...BROKER_EMBER_BLOCK_TYPES];
   }
   if (
+    role === PROFESSIONAL_TYPE.MORTGAGE_BROKER
+    && templateId === BROKER_NORTHMERE_TEMPLATE_ID
+  ) {
+    return [...BROKER_NORTHMERE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.MORTGAGE_BROKER
+    && templateId === BROKER_ASHFORD_TEMPLATE_ID
+  ) {
+    return [...BROKER_ASHFORD_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.MORTGAGE_BROKER
+    && templateId === BROKER_SOLENNE_TEMPLATE_ID
+  ) {
+    return [...BROKER_SOLENNE_BLOCK_TYPES];
+  }
+  if (
     role === PROFESSIONAL_TYPE.AGENT
     && templateId === AGENT_REALEST_PRIME_TEMPLATE_ID
   ) {
@@ -750,6 +861,30 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === AGENT_NORTHMERE_TEMPLATE_ID
   ) {
     return [...AGENT_NORTHMERE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_ASHFORD_TEMPLATE_ID
+  ) {
+    return [...AGENT_ASHFORD_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_SOLENNE_TEMPLATE_ID
+  ) {
+    return [...AGENT_SOLENNE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_SOLENNE_TEMPLATE_ID
+  ) {
+    return [...LAWYER_SOLENNE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_JUSTICA_TEMPLATE_ID
+  ) {
+    return [...LAWYER_JUSTICA_BLOCK_TYPES];
   }
   return [
     ...SHARED_BLOCK_TYPES,

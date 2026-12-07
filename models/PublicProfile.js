@@ -94,7 +94,7 @@ const storefrontRevisionSchema = new mongoose.Schema({
 
 const storefrontTemplatePurchaseSchema = new mongoose.Schema({
   template_id: { type: String, required: true, maxlength: 100 },
-  tier: { type: String, enum: ['free', 'basic', 'standard', 'premium'], default: 'free' },
+  tier: { type: String, enum: ['free', 'basic', 'standard', 'premium', 'elite'], default: 'free' },
   amount: { type: Number, default: 0, min: 0 },
   currency: { type: String, default: 'usd', maxlength: 8 },
   billing_interval: { type: String, default: 'month', maxlength: 16 },

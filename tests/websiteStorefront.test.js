@@ -24,10 +24,10 @@ test('website drafts keep pages on the published revision without changing the h
   const about = hero('hero-about');
   const draft = {
     blocks: [home],
-    template: { id: 'agent-atelier', name: 'Premium Real Estate Agent', version: '2' },
+    template: { id: 'agent-premium-estate', name: 'Premium Estate', version: '2' },
     brandKit: { primary_color: '#1C1917', font_family: 'Playfair Display' },
     website: {
-      name: 'Premium Real Estate Agent',
+      name: 'Premium Estate',
       active_page_id: 'home',
       pages: [
         {
@@ -104,7 +104,7 @@ test('website draft validation accepts saved header and footer presets with cont
   const block = hero();
   const makeDraft = (header_variant, footer_variant = 'signature') => ({
     blocks: [block],
-    template: { id: 'agent-atelier', version: '2' },
+    template: { id: 'agent-premium-estate', version: '2' },
     website: {
       settings: {
         header_variant,

@@ -95,7 +95,7 @@ test('storefront draft validation accepts safe element editing data on site and 
   const result = saveStorefrontDraftSchema.validate({
     draft: {
       blocks: [block],
-      template: { id: 'agent-atelier' },
+      template: { id: 'agent-premium-estate' },
       website: {
         pages: [{
           id: 'home',
@@ -309,15 +309,15 @@ test('storefront draft validation preserves all editable brand settings', () => 
 
 test('template draft collection preserves legacy and per-template revisions', () => {
   const legacy = createDraftRevision({
-    template: { id: 'agent-classic' },
+    template: { id: 'agent-neighborhood' },
     blocks: [{ id: 'hero-classic', type: 'hero', data: {} }],
   });
   const investor = createDraftRevision({
-    template: { id: 'agent-investor' },
+    template: { id: 'agent-newcomer' },
     blocks: [{ id: 'hero-investor', type: 'hero', data: {} }],
   });
   const newerClassic = createDraftRevision({
-    template: { id: 'agent-classic' },
+    template: { id: 'agent-neighborhood' },
     blocks: [{ id: 'hero-classic-new', type: 'hero', data: {} }],
   });
 
@@ -325,27 +325,27 @@ test('template draft collection preserves legacy and per-template revisions', ()
   const serialized = serializeStorefrontDrafts({ draft: legacy, drafts: [investor, newerClassic] });
 
   assert.equal(drafts.length, 2);
-  assert.equal(drafts.find((draft) => draft.template.id === 'agent-classic').blocks[0].id, 'hero-classic-new');
-  assert.deepEqual(serialized.map((draft) => draft.template.id).sort(), ['agent-classic', 'agent-investor']);
+  assert.equal(drafts.find((draft) => draft.template.id === 'agent-neighborhood').blocks[0].id, 'hero-classic-new');
+  assert.deepEqual(serialized.map((draft) => draft.template.id).sort(), ['agent-neighborhood', 'agent-newcomer']);
 });
 
 test('active storefront draft resolves the selected per-template revision before legacy draft', () => {
   const classic = createDraftRevision({
-    template: { id: 'agent-classic' },
+    template: { id: 'agent-neighborhood' },
     blocks: [{ id: 'classic-hero', type: 'hero' }],
   });
   const community = createDraftRevision({
-    template: { id: 'agent-community-expert' },
+    template: { id: 'agent-neighborhood' },
     blocks: [{ id: 'community-hero', type: 'hero' }],
   });
 
   const active = activeStorefrontDraft({
     draft: classic,
     drafts: [classic, community],
-    active_template_id: 'agent-community-expert',
+    active_template_id: 'agent-neighborhood',
   });
 
-  assert.equal(active.template.id, 'agent-community-expert');
+  assert.equal(active.template.id, 'agent-neighborhood');
   assert.equal(active.blocks[0].id, 'community-hero');
 });
 
@@ -381,23 +381,23 @@ test('storefront draft validation allows repeated block types but rejects duplic
   assert.ok(unknownBrandKit.error);
 });
 
-test('community expert AI draft has 14 valid blocks and preserves the full brand kit', () => {
+test('agent default AI draft uses role block set and preserves the full brand kit', () => {
   assert.equal(generateStorefrontDraftSchema.validate({
-    template_key: 'agent-community-expert',
+    template_key: 'agent-newcomer',
     brand_kit: {
       secondary_color: '#334155',
       font_family: 'Manrope',
     },
   }).error, undefined);
 
-  const blocks = generateDefaultStorefrontBlocks('agent', 'agent-community-expert', {
-    headline: 'Know the neighborhood',
-    tagline: 'Local guidance',
-    about: 'A community-focused agent.',
-    services: [{ title: 'Relocation', description: 'Move locally.', cta_text: 'Learn More' }],
+  const blocks = generateDefaultStorefrontBlocks('agent', 'agent-newcomer', {
+    headline: 'Welcome to your first market',
+    tagline: 'Calm guidance for newcomers',
+    about: 'A newcomer-focused agent.',
+    services: [{ title: 'Orientation', description: 'Learn the market.', cta_text: 'Learn More' }],
   });
   const revision = createGeneratedDraftRevision({
-    template_key: 'agent-community-expert',
+    template_key: 'agent-newcomer',
     storefront_blocks: blocks,
     brand_kit: {
       logo_dark_url: 'https://cdn.example.com/dark.svg',
@@ -413,11 +413,9 @@ test('community expert AI draft has 14 valid blocks and preserves the full brand
     primary_color: '#17152b',
   });
 
-  assert.equal(revision.blocks.length, 14);
+  assert.equal(revision.blocks.length, 9);
   assert.deepEqual(revision.blocks.map((block) => block.type), [
-    'hero', 'featured-listings', 'role-details', 'about', 'services', 'expertise',
-    'seller-performance', 'seller-sold-results', 'seller-case-study', 'seller-credentials',
-    'testimonials', 'guidance', 'cta', 'footer',
+    'hero', 'expertise', 'role-details', 'about', 'properties', 'testimonials', 'services', 'guidance', 'cta',
   ]);
   assert.equal(revision.brandKit.profile_photo_url, 'https://cdn.example.com/profile.jpg');
   assert.equal(revision.brandKit.logo_dark_url, 'https://cdn.example.com/dark.svg');
@@ -572,13 +570,14 @@ test('mortgage broker classic AI blocks use the focused lead template policy', (
     'practice-snapshot',
     'mortgage-programs',
     'services',
+    'guidance',
     'role-details',
     'broker-compensation',
     'faq',
     'cta',
     'footer',
   ]);
-  assert.equal(blocks[0].content.broker_design_version, 16);
+  assert.equal(blocks[0].content.broker_design_version, 17);
 });
 
 test('mortgage broker renewal AI blocks match the free template allowlist', () => {
@@ -641,7 +640,7 @@ test('storefront block types are constrained by professional role', () => {
   assert.deepEqual(
     allowedStorefrontBlockTypes('mortgage_broker', 'mortgage_broker-classic'),
     [
-      'hero', 'about', 'practice-snapshot', 'mortgage-programs', 'services',
+      'hero', 'about', 'practice-snapshot', 'mortgage-programs', 'services', 'guidance',
       'role-details', 'broker-compensation', 'faq', 'cta', 'footer',
     ],
   );
@@ -708,10 +707,7 @@ test('storefront block types are constrained by professional role', () => {
     { id: 'seller-credentials', type: 'seller-credentials', data: { content: {} } },
   ];
   [
-    'agent-seller-expert',
-    'agent-luxury-advisor',
     'agent-first-home',
-    'agent-community-expert',
     'agent-newcomer',
   ].forEach((templateId) => {
     const sellerProofDraft = validateStorefrontDraftForRole({
@@ -722,9 +718,9 @@ test('storefront block types are constrained by professional role', () => {
   });
 
   [
-    { templateId: 'agent-classic', role: 'agent' },
-    { templateId: 'agent-seller-expert', role: 'mortgage_broker' },
-    { templateId: 'agent-luxury-advisor', role: 'lawyer' },
+    { templateId: 'agent-neighborhood', role: 'agent' },
+    { templateId: 'agent-commercial', role: 'mortgage_broker' },
+    { templateId: 'agent-premium-estate', role: 'lawyer' },
   ].forEach(({ templateId, role }) => {
     const sellerProofDraft = validateStorefrontDraftForRole({
       template: { id: templateId },
@@ -922,7 +918,7 @@ test('storefront content allows richer hero fields used by newer templates', () 
   const rejected = saveStorefrontDraftSchema.validate({
     draft: {
       blocks: [{ id: 'hero-1', type: 'hero', data: { enabled: true, content: tooMany, layout: {}, style: {} } }],
-      template: { id: 'agent-classic' },
+      template: { id: 'agent-neighborhood' },
     },
   });
   assert.ok(rejected.error);

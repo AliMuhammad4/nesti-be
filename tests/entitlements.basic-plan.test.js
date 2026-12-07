@@ -9,6 +9,7 @@ import {
   getPlanLimits,
   getPlanLimitsForSubscription,
   getEffectivePlan,
+  getStorefrontVisitorCapabilities,
 } from '../services/billing/entitlements.js';
 
 function mockSubscription(planKey, status = 'active') {
@@ -98,4 +99,24 @@ test('enterprise unlocks the voice agent and call history', () => {
   assert.equal(hasFeature(enterprise, FEATURES.VOICE_AGENT), true);
   assert.equal(hasFeature(enterprise, FEATURES.CALL_HISTORY), true);
   assert.equal(hasFeature(mockSubscription('standard'), FEATURES.VOICE_AGENT), false);
+});
+
+test('storefront visitor capabilities hide voice and advanced AI on Basic', () => {
+  const basic = getStorefrontVisitorCapabilities(mockSubscription('basic'));
+  const standard = getStorefrontVisitorCapabilities(mockSubscription('standard'));
+  const enterprise = getStorefrontVisitorCapabilities(mockSubscription('enterprise'));
+
+  assert.equal(basic.crm_inquiry, true);
+  assert.equal(basic.ravi_studio, false);
+  assert.equal(basic.advanced_ai, false);
+  assert.equal(basic.calendar, false);
+  assert.equal(basic.voice, false);
+
+  assert.equal(standard.ravi_studio, true);
+  assert.equal(standard.advanced_ai, true);
+  assert.equal(standard.calendar, true);
+  assert.equal(standard.voice, false);
+
+  assert.equal(enterprise.voice, true);
+  assert.equal(enterprise.calendar, true);
 });

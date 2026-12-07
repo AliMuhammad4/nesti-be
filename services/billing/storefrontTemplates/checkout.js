@@ -163,11 +163,22 @@ export async function createStorefrontTemplateCheckoutSession(user, templateId) 
     return { ok: true, free: true, template };
   }
 
-  if (userHasStorefrontTemplateAccess(profile, template.template_id)) {
-    return { ok: true, alreadyUnlocked: true, template };
+  const subscription = await Subscription.findOne({ user_id: user._id });
+  if (userHasStorefrontTemplateAccess(profile, template.template_id, subscription)) {
+    return {
+      ok: true,
+      alreadyUnlocked: true,
+      included_by_plan: Boolean(
+        Number(template.amount || 0) > 0
+        && !profile.storefront?.template_purchases?.some((purchase) => (
+          normalizeTemplateId(purchase?.template_id) === template.template_id
+          && String(purchase?.stripe_subscription_id || '').trim()
+        )),
+      ),
+      template,
+    };
   }
 
-  const subscription = await Subscription.findOne({ user_id: user._id });
   const customerId = await ensureStripeCustomerForUser(user, subscription, { planKey: 'template' });
   const frontendUrl = getBillingFrontendOrigin();
   if (!frontendUrl) {
@@ -312,9 +323,10 @@ export async function confirmStorefrontTemplateCheckoutSession(user, sessionId, 
     return { ok: false, code: 404, message: 'Public profile not found.' };
   }
 
+  const platform = await Subscription.findOne({ user_id: user._id }).lean();
   return {
     ok: true,
     template: validation.template,
-    entitlements: serializeStorefrontTemplateEntitlements(profile),
+    entitlements: serializeStorefrontTemplateEntitlements(profile, platform),
   };
 }

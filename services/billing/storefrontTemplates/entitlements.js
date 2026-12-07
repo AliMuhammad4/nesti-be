@@ -52,11 +52,26 @@ export async function getStorefrontTemplateEntitlementsForUser(userId) {
   await refreshStorefrontTemplateSubscriptionsForUser(userId).catch(() => null);
   const profile = await PublicProfile.findOne({ user_id: userId });
   if (!profile) return { ok: false, code: 404, message: 'Public profile not found.' };
+  const platformSubscription = await Subscription.findOne({ user_id: userId }).lean();
   await ensureFreeStorefrontTemplateUnlock(profile);
+  // Keep plan-included paid templates in the unlocked cache without wiping purchase rows.
+  if (platformSubscription) {
+    const entitlementsPreview = serializeStorefrontTemplateEntitlements(profile, platformSubscription);
+    const nextUnlocked = Array.isArray(entitlementsPreview.unlocked_template_ids)
+      ? entitlementsPreview.unlocked_template_ids
+      : [];
+    const prev = Array.isArray(profile.storefront?.unlocked_template_ids)
+      ? profile.storefront.unlocked_template_ids
+      : [];
+    if (nextUnlocked.join('|') !== prev.join('|')) {
+      profile.storefront = profile.storefront || {};
+      profile.storefront.unlocked_template_ids = nextUnlocked;
+    }
+  }
   if (profile.isModified('storefront')) await profile.save();
   const entitlements = await attachOverduePaymentActions(
     profile,
-    serializeStorefrontTemplateEntitlements(profile),
+    serializeStorefrontTemplateEntitlements(profile, platformSubscription),
   );
   return { ok: true, entitlements };
 }

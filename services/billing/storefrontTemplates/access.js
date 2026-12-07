@@ -1,4 +1,6 @@
 import PublicProfile from '../../../models/PublicProfile.js';
+import { getEffectivePlan } from '../entitlements.js';
+import { hasPaidProfessionalAccess } from '../subscriptionShared.js';
 import {
   FREE_TEMPLATE_IDS,
   displayAmountForTemplate,
@@ -7,6 +9,8 @@ import {
   listStorefrontTemplateTiers,
   lockedTemplateMessage,
   normalizeTemplateId,
+  planIncludesStorefrontTemplateTier,
+  planLabelForStorefrontInclusion,
   storefrontTemplateSupportsProfile,
 } from './tiers.js';
 
@@ -56,8 +60,15 @@ function latestPurchaseForTemplate(profile, templateId) {
   }, null);
 }
 
-export function serializePaidTemplateSubscriptions(profile) {
-  const { templates } = serializeStorefrontTemplateEntitlements(profile);
+export function planGrantsStorefrontTemplateAccess(subscription, template) {
+  if (!template || !subscription) return false;
+  if (!hasPaidProfessionalAccess(subscription)) return false;
+  const planKey = getEffectivePlan(subscription);
+  return planIncludesStorefrontTemplateTier(planKey, template.tier);
+}
+
+export function serializePaidTemplateSubscriptions(profile, subscription = null) {
+  const { templates } = serializeStorefrontTemplateEntitlements(profile, subscription);
   return templates
     .filter((template) => {
       if (Number(template.amount || 0) <= 0 || !template.subscription) return false;
@@ -78,6 +89,9 @@ export function serializePaidTemplateSubscriptions(profile) {
         cancel_at_period_end: Boolean(template.subscription.cancel_at_period_end),
         current_period_end: template.subscription.current_period_end,
         manageable: Boolean(template.subscription.manageable),
+        access_source: template.access_source,
+        included_by_plan: Boolean(template.included_by_plan),
+        plan_overlap: Boolean(template.plan_overlap),
         stripe_subscription_id: String(purchase?.stripe_subscription_id || '').trim(),
         stripe_invoice_id: String(purchase?.stripe_invoice_id || '').trim(),
       };
@@ -100,7 +114,7 @@ export function templatePurchaseGrantsAccess(purchase = {}) {
   return false;
 }
 
-export function userHasStorefrontTemplateAccess(profile, templateId) {
+export function userHasStorefrontTemplateAccess(profile, templateId, subscription = null) {
   const normalizedTemplateId = normalizeTemplateId(templateId);
   if (!normalizedTemplateId) return false;
   const template = getStorefrontTemplateTier(normalizedTemplateId);
@@ -110,13 +124,17 @@ export function userHasStorefrontTemplateAccess(profile, templateId) {
   const purchases = Array.isArray(profile?.storefront?.template_purchases)
     ? profile.storefront.template_purchases
     : [];
-  return purchases.some((purchase) => (
+  const purchased = purchases.some((purchase) => (
     normalizeTemplateId(purchase.template_id) === normalizedTemplateId
     && templatePurchaseGrantsAccess(purchase)
   ));
+  if (purchased) return true;
+
+  // Plan inclusion is additive — never revokes an active template purchase.
+  return planGrantsStorefrontTemplateAccess(subscription, template);
 }
 
-export function serializeStorefrontTemplateEntitlements(profile) {
+export function serializeStorefrontTemplateEntitlements(profile, subscription = null) {
   const compatibleFreeTemplateIds = [...FREE_TEMPLATE_IDS].filter((templateId) => (
     storefrontTemplateSupportsProfile(getStorefrontTemplateTier(templateId), profile)
   ));
@@ -128,9 +146,23 @@ export function serializeStorefrontTemplateEntitlements(profile) {
       .filter((purchase) => templatePurchaseGrantsAccess(purchase))
       .map((purchase) => purchase.template_id),
   );
+  const planKey = subscription && hasPaidProfessionalAccess(subscription)
+    ? getEffectivePlan(subscription)
+    : '';
+  const planLabel = planLabelForStorefrontInclusion(planKey);
+  const unlockedFromPlan = uniqueTemplateIds(
+    listStorefrontTemplateTiers()
+      .filter((template) => (
+        storefrontTemplateSupportsProfile(template, profile)
+        && planIncludesStorefrontTemplateTier(planKey, template.tier)
+        && !isStorefrontTemplateFree(template.template_id)
+      ))
+      .map((template) => template.template_id),
+  );
   const unlockedTemplateIds = uniqueTemplateIds([
     ...compatibleFreeTemplateIds,
     ...unlockedFromPurchases,
+    ...unlockedFromPlan,
   ]);
 
   const latestPurchaseByTemplate = new Map();
@@ -146,6 +178,16 @@ export function serializeStorefrontTemplateEntitlements(profile) {
   });
 
   return {
+    packaging: {
+      plan_key: planKey || null,
+      included_through_tier: planKey ? (
+        planKey === 'enterprise' ? 'premium'
+          : planKey === 'standard' ? 'standard'
+            : 'free'
+      ) : 'free',
+      elite_a_la_carte: true,
+      elite_note: 'Elite templates stay $99/mo and are never included in Nesti plans.',
+    },
     templates: listStorefrontTemplateTiers().map((template) => {
       const purchase = latestPurchaseByTemplate.get(template.template_id) || null;
       const hasSubscription = Boolean(String(purchase?.stripe_subscription_id || '').trim());
@@ -153,13 +195,25 @@ export function serializeStorefrontTemplateEntitlements(profile) {
       const rawStatus = String(purchase?.subscription_status || '').toLowerCase();
       const status = rawStatus === 'lifetime' ? 'active' : (rawStatus || (hasSubscription || hasCheckout ? 'active' : ''));
       const periodEnd = purchase ? templatePurchasePeriodEnd(purchase) : null;
+      const purchaseUnlocks = unlockedFromPurchases.includes(template.template_id);
+      const planUnlocks = unlockedFromPlan.includes(template.template_id);
+      const freeUnlocks = compatibleFreeTemplateIds.includes(template.template_id);
       const unlocked = (
         storefrontTemplateSupportsProfile(template, profile)
         && unlockedTemplateIds.includes(template.template_id)
       );
+      let accessSource = 'locked';
+      if (freeUnlocks) accessSource = 'free';
+      else if (purchaseUnlocks) accessSource = 'purchase';
+      else if (planUnlocks) accessSource = 'plan';
+      const planOverlap = Boolean(purchaseUnlocks && planUnlocks && hasSubscription);
       return {
         ...template,
         unlocked,
+        access_source: accessSource,
+        included_by_plan: planUnlocks,
+        included_plan_label: planUnlocks ? planLabel : '',
+        plan_overlap: planOverlap,
         display_amount: displayAmountForTemplate(template),
         billing_interval: template.interval || 'month',
         subscription: purchase && (hasSubscription || hasCheckout) ? {
@@ -168,7 +222,7 @@ export function serializeStorefrontTemplateEntitlements(profile) {
           current_period_end: periodEnd,
           billing_interval: purchase.billing_interval || template.interval || 'month',
           legacy_lifetime: false,
-          manageable: hasSubscription && unlocked && isActiveTemplateSubscriptionStatus(status || 'active'),
+          manageable: hasSubscription && isActiveTemplateSubscriptionStatus(status || 'active'),
         } : null,
       };
     }),
@@ -187,7 +241,8 @@ export async function ensureFreeStorefrontTemplateUnlock(profile) {
       changed = true;
     }
   });
-  // Drop paid templates that no longer have an active monthly period.
+  // Drop paid templates that no longer have an active monthly period or plan grant.
+  // Callers that know the platform subscription should re-check with userHasStorefrontTemplateAccess(..., subscription).
   const nextUnlocked = unlocked.filter((templateId) => {
     if (isStorefrontTemplateFree(templateId)) return true;
     return userHasStorefrontTemplateAccess(profile, templateId);
@@ -199,7 +254,7 @@ export async function ensureFreeStorefrontTemplateUnlock(profile) {
   return changed;
 }
 
-export async function assertStorefrontTemplateAccess(userId, templateId) {
+export async function assertStorefrontTemplateAccess(userId, templateId, subscription = null) {
   const profile = await PublicProfile.findOne({ user_id: userId }).lean();
   if (!profile) return { ok: false, code: 404, message: 'Public profile not found.' };
   const template = getStorefrontTemplateTier(templateId);
@@ -207,7 +262,7 @@ export async function assertStorefrontTemplateAccess(userId, templateId) {
   if (!storefrontTemplateSupportsProfile(template, profile)) {
     return { ok: false, code: 400, message: 'This template is not available for your professional type.' };
   }
-  if (userHasStorefrontTemplateAccess(profile, template.template_id)) return { ok: true };
+  if (userHasStorefrontTemplateAccess(profile, template.template_id, subscription)) return { ok: true };
   return {
     ok: false,
     code: 402,

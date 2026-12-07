@@ -14,6 +14,7 @@ import {
 } from '../analytics/leadKpiService.js';
 import { serializePublishedStorefront } from './storefrontService.js';
 import { userHasStorefrontTemplateAccess } from '../billing/storefrontTemplatePurchases.js';
+import { getStorefrontVisitorCapabilities } from '../billing/entitlements.js';
 import {
   publicProfileUnavailableResponse,
   userCanServePublicProfile,
@@ -125,6 +126,7 @@ async function loadFullProfileContext(professionalUserId, professionalType) {
     professionalProfile,
     latestInviteLink,
     embedDoc,
+    subscription,
   ] = await Promise.all([
     isLawyer ? null : getLeadKpiSummary(professionalUserId, { days: 30 }).catch(() => null),
     isLawyer ? 0 : countClosedSellerLeads(professionalUserId).catch(() => 0),
@@ -154,6 +156,9 @@ async function loadFullProfileContext(professionalUserId, professionalType) {
       .sort({ createdAt: -1 })
       .lean()
       .catch(() => null),
+    import('../billing/subscriptionReadService.js')
+      .then(({ getSubscriptionForRead }) => getSubscriptionForRead({ _id: professionalUserId }, { refresh: false }))
+      .catch(() => null),
   ]);
 
   return {
@@ -166,6 +171,7 @@ async function loadFullProfileContext(professionalUserId, professionalType) {
     professionalProfile,
     latestInviteLink,
     embedDoc,
+    subscription,
   };
 }
 
@@ -237,6 +243,7 @@ export function serializeFullPublicProfile(profile, professionalUserId, context)
     professional_name: profile.user_id
       ? `${profile.user_id.first_name} ${profile.user_id.last_name}`
       : null,
+    storefront_capabilities: getStorefrontVisitorCapabilities(context.subscription),
   };
 }
 
@@ -363,10 +370,14 @@ export async function getPublishedStorefrontBySlugService(slug) {
   const published = serializePublishedStorefront(profile.storefront);
   if (!published) return publicProfileUnavailableResponse();
 
+  const subscription = await import('../billing/subscriptionReadService.js')
+    .then(({ getSubscriptionForRead }) => getSubscriptionForRead({ _id: profile.user_id }, { refresh: false }))
+    .catch(() => null);
+
   const publishedTemplateId = String(published?.template?.id || '').trim();
   if (
     publishedTemplateId
-    && !userHasStorefrontTemplateAccess(profile, publishedTemplateId)
+    && !userHasStorefrontTemplateAccess(profile, publishedTemplateId, subscription)
   ) {
     return publicProfileUnavailableResponse();
   }
@@ -378,6 +389,7 @@ export async function getPublishedStorefrontBySlugService(slug) {
       storefront: {
         slug: profile.slug,
         published,
+        capabilities: getStorefrontVisitorCapabilities(subscription),
       },
     },
   };

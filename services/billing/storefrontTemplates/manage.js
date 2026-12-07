@@ -1,4 +1,5 @@
 import PublicProfile from '../../../models/PublicProfile.js';
+import Subscription from '../../../models/Subscription.js';
 import { getStripeClient } from '../stripeClient.js';
 import {
   getStorefrontTemplateTier,
@@ -10,6 +11,10 @@ import {
   userHasStorefrontTemplateAccess,
 } from './access.js';
 import { normalizeStripeId, syncStorefrontTemplateSubscription } from './unlock.js';
+
+async function platformSubscriptionForUser(userId) {
+  return Subscription.findOne({ user_id: userId }).lean();
+}
 
 function findManageableTemplatePurchase(profile, templateId) {
   const normalizedTemplateId = normalizeTemplateId(templateId);
@@ -54,21 +59,23 @@ export async function cancelStorefrontTemplateSubscriptionForUser(user, template
   if (['canceled', 'incomplete_expired', 'unpaid'].includes(status)) {
     await syncStorefrontTemplateSubscription(stripeSubscription);
     const refreshed = await PublicProfile.findOne({ user_id: user._id }).lean();
+    const platform = await platformSubscriptionForUser(user._id);
     return {
       ok: true,
       alreadyCanceled: true,
       template,
-      entitlements: serializeStorefrontTemplateEntitlements(refreshed),
+      entitlements: serializeStorefrontTemplateEntitlements(refreshed, platform),
     };
   }
 
   if (stripeSubscription.cancel_at_period_end) {
     const refreshed = await PublicProfile.findOne({ user_id: user._id }).lean();
+    const platform = await platformSubscriptionForUser(user._id);
     return {
       ok: true,
       alreadyScheduled: true,
       template,
-      entitlements: serializeStorefrontTemplateEntitlements(refreshed),
+      entitlements: serializeStorefrontTemplateEntitlements(refreshed, platform),
     };
   }
 
@@ -87,10 +94,11 @@ export async function cancelStorefrontTemplateSubscriptionForUser(user, template
   });
   await syncStorefrontTemplateSubscription(updated);
   const refreshed = await PublicProfile.findOne({ user_id: user._id }).lean();
+  const platform = await platformSubscriptionForUser(user._id);
   return {
     ok: true,
     template,
-    entitlements: serializeStorefrontTemplateEntitlements(refreshed),
+    entitlements: serializeStorefrontTemplateEntitlements(refreshed, platform),
   };
 }
 
@@ -130,11 +138,12 @@ export async function resumeStorefrontTemplateSubscriptionForUser(user, template
   }
   if (!stripeSubscription.cancel_at_period_end) {
     const refreshed = await PublicProfile.findOne({ user_id: user._id }).lean();
+    const platform = await platformSubscriptionForUser(user._id);
     return {
       ok: true,
       alreadyActive: true,
       template,
-      entitlements: serializeStorefrontTemplateEntitlements(refreshed),
+      entitlements: serializeStorefrontTemplateEntitlements(refreshed, platform),
     };
   }
 
@@ -152,10 +161,11 @@ export async function resumeStorefrontTemplateSubscriptionForUser(user, template
   });
   await syncStorefrontTemplateSubscription(updated);
   const refreshed = await PublicProfile.findOne({ user_id: user._id }).lean();
+  const platform = await platformSubscriptionForUser(user._id);
   return {
     ok: true,
     template,
-    entitlements: serializeStorefrontTemplateEntitlements(refreshed),
+    entitlements: serializeStorefrontTemplateEntitlements(refreshed, platform),
   };
 }
 
@@ -179,9 +189,12 @@ export async function unpublishStorefrontIfTemplateAccessLost(userId, templateId
 
   const publishedTemplateId = publishedTemplateIdFromProfile(profile);
   if (!publishedTemplateId || publishedTemplateId !== template.template_id) return null;
-  if (userHasStorefrontTemplateAccess(profile, publishedTemplateId)) return null;
+  const platform = await platformSubscriptionForUser(userId);
+  if (userHasStorefrontTemplateAccess(profile, publishedTemplateId, platform)) return null;
 
   profile.storefront.published = null;
+  // Keep public /professional/{slug} from advertising a dead "live" page.
+  profile.enabled = false;
   await profile.save();
   return profile;
 }

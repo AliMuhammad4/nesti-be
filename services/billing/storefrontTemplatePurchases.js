@@ -3,7 +3,9 @@
  * Prefer importing from `./storefrontTemplates/index.js` in new code.
  */
 export {
+  PLAN_INCLUDED_STOREFRONT_TIER_MAX,
   STOREFRONT_TEMPLATE_TIERS,
+  STOREFRONT_TIER_ORDER,
   assertStorefrontTemplateAccess,
   cancelStorefrontTemplateSubscriptionForUser,
   confirmStorefrontTemplateCheckoutSession,
@@ -11,8 +13,14 @@ export {
   ensureFreeStorefrontTemplateUnlock,
   getStorefrontTemplateEntitlementsForUser,
   getStorefrontTemplateTier,
+  isStorefrontTemplateFlagship,
   isStorefrontTemplateFree,
+  listStorefrontFlagshipTemplates,
   listStorefrontTemplateTiers,
+  lockedTemplateMessage,
+  maxStorefrontTierForPlan,
+  planGrantsStorefrontTemplateAccess,
+  planIncludesStorefrontTemplateTier,
   resumeStorefrontTemplateSubscriptionForUser,
   selectReusableStorefrontTemplateCheckout,
   serializePaidTemplateSubscriptions,

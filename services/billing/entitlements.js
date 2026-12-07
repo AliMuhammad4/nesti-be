@@ -148,6 +148,17 @@ export function canRunVoiceAgent(subscription) {
   return getEffectivePlan(subscription) === SUBSCRIPTION_PLAN.ENTERPRISE;
 }
 
+/** Visitor-facing storefront gates. Safe to expose on public pages. */
+export function getStorefrontVisitorCapabilities(subscription) {
+  return Object.freeze({
+    ravi_studio: hasFeature(subscription, FEATURES.ASSISTANT_PROFESSIONAL),
+    advanced_ai: hasFeature(subscription, FEATURES.CHATBOT_EMOTIONAL),
+    calendar: hasFeature(subscription, FEATURES.CALENDAR_INTEGRATION),
+    voice: hasFeature(subscription, FEATURES.VOICE_AGENT),
+    crm_inquiry: true,
+  });
+}
+
 export function hasFeature(subscription, featureKey) {
   const feature = String(featureKey || '').trim();
   if (!feature) return false;

@@ -10,8 +10,8 @@ import User from '../models/User.js';
 import { PROFESSIONAL_TYPE, PROFESSIONAL_TYPE_VALUES } from '../constants/roles.js';
 import { validateWidgetRoleAgainstProfile } from '../utils/embedWidgetRole.js';
 import { embedGenerateBodySchema, embedPatchBodySchema } from '../schemas/chatSchemas.js';
-import { FEATURES } from '../services/billing/entitlements.js';
-import { loadAppliedAssistantSetting } from '../services/professionalAssistant/professionalAssistantService.js';
+import { FEATURES, getStorefrontVisitorCapabilities } from '../services/billing/entitlements.js';
+import { loadAppliedAssistantSetting } from '../services/professionalAssistant/professionalAssistantService.js';
 import { isEmbedPaused, mergeEmbedWidgetSettings, serializeOwnerEmbed } from '../services/chat/embedSettings.js';
 
 const generateEmbedToken = async (req, res, next) => {
@@ -77,9 +77,12 @@ const resolveEmbed = async (req, res, next) => {
     const embed = await ChatbotEmbedUrl.findOne({ token: req.params.token });
     if (!embed) return res.status(404).json({ success: false, message: 'Invalid embed token' });
 
-    const [user, prof] = await Promise.all([
+    const [user, prof, subscription] = await Promise.all([
       User.findById(embed.user_id).select('first_name last_name profile_image').lean(),
       ProfessionalProfile.findOne({ user_id: embed.user_id }).select('full_name professional_type').lean(),
+      import('../services/billing/subscriptionReadService.js')
+        .then(({ getSubscriptionForRead }) => getSubscriptionForRead({ _id: embed.user_id }, { refresh: false }))
+        .catch(() => null),
     ]);
 
     const profileImage =
@@ -96,6 +99,7 @@ const resolveEmbed = async (req, res, next) => {
       || embed.widget_role
       || null;
 
+    const capabilities = getStorefrontVisitorCapabilities(subscription);
     const assistantSetting = await loadAppliedAssistantSetting(embed.user_id);
     const assistantIdentity = assistantSetting
       ? {
@@ -105,18 +109,28 @@ const resolveEmbed = async (req, res, next) => {
           bot_persona_title: assistantSetting.bot_persona_title,
           welcome_message: assistantSetting.welcome_message,
           consent_line: assistantSetting.consent_line || '',
-          personalities: assistantSetting.personalities || [],
-          communication_style: assistantSetting.communication_style || '',
-          response_length: assistantSetting.response_length || 'balanced',
-          qualification_questions: assistantSetting.qualification_questions || [],
-          next_actions: assistantSetting.next_actions || [],
+          // Advanced AI / studio fields stay hidden unless the plan allows them.
+          personalities: capabilities.advanced_ai ? (assistantSetting.personalities || []) : [],
+          communication_style: capabilities.advanced_ai ? (assistantSetting.communication_style || '') : '',
+          response_length: capabilities.ravi_studio
+            ? (assistantSetting.response_length || 'balanced')
+            : 'balanced',
+          qualification_questions: capabilities.ravi_studio
+            ? (assistantSetting.qualification_questions || [])
+            : [],
+          next_actions: capabilities.ravi_studio
+            ? (assistantSetting.next_actions || [])
+            : ['collect_contact', 'save_lead'],
           business_name: assistantSetting.business_name || '',
           brand_colors: assistantSetting.brand_colors || null,
           logo_url: assistantSetting.logo_url || '',
           avatar_url: assistantSetting.avatar_url || '',
-          client_types: assistantSetting.client_types || [],
-          qualification_templates: assistantSetting.qualification_templates || null,
-          offer_property_matches: assistantSetting.offer_property_matches !== false,
+          client_types: capabilities.ravi_studio ? (assistantSetting.client_types || []) : [],
+          qualification_templates: capabilities.ravi_studio
+            ? (assistantSetting.qualification_templates || null)
+            : null,
+          offer_property_matches: capabilities.advanced_ai
+            && assistantSetting.offer_property_matches !== false,
         }
       : null;
 
@@ -128,6 +142,7 @@ const resolveEmbed = async (req, res, next) => {
       widget_settings: embed.widget_settings || {},
       is_active: !isEmbedPaused(embed),
       assistant_identity: assistantIdentity,
+      capabilities,
       profile_image: profileImage,
       host_display_name: hostDisplayName,
     });

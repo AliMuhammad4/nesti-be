@@ -23,6 +23,7 @@ import { validateStorefrontDraftForRole } from './storefrontValidation.js';
 import { defaultStorefrontTemplateIdForRole } from './storefrontTemplateDefaults.js';
 import {
   getStorefrontTemplateTier,
+  lockedTemplateMessage,
   storefrontTemplateSupportsProfile,
   userHasStorefrontTemplateAccess,
 } from '../billing/storefrontTemplatePurchases.js';
@@ -585,12 +586,12 @@ export const publishStorefrontService = async (userId, draft = null, expected = 
   if (!planAllowsPublish && templateAccess.tier !== 'free') {
     return publishPlanRequired();
   }
-  if (!userHasStorefrontTemplateAccess(profile, templateAccess.template_id)) {
+  if (!userHasStorefrontTemplateAccess(profile, templateAccess.template_id, subscription)) {
     return {
       status: 402,
       body: {
         success: false,
-        message: `${templateAccess.name} is a ${templateAccess.tier} template. Subscribe for ${templateAccess.amount / 100} USD/month before publishing.`,
+        message: lockedTemplateMessage(templateAccess),
         template: templateAccess,
       },
     };

@@ -3,11 +3,15 @@ import Subscription from '../../../models/Subscription.js';
 import { getStripeClient } from '../stripeClient.js';
 import { getStripeSubscriptionPeriodEnd, isStripeResourceMissing } from '../subscriptionShared.js';
 import logger from '../../../utils/logger.js';
+import { getEffectivePlan } from '../entitlements.js';
+import { hasPaidProfessionalAccess } from '../subscriptionShared.js';
 import {
   FREE_TEMPLATE_IDS,
   getStorefrontTemplateTier,
   isStorefrontTemplateFree,
+  listStorefrontTemplateTiers,
   normalizeTemplateId,
+  planIncludesStorefrontTemplateTier,
   storefrontTemplateSupportsProfile,
 } from './tiers.js';
 import {
@@ -108,7 +112,7 @@ async function loadCustomerTemplateSubscriptions(stripe, customerId) {
   return { byId, byTemplateId };
 }
 
-function reconcileUnlockedTemplates(profile) {
+function reconcileUnlockedTemplates(profile, subscription = null) {
   const purchases = profile.storefront?.template_purchases || [];
   const compatibleFreeIds = [...FREE_TEMPLATE_IDS].filter((templateId) => (
     storefrontTemplateSupportsProfile(getStorefrontTemplateTier(templateId), profile)
@@ -116,7 +120,21 @@ function reconcileUnlockedTemplates(profile) {
   const unlockedFromPurchases = purchases
     .filter((purchase) => templatePurchaseGrantsAccess(purchase))
     .map((purchase) => purchase.template_id);
-  const nextUnlocked = uniqueTemplateIds([...compatibleFreeIds, ...unlockedFromPurchases]);
+  const planKey = subscription && hasPaidProfessionalAccess(subscription)
+    ? getEffectivePlan(subscription)
+    : '';
+  const unlockedFromPlan = listStorefrontTemplateTiers()
+    .filter((template) => (
+      storefrontTemplateSupportsProfile(template, profile)
+      && planIncludesStorefrontTemplateTier(planKey, template.tier)
+      && !isStorefrontTemplateFree(template.template_id)
+    ))
+    .map((template) => template.template_id);
+  const nextUnlocked = uniqueTemplateIds([
+    ...compatibleFreeIds,
+    ...unlockedFromPurchases,
+    ...unlockedFromPlan,
+  ]);
   const currentUnlocked = uniqueTemplateIds(profile.storefront?.unlocked_template_ids);
   if (
     nextUnlocked.length !== currentUnlocked.length
@@ -179,7 +197,8 @@ async function runRefresh(userId) {
     }
   }
 
-  reconcileUnlockedTemplates(profile);
+  const subscription = await Subscription.findOne({ user_id: userId }).lean();
+  reconcileUnlockedTemplates(profile, subscription);
   if (profile.isModified()) await profile.save();
 
   return PublicProfile.findOne({ user_id: userId }).select(PROFILE_SELECT).lean();

@@ -40,6 +40,8 @@ const leadProfileSchema = new mongoose.Schema(
       currency: { type: String, default: '' },
       confidence: { type: String, enum: ['low', 'medium', 'high'], default: 'low' },
     },
+    nurture_opted_out: { type: Boolean, default: false },
+    nurture_opted_out_at: { type: Date, default: null },
     contact_preferences: {
       preferred_contact_method: { type: String },
       best_time_to_contact: { type: String },
@@ -166,5 +168,9 @@ const leadProfileSchema = new mongoose.Schema(
 
 leadProfileSchema.index({ 'ownership.user_id': 1, updatedAt: -1, createdAt: -1 });
 leadProfileSchema.index({ 'ownership.user_id': 1, 'lifecycle.last_seen_at': -1 });
+leadProfileSchema.index(
+  { 'ownership.user_id': 1 },
+  { partialFilterExpression: { nurture_opted_out: true } },
+);
 
 export default mongoose.model('LeadProfile', leadProfileSchema);

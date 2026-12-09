@@ -273,8 +273,7 @@ export async function placePhoneCall({
   const apiSecret = text(process.env.LIVEKIT_API_SECRET);
   const client = sip || (host && apiKey && apiSecret ? new SipClient(host, apiKey, apiSecret, { failover: false }) : null);
   if (!client) return { ok: false, status: 503, message: 'LiveKit is not configured' };
-  // Ravi is sent in only after Twilio accepts the call. A trial rejection must not leave Ravi waiting in an empty room.
-  const dialing = Promise.resolve().then(() => client.createSipParticipant(trunk, destination, roomName, {
+  const sipCall = Promise.resolve().then(() => client.createSipParticipant(trunk, destination, roomName, {
     fromNumber: text(process.env.TWILIO_FROM_NUMBER) || undefined,
     participantIdentity: `phone:${destination}`,
     participantName: 'Caller',
@@ -285,7 +284,8 @@ export async function placePhoneCall({
     maxCallDuration: PHONE_MAX_CALL_SECONDS,
     timeout: PHONE_DIAL_TIMEOUT_SECONDS,
     krispEnabled: true,
-  })).then(async () => {
+  }));
+  const dialing = sipCall.then(async () => {
     try {
       const dispatched = await dispatch({ roomName, callId, role, greeting });
       if (!dispatched?.ok) return { ok: false, detail: dispatched?.message || 'Ravi could not join the call' };
@@ -294,7 +294,7 @@ export async function placePhoneCall({
       return { ok: false, detail: explainPhoneFailure(error) };
     }
   }, (error) => ({ ok: false, detail: explainPhoneFailure(error) }));
-  return { ok: true, dialing };
+  return { ok: true, dialing, answered: sipCall };
 }
 
 function earlyDialResult(dialing) {
@@ -320,7 +320,7 @@ function earlyDialResult(dialing) {
   });
 }
 
-function watchPhoneDial({ callId, roomName, dialing }) {
+function watchPhoneDial({ callId, roomName, dialing, answered }) {
   const endUnanswered = async (reason) => {
     const message = text(reason).slice(0, 500);
     const ended = await ProfessionalCall.updateOne(
@@ -349,6 +349,7 @@ function watchPhoneDial({ callId, roomName, dialing }) {
     });
   }, PHONE_RING_DEADLINE_MS);
   deadline.unref?.();
+  Promise.resolve(answered).then(() => clearTimeout(deadline), () => {});
   Promise.resolve(dialing).then((result) => {
     clearTimeout(deadline);
     if (result?.ok !== false) return;
@@ -495,7 +496,7 @@ export async function startAdminVoiceCall({
       { _id: call._id, status: 'connecting' },
       { $set: { status: 'ringing', invited_at: new Date() } },
     );
-    watchPhoneDial({ callId: call._id, roomName, dialing: placed.dialing });
+    watchPhoneDial({ callId: call._id, roomName, dialing: placed.dialing, answered: placed.answered });
   } else {
     await ProfessionalCall.updateOne(
       { _id: call._id, status: { $in: ['connecting', 'ringing'] } },

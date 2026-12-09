@@ -6,10 +6,10 @@ import { PROFESSIONAL_TYPE_VALUES } from '../constants/roles.js';
 import { supportEmail } from '../constants/support.js';
 import { BILLING_PLANS } from '../services/billing/plans.js';
 import { CLIENT_PLANS } from '../services/client/plans.js';
-import { sendIdempotentEmail } from '../services/email/emailDeliveryService.js';
+import { queueDirectEmail } from '../services/email/emailDeliveryService.js';
 import { appBaseUrl, renderTrialNoticeEmail } from '../services/email/userLifecycleEmails.js';
 
-export const trialNoticeDeps = { sendIdempotentEmail };
+export const trialNoticeDeps = { queueDirectEmail };
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -29,7 +29,8 @@ function noticeKind(endsAt, now) {
 }
 
 async function sendNotice({ user, role, endsAt, kind }) {
-  const flag = kind === 'ending' ? 'trial_notices.ending_sent_at' : 'trial_notices.ended_sent_at';
+  const sentFlag = kind === 'ending' ? 'trial_notices.ending_sent_at' : 'trial_notices.ended_sent_at';
+  const queuedFlag = kind === 'ending' ? 'trial_notices.ending_queued_at' : 'trial_notices.ended_queued_at';
   const isPro = PROFESSIONAL_TYPE_VALUES.includes(role);
   const { subject, html, text } = renderTrialNoticeEmail({
     firstName: user.first_name,
@@ -41,7 +42,7 @@ async function sendNotice({ user, role, endsAt, kind }) {
   });
   // The delivery key is unique per user, trial end and notice, so restarts and several
   // instances never send the same notice twice.
-  const result = await trialNoticeDeps.sendIdempotentEmail({
+  const result = await trialNoticeDeps.queueDirectEmail({
     email: user.email,
     subject,
     message: text,
@@ -50,8 +51,12 @@ async function sendNotice({ user, role, endsAt, kind }) {
     source: `trial_${kind}`,
     replyTo: supportEmail(),
   });
+  if (result?.alreadySent) {
+    await User.updateOne({ _id: user._id }, { $set: { [sentFlag]: new Date(), [queuedFlag]: new Date() } });
+    return true;
+  }
   if (result?.success) {
-    await User.updateOne({ _id: user._id }, { $set: { [flag]: new Date() } });
+    await User.updateOne({ _id: user._id }, { $set: { [queuedFlag]: new Date() } });
     return true;
   }
   if (!result?.inProgress) logger.warn('Trial notice email not sent', { kind, user_id: String(user._id) });
@@ -63,7 +68,8 @@ const USER_FIELDS = '_id email first_name role is_active trial_notices client_tr
 function eligible(user, kind) {
   if (!user || user.is_active === false || !String(user.email || '').trim()) return false;
   const sentAt = kind === 'ending' ? user.trial_notices?.ending_sent_at : user.trial_notices?.ended_sent_at;
-  return !sentAt;
+  const queuedAt = kind === 'ending' ? user.trial_notices?.ending_queued_at : user.trial_notices?.ended_queued_at;
+  return !sentAt && !queuedAt;
 }
 
 /** Professionals on the app-only free trial (no Stripe subscription, not paid). */
@@ -73,11 +79,14 @@ async function professionalNotices(now) {
     $or: [{ stripe_subscription_id: { $exists: false } }, { stripe_subscription_id: null }, { stripe_subscription_id: '' }],
     trial_end: { $gt: new Date(now - ENDED_LOOKBACK_MS), $lte: new Date(now + DAY_MS) },
   }).select('user_id trial_end status').lean();
+  const userIds = subs.filter((sub) => noticeKind(sub.trial_end, now)).map((sub) => sub.user_id);
+  const users = userIds.length ? await User.find({ _id: { $in: userIds } }).select(USER_FIELDS).lean() : [];
+  const usersById = new Map(users.map((user) => [String(user._id), user]));
   let sent = 0;
   for (const sub of subs) {
     const kind = noticeKind(sub.trial_end, now);
     if (!kind) continue;
-    const user = await User.findById(sub.user_id).select(USER_FIELDS).lean();
+    const user = usersById.get(String(sub.user_id));
     if (!user || !PROFESSIONAL_TYPE_VALUES.includes(user.role) || !eligible(user, kind)) continue;
     if (await sendNotice({ user, role: user.role, endsAt: sub.trial_end, kind })) sent += 1;
   }
@@ -91,12 +100,15 @@ async function clientNotices(now) {
     is_active: { $ne: false },
     client_trial_ends_at: { $gt: new Date(now - ENDED_LOOKBACK_MS), $lte: new Date(now + DAY_MS) },
   }).select(USER_FIELDS).lean();
+  const paidIds = users.length
+    ? await ClientSubscription.distinct('user_id', { user_id: { $in: users.map((user) => user._id) }, status: { $in: CLIENT_PAID_STATUSES } })
+    : [];
+  const paidUsers = new Set(paidIds.map(String));
   let sent = 0;
   for (const user of users) {
     const kind = noticeKind(user.client_trial_ends_at, now);
     if (!kind || !eligible(user, kind)) continue;
-    const paid = await ClientSubscription.exists({ user_id: user._id, status: { $in: CLIENT_PAID_STATUSES } });
-    if (paid) continue;
+    if (paidUsers.has(String(user._id))) continue;
     if (await sendNotice({ user, role: 'client', endsAt: user.client_trial_ends_at, kind })) sent += 1;
   }
   return sent;

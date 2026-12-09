@@ -159,11 +159,8 @@ export function fieldsForVoiceOutcome(outcome, row) {
     return { pipeline_stage: 'calling' };
   }
   if (value === 'declined') {
-    return {
-      close_outcome: 'lost',
-      status: 'resolved',
-      closed_at: new Date(),
-    };
+    if (stage === 'ready') return {};
+    return { pipeline_stage: 'calling' };
   }
   return {};
 }

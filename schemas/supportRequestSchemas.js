@@ -13,4 +13,5 @@ export const supportRequestNoteSchema = Joi.object({
 export const supportRequestReplySchema = Joi.object({
   subject: Joi.string().trim().max(200).allow('').optional(),
   message: Joi.string().trim().min(1).max(10000).required(),
+  operation_id: Joi.string().trim().pattern(/^[A-Za-z0-9_-]{8,80}$/).optional(),
 });

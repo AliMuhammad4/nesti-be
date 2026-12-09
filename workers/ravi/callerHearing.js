@@ -2,8 +2,9 @@ import logger from '../../utils/logger.js';
 import { SPEECH_CAP_MS } from './callerPresence.js';
 
 const PARTIAL_LOG_MS = 5000;
-const NO_TEXT_WAIT_MS = 8000;
-const WAITING_MAX_MS = 10_000;
+// Urdu finals from the hearing model have arrived about 9 s after the caller stopped, with no partials before that.
+export const NO_TEXT_WAIT_MS = 12000;
+const WAITING_MAX_MS = 13_000;
 // Shorter sounds are usually a cough or a click, not a lost sentence.
 const MISSED_MIN_SPEECH_MS = 800;
 export const HEARD_GRACE_MS = 3000;
@@ -23,6 +24,17 @@ export function watchCallerHearing(c) {
   let partialTimer = null;
   const noTextTimers = new Set();
   c.heard = heard;
+  c.dropPhantomFinal = () => {
+    const target = heard.lastFinal;
+    heard.lastFinal = null;
+    heard.allFinals = Math.max(0, heard.allFinals - 1);
+    heard.sinceRavi.finals = Math.max(0, heard.sinceRavi.finals - 1);
+    if (!target || target.finals < 1) return;
+    target.finals -= 1;
+    if (target.finals === 0 && target.stopAt && !heard.waiting.includes(target) && heard.current !== target) {
+      heard.waiting.unshift(target);
+    }
+  };
   c.heardAt = 0;
   c.callerBusy = () => {
     if (c.callerPresent && c.speechStartedAt && Date.now() - c.speechStartedAt >= SPEECH_CAP_MS) {
@@ -79,6 +91,7 @@ export function watchCallerHearing(c) {
     if (event?.isFinal) {
       heard.allFinals += 1;
       heard.sinceRavi.finals += 1;
+      heard.lastFinal = target || null;
       if (!target) return;
       target.finals += 1;
       if (heard.waiting[0] === target) heard.waiting.shift();

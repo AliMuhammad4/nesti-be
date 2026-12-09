@@ -139,19 +139,14 @@ function phoneCallNeedsReason(call) {
   return ['ended', 'failed', 'connecting', 'ringing'].includes(call.status);
 }
 
-function nearestTwilioError(call, alerts) {
+function nearestTwilioError(call, alerts, items) {
   const at = new Date(call.createdAt).getTime();
-  let best = null;
-  let gap = 2 * 60 * 1000;
-  for (const alert of alerts) {
-    if (!alert?.at || alert.at < at - 5_000) continue;
-    const diff = alert.at - at;
-    if (diff >= 0 && diff < gap) {
-      gap = diff;
-      best = alert;
-    }
-  }
-  return best;
+  const crowded = items.some((other) => other !== call
+    && String(other?.room_name || '').startsWith('phone:')
+    && Math.abs(new Date(other.createdAt).getTime() - at) < 90_000);
+  if (crowded) return null;
+  const close = alerts.filter((alert) => alert?.at && alert.at >= at - 5_000 && alert.at - at < 30_000);
+  return close.length === 1 ? close[0] : null;
 }
 
 async function fillPhoneFailures(items) {
@@ -162,7 +157,7 @@ async function fillPhoneFailures(items) {
   const alerts = result.items || [];
   if (!alerts.length) return;
   await Promise.all(waiting.map(async (call) => {
-    const alert = nearestTwilioError(call, alerts);
+    const alert = nearestTwilioError(call, alerts, items);
     if (!alert) return;
     const message = callFailureMessage(alert.line).slice(0, 500);
     const stuck = ['connecting', 'ringing'].includes(call.status);

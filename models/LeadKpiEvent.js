@@ -36,6 +36,10 @@ const leadKpiEventSchema = new mongoose.Schema(
 
 leadKpiEventSchema.index({ user_id: 1, occurred_at: -1 });
 leadKpiEventSchema.index({ user_id: 1, event_type: 1, occurred_at: -1 });
+leadKpiEventSchema.index(
+  { user_id: 1, event_type: 1, 'metadata.dedupe_key': 1 },
+  { unique: true, partialFilterExpression: { 'metadata.dedupe_key': { $type: 'string' } } },
+);
 
 const LeadKpiEvent = mongoose.model('LeadKpiEvent', leadKpiEventSchema, 'lead_kpi_events');
 

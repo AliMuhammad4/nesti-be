@@ -13,6 +13,9 @@ import { ensureTranscriptionWorkerRunning, ensureRaviWorkerRunning } from './ser
 import { assertJwtSecretConfigured } from './utils/jwtSecret.js';
 import { dedupeCredentialDocuments, grandfatherExistingCredentials } from './services/credentials/credentialMigration.js';
 import { resumePendingAdminLeadFollowUps } from './services/admin/adminLeadGuideEmailService.js';
+import { startEmailOutbox } from './jobs/emailOutboxJob.js';
+import { prepareBulkNurtureIndexes } from './controllers/nurtureBulkController.js';
+import { releaseProcessSendLocks } from './services/nurture/nurtureSendLog.js';
 import { confirmTwilioTrunk } from './services/proChat/twilioVoiceService.js';
 import { ensureDefaultAdmin } from './scripts/ensureDefaultAdmin.js';
 import './models/index.js';
@@ -20,6 +23,10 @@ import './models/index.js';
 const PORT = process.env.PORT || 5000;
 
 const httpServer = http.createServer(app);
+
+process.on('unhandledRejection', (reason) => {
+  logger.error('Unhandled promise rejection', { message: reason?.message || String(reason) });
+});
 
 async function startServer() {
   assertJwtSecretConfigured();
@@ -49,6 +56,9 @@ async function startServer() {
       .catch((error) => logger.warn(`LiveKit SIP not connected. Reason: ${error?.message || 'trunk check failed'}`));
     scheduleMonthlyRewardJob();
     scheduleNurtureFollowupJob();
+    void prepareBulkNurtureIndexes();
+    void releaseProcessSendLocks();
+    startEmailOutbox();
     scheduleTrialNoticeJob();
     scheduleCalendlyWebhookRetryJob();
     void resumePendingAdminLeadFollowUps().catch((error) => {

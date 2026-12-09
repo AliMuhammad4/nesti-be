@@ -186,6 +186,7 @@ test('listAdminSalesPipelineService counts the full filtered lead set instead of
   const pageDocs = allDocs.slice(0, 2);
 
   try {
+    bag.stub((await import('../models/LandingChatSetting.js')).default, 'findOne', () => ({ lean: async () => null }));
     bag.stub(EnterpriseInquiry, 'aggregate', async (pipeline) => {
       assert.ok(pipeline.some((step) => step.$facet?.filtered));
       assert.ok(pipeline.some((step) => step.$facet?.counts));
@@ -212,6 +213,49 @@ test('listAdminSalesPipelineService counts the full filtered lead set instead of
   }
 });
 
+test('the pipeline counts leads that have not received an email', async () => {
+  const { buildAdminSalesPipelineAggregation, guideEmailIsRecent, recentSalesEmailSince } = await import('../services/admin/adminSalesPipelineService.js');
+  const pipeline = buildAdminSalesPipelineAggregation({ needs_email: '1' }, { skip: 0, limit: 9, activeOnly: false });
+  const countGroup = pipeline.find((step) => step.$facet?.counts).$facet.counts[0].$group;
+  assert.equal(countGroup.needs_email.$sum.$cond[0].$and[0].$ne[0], '$close_outcome');
+  assert.match(JSON.stringify(pipeline.at(-1).$facet.items[0].$match), /guide_emails/);
+  const since = recentSalesEmailSince(new Date('2026-12-08T00:00:00.000Z'));
+  assert.equal(guideEmailIsRecent({ status: 'sent', sent_at: '2026-12-05T00:00:00.000Z' }, since), true);
+  assert.equal(guideEmailIsRecent({ status: 'sent', sent_at: '2026-11-01T00:00:00.000Z' }, since), false);
+  assert.equal(guideEmailIsRecent({ status: 'failed', sent_at: '2026-12-07T00:00:00.000Z' }, since), false);
+  assert.equal(guideEmailIsRecent({ status: 'queued' }, since), true);
+  const recentId = '507f1f77bcf86cd799439099';
+  const filtered = buildAdminSalesPipelineAggregation(
+    { needs_email: '1' },
+    { skip: 0, limit: 9, activeOnly: false, recent: { ids: [recentId], emails: ['a@example.com'] }, since },
+  );
+  const match = JSON.stringify(filtered.at(-1).$facet.items[0].$match);
+  assert.match(match, new RegExp(recentId));
+  assert.match(match, /a@example.com/);
+});
+
+test('a stopped 15-day nurture job stays stopped and a server lock cannot be switched on', async () => {
+  const NurtureJobControl = (await import('../models/NurtureJobControl.js')).default;
+  const { nurtureCycleGate, saveNurtureFollowupEnabled } = await import('../jobs/nurtureFollowupJob.js');
+  const originalFind = NurtureJobControl.findOne;
+  const previous = process.env.ENABLE_NURTURE_FOLLOWUP_JOB;
+  NurtureJobControl.findOne = () => ({
+    select() { return { lean: async () => ({ enabled: false }) }; },
+    lean: async () => ({ enabled: false }),
+  });
+  try {
+    assert.equal(await nurtureCycleGate(), 'stopped');
+    process.env.ENABLE_NURTURE_FOLLOWUP_JOB = 'false';
+    assert.equal(await nurtureCycleGate(), 'locked');
+    const saved = await saveNurtureFollowupEnabled(true);
+    assert.equal(saved.status, 409);
+  } finally {
+    NurtureJobControl.findOne = originalFind;
+    if (previous === undefined) delete process.env.ENABLE_NURTURE_FOLLOWUP_JOB;
+    else process.env.ENABLE_NURTURE_FOLLOWUP_JOB = previous;
+  }
+});
+
 test('listAdminSalesPipelineService active board puts joined leads in ready and lost leads in closed', async () => {
   const bag = createRestoreBag();
   const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
@@ -230,6 +274,7 @@ test('listAdminSalesPipelineService active board puts joined leads in ready and 
   try {
     const filteredDocs = [allDocs, [allDocs[0]], [allDocs[2]], [allDocs[1]]];
     const aggregateCalls = [];
+    bag.stub((await import('../models/LandingChatSetting.js')).default, 'findOne', () => ({ lean: async () => null }));
     bag.stub(EnterpriseInquiry, 'aggregate', async (pipeline) => {
       aggregateCalls.push(pipeline);
       const index = aggregateCalls.length - 1;
@@ -349,12 +394,16 @@ test('a successful direct inquiry thank-you is recorded in that lead email histo
     bag.stub(EnterpriseInquiry, 'create', async () => inquiry);
     bag.stub(directInquiryDeps, 'notifyAdminsOfAdminLead', async () => {});
     bag.stub(directInquiryDeps, 'queueAdminLeadFollowUp', () => {});
-    bag.stub(directInquiryDeps, 'sendLandingThanksEmail', async () => ({
-      sent: true,
-      to: 'new@example.com',
-      subject: 'Welcome to Nesti',
-      message: 'Thanks for reaching out.',
-    }));
+    const thanks = [];
+    bag.stub(directInquiryDeps, 'sendLandingThanksEmail', async (payload) => {
+      thanks.push(payload);
+      return {
+        sent: true,
+        to: 'new@example.com',
+        subject: 'Welcome to Nesti',
+        message: 'Thanks for reaching out.',
+      };
+    });
 
     await createDirectAdminInquiry({
       email: 'new@example.com',
@@ -362,17 +411,10 @@ test('a successful direct inquiry thank-you is recorded in that lead email histo
       message: 'I want to learn about plans.',
     });
 
-    assert.equal(inquiry.guide_emails.length, 1);
-    assert.deepEqual(inquiry.guide_emails[0], {
-      to_email: 'new@example.com',
-      subject: 'Welcome to Nesti',
-      body: 'Thanks for reaching out.',
-      type: 'automatic',
-      status: 'sent',
-      idempotency_key: `direct_inquiry_thanks:${inquiry._id}`,
-      sent_at: inquiry.guide_emails[0].sent_at,
-    });
-    assert.ok(inquiry.guide_emails[0].sent_at instanceof Date);
+    assert.equal(thanks.length, 1);
+    assert.equal(thanks[0].inquiryId, String(inquiry._id));
+    assert.equal(thanks[0].idempotencyKey, `direct_inquiry_thanks:${inquiry._id}`);
+    assert.equal(inquiry.guide_emails.length, 0);
   } finally {
     bag.restoreAll();
   }
@@ -694,11 +736,14 @@ test('deleteAdminSalesLeadService removes a desk inquiry and rejects other sourc
 });
 
 test('admin sales close and send schemas reject bad payloads', async () => {
-  const { adminSalesLeadCloseSchema, adminSalesLeadEmailSendSchema } = await import('../schemas/opsSchemas.js');
+  const { adminSalesLeadCloseSchema, adminSalesLeadEmailSaveSchema, adminSalesLeadEmailSendSchema } = await import('../schemas/opsSchemas.js');
   assert.ok(adminSalesLeadCloseSchema.validate({ outcome: 'maybe' }).error);
   assert.equal(adminSalesLeadCloseSchema.validate({ outcome: 'won', note: 'subscribed' }).error, undefined);
   assert.ok(adminSalesLeadEmailSendSchema.validate({ subject: '', body: 'hello' }).error);
   assert.equal(adminSalesLeadEmailSendSchema.validate({ subject: 'Hello', body: 'Just this letter.' }).error, undefined);
+  const saved = adminSalesLeadEmailSaveSchema.validate({ subject: 'Hello', body: 'Draft', epoch: 4 });
+  assert.equal(saved.error, undefined);
+  assert.equal(saved.value.epoch, 4);
 });
 
 test('admin sales lead can only be marked joined with a linked subscription', async () => {
@@ -773,14 +818,14 @@ test('sales voice outcome is saved on both the inquiry and its call record', asy
   }
 });
 
-test('sendAdminLeadEmailService records sent and failed attempts', async () => {
+test('sendAdminLeadEmailService queues once and records failed attempts', async () => {
   const bag = createRestoreBag();
   const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
   const { salesEmailDeps, sendAdminLeadEmailService } = await import('../services/admin/adminLeadGuideEmailService.js');
   const id = '507f1f77bcf86cd799439051';
-    const posted = 'Hello Dana.\n- Chatbot: You can place it on your own site.';
-  let saved = null;
-
+  const posted = 'Hello Dana.\n- Chatbot: You can place it on your own site.';
+  const pushed = [];
+  const queued = [];
   const row = {
     _id: id,
     source: 'landing_chat',
@@ -788,26 +833,171 @@ test('sendAdminLeadEmailService records sent and failed attempts', async () => {
     interest_role: 'agent',
     email_draft: { origin: 'manual', subject: '', body: '' },
     guide_emails: [],
-    async save() { saved = this; return this; },
   };
+  const previousSecret = process.env.NURTURE_UNSUBSCRIBE_SECRET;
+  const previousUrl = process.env.FRONTEND_URL;
+  process.env.NURTURE_UNSUBSCRIBE_SECRET = 'test-unsubscribe-secret';
+  process.env.FRONTEND_URL = 'https://nesti.test';
 
   try {
     bag.stub(EnterpriseInquiry, 'findById', async () => row);
-    bag.stub(salesEmailDeps, 'sendEmail', async () => ({ success: true }));
+    bag.stub(EnterpriseInquiry, 'updateOne', async (filter, update) => {
+      if (update.$push) {
+        const entry = update.$push.guide_emails;
+        const open = row.guide_emails.some((item) => ['queued', 'sending'].includes(item.status) && item.body === entry.body);
+        if (open) return { modifiedCount: 0 };
+        row.guide_emails.push({ ...entry });
+        pushed.push(entry);
+        return { modifiedCount: 1 };
+      }
+      return { modifiedCount: 1 };
+    });
+    bag.stub(salesEmailDeps, 'enqueueEmail', async (input) => {
+      queued.push(input);
+      return { queued: true, duplicate: false, status: 'queued' };
+    });
     const sent = await sendAdminLeadEmailService(id, { subject: 'Your Nesti note', body: posted });
     assert.equal(sent.status, 200);
-    assert.equal(saved.guide_emails.length, 1);
-    assert.equal(saved.guide_emails[0].body, posted);
-    assert.equal(saved.guide_emails[0].body.includes('Storefront'), false);
-    assert.equal(saved.guide_emails[0].to_email, 'dana@example.com');
-    assert.equal(saved.guide_emails[0].type, 'manual');
-    assert.equal(saved.guide_emails[0].status, 'sent');
+    assert.equal(sent.body.queued, true);
+    assert.equal(pushed.length, 1);
+    assert.match(pushed[0].body, /Chatbot/);
+    assert.doesNotMatch(pushed[0].body, /Storefront/);
+    assert.equal(pushed[0].to_email, 'dana@example.com');
+    assert.equal(pushed[0].type, 'manual');
+    assert.equal(pushed[0].status, 'queued');
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].idempotencyKey, pushed[0].idempotency_key);
+    assert.equal(pushed[0].status, 'queued');
+    assert.equal(pushed[0].sent_at, null);
+    assert.ok(pushed[0].queued_at instanceof Date);
+    assert.match(queued[0].htmlMessage, /Start your agent account/);
 
-    bag.stub(salesEmailDeps, 'sendEmail', async () => ({ success: false }));
+    const again = await sendAdminLeadEmailService(id, { subject: 'Your Nesti note', body: posted });
+    assert.equal(again.status, 200);
+    assert.equal(again.body.duplicate, true);
+    assert.equal(queued.length, 1);
+
+    row.guide_emails[0].status = 'sent';
+    row.guide_emails[0].sent_at = new Date(Date.now() - 11 * 60 * 1000);
+    bag.stub(salesEmailDeps, 'enqueueEmail', async () => { throw new Error('database down'); });
     const failed = await sendAdminLeadEmailService(id, { subject: 'Your Nesti note', body: posted });
     assert.equal(failed.status, 502);
     assert.equal(row.guide_emails.length, 2);
-    assert.equal(row.guide_emails[1].status, 'failed');
+  } finally {
+    if (previousSecret === undefined) delete process.env.NURTURE_UNSUBSCRIBE_SECRET;
+    else process.env.NURTURE_UNSUBSCRIBE_SECRET = previousSecret;
+    if (previousUrl === undefined) delete process.env.FRONTEND_URL;
+    else process.env.FRONTEND_URL = previousUrl;
+    bag.restoreAll();
+  }
+});
+
+test('a late sales autosave cannot overwrite a newer draft', async () => {
+  const bag = createRestoreBag();
+  const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
+  const { saveAdminLeadEmailDraftService, sendAdminLeadEmailService, salesEmailDeps } = await import('../services/admin/adminLeadGuideEmailService.js');
+  const id = '507f1f77bcf86cd799439061';
+  const filters = [];
+  const row = {
+    _id: id,
+    source: 'direct_inquiry',
+    email: 'late@example.com',
+    full_name: 'Late',
+    interest_role: 'agent',
+    email_opted_out: false,
+    guide_emails: [],
+    email_draft: { epoch: 5, subject: 'Newer', body: 'Newer body' },
+  };
+  const previousSecret = process.env.NURTURE_UNSUBSCRIBE_SECRET;
+  const previousUrl = process.env.FRONTEND_URL;
+  process.env.NURTURE_UNSUBSCRIBE_SECRET = 'test-unsubscribe-secret';
+  process.env.FRONTEND_URL = 'https://nesti.test';
+
+  try {
+    bag.stub(EnterpriseInquiry, 'updateOne', async (filter) => {
+      filters.push(filter);
+      return { matchedCount: 0, modifiedCount: 0 };
+    });
+    bag.stub(EnterpriseInquiry, 'exists', async () => ({ _id: id }));
+    bag.stub(EnterpriseInquiry, 'findOne', () => ({ select() { return { lean: async () => ({ email_draft: { epoch: 5 } }) }; } }));
+    const late = await saveAdminLeadEmailDraftService(id, { subject: 'Old', body: 'Old body', epoch: 4 });
+    assert.equal(late.body.skipped, true);
+    assert.equal(filters[0]['email_draft.epoch'], 4);
+
+    filters.length = 0;
+    const versionless = await saveAdminLeadEmailDraftService(id, { subject: 'Old', body: 'Old body' });
+    assert.equal(versionless.body.skipped, true);
+    assert.ok(Array.isArray(filters[0].$or));
+    assert.equal(filters[0]['email_draft.epoch'], undefined);
+
+    bag.stub(EnterpriseInquiry, 'findById', async () => row);
+    bag.stub(EnterpriseInquiry, 'updateOne', async (filter, update) => {
+      filters.push(filter);
+      if (update.$push) return { modifiedCount: 1 };
+      return { matchedCount: 0, modifiedCount: 0 };
+    });
+    bag.stub(salesEmailDeps, 'enqueueEmail', async () => ({ queued: true, success: true }));
+    filters.length = 0;
+    const sent = await sendAdminLeadEmailService(id, { subject: 'Hello', body: 'A newer letter.' });
+    assert.equal(sent.status, 200);
+    const clear = filters.find((filter) => filter['email_draft.epoch'] === 5);
+    assert.ok(clear);
+  } finally {
+    if (previousSecret === undefined) delete process.env.NURTURE_UNSUBSCRIBE_SECRET;
+    else process.env.NURTURE_UNSUBSCRIBE_SECRET = previousSecret;
+    if (previousUrl === undefined) delete process.env.FRONTEND_URL;
+    else process.env.FRONTEND_URL = previousUrl;
+    bag.restoreAll();
+  }
+});
+
+test('a new sales draft clears the old writing error', async () => {
+  const bag = createRestoreBag();
+  const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
+  const { draftAdminLeadEmailService } = await import('../services/admin/adminLeadGuideEmailService.js');
+  const id = '507f1f77bcf86cd799439099';
+  const writes = [];
+  const row = {
+    _id: id,
+    source: 'landing_chat',
+    email: 'dana@example.com',
+    interest_role: 'lawyer',
+    full_name: 'Dana',
+    message: 'Need a storefront',
+    transcript: [{ role: 'user', text: 'I need a storefront for my law practice.' }],
+    insights: { summary: 'Lawyer looking for a storefront.' },
+    email_draft: {
+      origin: 'manual',
+      subject: '',
+      body: '',
+      pending: false,
+      pending_at: null,
+      error: 'The email was not written. Try again.',
+      source: 'conversation',
+    },
+  };
+  const thenable = (value) => ({
+    select() { return this; },
+    lean: async () => value,
+    then(onFulfilled, onRejected) { return Promise.resolve(value).then(onFulfilled, onRejected); },
+  });
+  try {
+    bag.stub(EnterpriseInquiry, 'findById', () => thenable(row));
+    bag.stub(EnterpriseInquiry, 'updateOne', async (_filter, update) => {
+      writes.push(update.$set);
+      if (update.$set?.['email_draft.pending_at']) {
+        row.email_draft.pending = true;
+        row.email_draft.pending_at = update.$set['email_draft.pending_at'];
+        row.email_draft.error = '';
+      }
+      return { modifiedCount: 1 };
+    });
+    const result = await draftAdminLeadEmailService(id, { source: 'conversation' });
+    assert.equal(result.status, 200);
+    assert.equal(result.body.pending, true);
+    assert.equal(writes[0]['email_draft.pending'], true);
+    assert.equal(writes[0]['email_draft.error'], '');
+    await new Promise((resolve) => setTimeout(resolve, 50));
   } finally {
     bag.restoreAll();
   }

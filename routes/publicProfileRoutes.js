@@ -21,7 +21,7 @@ import { publicLandingChatConfigService } from '../services/admin/adminLandingCh
 import { handleLandingChatTurn, loadLandingChatSession } from '../services/chat/nestiLanding/landingChatTurnService.js';
 import { enterpriseInquiryCreateSchema } from '../schemas/opsSchemas.js';
 import { createDirectAdminInquiry, unsubscribeNewsletterAddress } from '../services/admin/directInquiryService.js';
-import { optOutOfNurtureByToken } from '../services/nurture/nurtureUnsubscribe.js';
+import { optOutOfNurtureByToken, optOutOfNurtureProfileByToken, optOutOfSalesLeadByToken } from '../services/nurture/nurtureUnsubscribe.js';
 import { publicChatSessionLimiter, publicLeadSubmitLimiter } from '../middleware/rateLimit.js';
 import { uploadPropertyImages } from '../middleware/uploadPropertyImages.js';
 import { postPublicProfilePropertyImagesUpload } from '../controllers/chatPropertyImageController.js';
@@ -128,8 +128,11 @@ router.get('/newsletter/unsubscribe', async (req, res, next) => {
 router.get('/followups/unsubscribe', async (req, res, next) => {
   try {
     const removed = await optOutOfNurtureByToken(req.query.token);
-    if (!removed) return res.status(404).json({ success: false, message: 'That unsubscribe link is not valid' });
-    res.json({ success: true, message: 'You will not receive more follow-up emails from this professional.' });
+    const profileRemoved = removed ? false : await optOutOfNurtureProfileByToken(req.query.token);
+    if (removed || profileRemoved) return res.json({ success: true, message: 'You will not receive more follow-up emails from this professional.' });
+    const salesRemoved = await optOutOfSalesLeadByToken(req.query.token);
+    if (!salesRemoved) return res.status(404).json({ success: false, message: 'That unsubscribe link is not valid' });
+    res.json({ success: true, message: 'You will not receive more emails from Nesti about your inquiry.' });
   } catch (error) {
     next(error);
   }

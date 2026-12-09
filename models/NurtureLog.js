@@ -43,7 +43,7 @@ const nurtureLogSchema = new mongoose.Schema({
   },
   sent_at: {
     type: Date,
-    default: Date.now,
+    default: null,
   },
   status: {
     type: String,
@@ -60,6 +60,21 @@ const nurtureLogSchema = new mongoose.Schema({
     default: '',
   },
   followup_due_for: {
+    type: Date,
+    default: null,
+  },
+  kpi_grade: {
+    type: String,
+    default: '',
+  },
+  counted_at: {
+    type: Date,
+  },
+  count_pending_at: {
+    type: Date,
+    default: null,
+  },
+  contact_counted_at: {
     type: Date,
     default: null,
   },
@@ -80,6 +95,7 @@ nurtureLogSchema.index({ user_id: 1, lead_match_id: 1, createdAt: -1 });
 nurtureLogSchema.index({ user_id: 1, lead_profile_id: 1, createdAt: -1 });
 nurtureLogSchema.index({ automation_type: 1, followup_due_for: 1, createdAt: -1 });
 nurtureLogSchema.index({ idempotency_key: 1 });
+nurtureLogSchema.index({ status: 1, counted_at: 1 });
 nurtureLogSchema.index({ user_id: 1, meeting_booked: 1, calendly_scheduled_start: 1 });
 
 export default mongoose.model('NurtureLog', nurtureLogSchema);

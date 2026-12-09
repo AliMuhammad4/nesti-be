@@ -7,6 +7,7 @@ import { CLIENT_PLANS } from '../../client/plans.js';
 import { BILLING_PLANS } from '../../billing/plans.js';
 import { LANDING_CHAT_FAQS } from './landingChatFaqs.js';
 import logger from '../../../utils/logger.js';
+import { publicAppOrigin } from '../../email/publicAppOrigin.js';
 
 export const LANDING_AUDIENCES = ['client', 'investor', 'agent', 'mortgage_broker', 'lawyer'];
 
@@ -366,8 +367,8 @@ export function landingBotIdentity(settings = {}) {
 }
 
 export function landingJoinUrl() {
-  const base = String(process.env.FRONTEND_URL || process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
-  return `${base}/sign-up`;
+  const base = publicAppOrigin();
+  return base ? `${base}/sign-up` : '';
 }
 
 export function landingWelcomeCopy(settings = {}, name = '') {

@@ -2,7 +2,8 @@ import User from '../../models/User.js';
 import ProfessionalNotification from '../../models/ProfessionalNotification.js';
 import { USER_ROLE } from '../../constants/roles.js';
 import { emitNotification } from '../realtime/workspaceSocket.js';
-import sendEmail from '../../utils/sendEmail.js';
+import { createHash } from 'node:crypto';
+import { queueDirectEmail } from '../email/emailDeliveryService.js';
 import logger from '../../utils/logger.js';
 import { FREE_TRIAL_DAYS } from '../billing/subscriptionLocalService.js';
 import { displayNameOrFallback } from '../../utils/placeholderName.js';
@@ -10,11 +11,11 @@ import { CREDENTIAL_DOC_LABELS } from '../../constants/credentialDocuments.js';
 import { renderCredentialsApprovedEmail, renderCredentialsNeedUpdatesEmail } from '../email/userLifecycleEmails.js';
 import { BILLING_PLANS } from '../billing/plans.js';
 import { FEATURES, hasFeature } from '../billing/entitlements.js';
-import PublicProfile from '../../models/PublicProfile.js';
+import PublicProfile from '../../models/PublicProfile.js';
 import { supportEmail } from '../../constants/support.js';
+import { absoluteAppUrl } from '../email/publicAppOrigin.js';
 import { listStorefrontTemplateTiers } from '../billing/storefrontTemplates/tiers.js';
 
-/** Web Page templates offered to this role: total and free (from the template catalog). */
 function templateCountsForRole(role) {
   try {
     const list = (listStorefrontTemplateTiers() || []).filter((t) => t?.professional_type === role);
@@ -22,10 +23,6 @@ function templateCountsForRole(role) {
   } catch {
     return null;
   }
-}
-
-function appBaseUrl() {
-  return String(process.env.FRONTEND_URL || process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
 }
 
 async function persistAndEmit(userId, payload) {
@@ -50,7 +47,6 @@ async function persistAndEmit(userId, payload) {
   return doc;
 }
 
-/** Returns { email_status, provider_id?, error? } for audit meta. */
 async function safeEmail({ to, subject, html, text = '', replyTo = '' }) {
   const email = String(to || '').trim();
   if (!email) {
@@ -58,13 +54,15 @@ async function safeEmail({ to, subject, html, text = '', replyTo = '' }) {
     return { email_status: 'skipped', error: 'missing_recipient' };
   }
   try {
-    const result = await sendEmail({
+    const message = String(text || '').trim() || String(html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const result = await queueDirectEmail({
       email,
       subject,
-      message: String(text || '').trim() || String(html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
+      message,
       htmlMessage: html,
-      // Admin notices keep no Reply-To (sendEmail would otherwise default it to support).
       replyTo: replyTo || null,
+      source: 'credentials',
+      idempotencyKey: `credential:${createHash('sha256').update(`${email}\n${subject}\n${message}`).digest('hex').slice(0, 24)}:${Math.floor(Date.now() / (2 * 60 * 1000))}`,
     });
     if (result && result.success === false) {
       const error = result.error?.message || 'unknown';
@@ -72,7 +70,7 @@ async function safeEmail({ to, subject, html, text = '', replyTo = '' }) {
       return { email_status: 'failed', error };
     }
     return {
-      email_status: 'sent',
+      email_status: result?.queued ? 'queued' : 'sent',
       provider_id: result?.id || null,
     };
   } catch (error) {
@@ -92,7 +90,7 @@ export async function notifyAdminsProfessionalSignup({ user }) {
   const name = displayNameOrFallback(user, user.email);
   const title = 'New professional awaiting credentials';
   const body = `${name} (${user.role}) signed up and needs to upload verification documents.`;
-  const link = `${appBaseUrl()}/admin/verifications`;
+  const link = absoluteAppUrl('/admin/verifications');
   const emailResults = [];
 
   await Promise.all(
@@ -109,7 +107,7 @@ export async function notifyAdminsProfessionalSignup({ user }) {
         const emailMeta = await safeEmail({
           to: admin.email,
           subject: title,
-          html: `<p>${body}</p><p><a href="${link}">Open verifications</a></p>`,
+          html: `<p>${body}</p>${link ? `<p><a href="${link}">Open verifications</a></p>` : ''}`,
         });
         emailResults.push({ admin_id: String(admin._id), ...emailMeta });
       }
@@ -124,7 +122,7 @@ export async function notifyAdminsCredentialSubmitted({ user, profile }) {
   const name = displayNameOrFallback(user, user.email);
   const title = 'Credentials submitted for review';
   const body = `${name} (${profile.professional_type || user.role}) submitted verification documents (${profile.country || 'n/a'} / ${profile.jurisdiction || 'n/a'}).`;
-  const link = `${appBaseUrl()}/admin/verifications/${String(user._id)}`;
+  const link = absoluteAppUrl(`/admin/verifications/${String(user._id)}`);
   const emailResults = [];
 
   await Promise.all(
@@ -141,7 +139,7 @@ export async function notifyAdminsCredentialSubmitted({ user, profile }) {
         const emailMeta = await safeEmail({
           to: admin.email,
           subject: title,
-          html: `<p>${body}</p><p><a href="${link}">Review submission</a></p>`,
+          html: `<p>${body}</p>${link ? `<p><a href="${link}">Review submission</a></p>` : ''}`,
         });
         emailResults.push({ admin_id: String(admin._id), ...emailMeta });
       }
@@ -151,10 +149,6 @@ export async function notifyAdminsCredentialSubmitted({ user, profile }) {
   return { email_results: emailResults };
 }
 
-/**
- * The plan line for the approval notice, from the subscription's real state: a trial that just
- * started, a paid plan that is active, or a trial that was already used (re-approval).
- */
 export function approvalPlanSentence(subscription, trialEndLabel = '') {
   const status = String(subscription?.status || '').trim().toLowerCase();
   const startedAt = subscription?.trial_start ? new Date(subscription.trial_start).getTime() : 0;
@@ -192,9 +186,9 @@ export async function notifyProfessionalCredentialApproved({ user, subscription 
     let publicUrl = '';
     try {
       const page = await PublicProfile.findOne({ user_id: user._id }).select('slug').lean();
-      if (page?.slug) publicUrl = `${appBaseUrl()}/p/${encodeURIComponent(page.slug)}`;
+      if (page?.slug) publicUrl = absoluteAppUrl(`/p/${encodeURIComponent(page.slug)}`);
     } catch {
-      /* the email still goes out without the page link */
+      publicUrl = '';
     }
     const email = renderCredentialsApprovedEmail({
       firstName: user.first_name,

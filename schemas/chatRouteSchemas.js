@@ -103,6 +103,8 @@ export const nurtureSendBodySchema = Joi.object({
   body_text: Joi.string().trim().max(8000).allow('', null),
   body_html: Joi.string().trim().max(20000).allow('', null),
   include_property_cards: Joi.boolean().optional(),
+  operation_id: Joi.string().trim().pattern(/^[A-Za-z0-9_-]{8,80}$/).optional(),
+  confirm_resend: Joi.boolean().optional(),
   referral_context: Joi.object({
     source_professional_name: Joi.string().trim().max(160).allow('', null),
     source_professional_role: Joi.string().trim().max(80).allow('', null),

@@ -9,6 +9,7 @@ import { missedLine } from '../workers/ravi/lines.js';
 import { answerTiming } from '../workers/ravi/turnLatency.js';
 import { REPLY_WAIT_MS, watchReplies } from '../workers/ravi/replyWatchdog.js';
 import { SPEECH_CAP_MS } from '../workers/ravi/callerPresence.js';
+import { NO_TEXT_WAIT_MS } from '../workers/ravi/callerHearing.js';
 
 test('answer timing uses the wait the caller heard', () => {
   const turn = { end_of_turn_ms: 320, llm_first_token_ms: 610, tts_first_audio_ms: 290, heard_to_voice_ms: 1350 };
@@ -42,6 +43,7 @@ test('a spoken sentence with no text asks to repeat once, real silence does not'
   c.heard.sinceRavi = { starts: 0, partials: 0, finals: 0 };
   assert.equal(missedCaller(c), false);
   assert.match(missedLine('en'), /missed that/);
+  assert.equal(NO_TEXT_WAIT_MS, 12000);
 });
 
 test('long speech is only cut off after 20 seconds', () => {

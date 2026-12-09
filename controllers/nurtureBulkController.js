@@ -1,13 +1,13 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { PROFESSIONAL_TYPE } from '../constants/roles.js';
 import BulkNurtureJob from '../models/BulkNurtureJob.js';
+import NurtureLog from '../models/NurtureLog.js';
 import { postNurtureDraft, postNurturePreview, postNurtureSend } from './nurtureController.js';
 import { fetchProfilesDefault, fetchProfilesForIcpTier, ICP_TIERS } from '../services/lead/leadProfileHelpers.js';
 import logger from '../utils/logger.js';
-import {
-  notifyBulkDraftJobCompleted,
-  notifyBulkSendJobCompleted,
-} from '../services/nurture/bulkNurtureNotifications.js';
+import { completeBulkSendJob, settleBulkItemFromDelivery } from '../jobs/emailOutboxJob.js';
+import { notifyBulkDraftJobCompleted } from '../services/nurture/bulkNurtureNotifications.js';
 
 const JOB_TTL_DAYS = 7;
 const MAX_BULK_CLIENTS = 500;
@@ -17,7 +17,19 @@ const DEFAULT_ITEMS_PAGE_SIZE = 10;
 const MAX_ITEMS_PAGE_SIZE = 50;
 const DRAFT_STEP_TIMEOUT_MS = 90_000;
 const STALE_RUNNING_JOB_MS = 10 * 60 * 1000;
-const PROCESS_STARTED_AT_MS = Date.now();
+const BULK_LOCK_MS = 2 * 60 * 1000;
+
+function duplicateKey(error) {
+  return error?.code === 11000 || error?.code === 11001;
+}
+
+async function activeBulkJob(userId, type) {
+  return BulkNurtureJob.findOne({
+    user_id: userId,
+    type,
+    status: { $in: ['queued', 'running'] },
+  }).lean();
+}
 
 function asInt(value, fallback, { min = 1, max = 50 } = {}) {
   const n = Number.parseInt(String(value ?? ''), 10);
@@ -441,6 +453,11 @@ function bulkJobHasActiveItems(job) {
 async function ensureBulkJobCompleted(job) {
   if (!job || !['queued', 'running'].includes(job.status)) return job;
   if (bulkJobHasActiveItems(job)) return job;
+  if (job.type === 'bulk_nurture_send') {
+    if (job.status === 'queued') return job;
+    const completed = await completeBulkSendJob(job._id);
+    return completed || BulkNurtureJob.findById(job._id).lean();
+  }
 
   return BulkNurtureJob.findByIdAndUpdate(
     job._id,
@@ -455,50 +472,148 @@ async function ensureBulkJobCompleted(job) {
   ).lean();
 }
 
+function escapeRegex(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function queuedKeysForSendingItems(job) {
+  const open = (job.items || []).filter((item) => item.status === 'sending' && !item.idempotency_key && item.operation_id && item.lead_profile_id);
+  if (!open.length || !job.user_id) return new Map();
+  const logs = await NurtureLog.find({
+    user_id: job.user_id,
+    $or: open.map((item) => ({
+      lead_profile_id: item.lead_profile_id,
+      idempotency_key: new RegExp(`:${escapeRegex(item.operation_id)}$`),
+    })),
+  }).select('lead_profile_id idempotency_key').lean();
+  const keys = new Map();
+  logs.forEach((log) => {
+    const id = String(log.lead_profile_id);
+    if (!keys.has(id)) keys.set(id, log.idempotency_key);
+  });
+  return keys;
+}
+
+async function claimBulkWorker(jobId) {
+  const owner = crypto.randomUUID();
+  const now = new Date();
+  const claimed = await BulkNurtureJob.findOneAndUpdate(
+    {
+      _id: jobId,
+      status: { $in: ['queued', 'running'] },
+      $or: [
+        { owner_token: { $in: ['', null] } },
+        { locked_until: null },
+        { locked_until: { $exists: false } },
+        { locked_until: { $lt: now } },
+      ],
+    },
+    { $set: { status: 'running', owner_token: owner, locked_until: new Date(now.getTime() + BULK_LOCK_MS), error: '' } },
+    { returnDocument: 'after' },
+  ).lean();
+  return claimed ? owner : '';
+}
+
+async function holdBulkWorker(jobId, owner) {
+  if (!owner) return false;
+  const held = await BulkNurtureJob.updateOne(
+    { _id: jobId, owner_token: owner, status: 'running' },
+    { $set: { locked_until: new Date(Date.now() + BULK_LOCK_MS), expires_at: nextExpiry() } },
+  );
+  return Number(held?.modifiedCount || held?.nModified || 0) > 0;
+}
+
+/** Marks send rows that never queued, without replacing the rest of the list. */
+export async function failUnreachedSendItems(jobId, message) {
+  const job = await BulkNurtureJob.findById(jobId).select('user_id items').lean();
+  if (!job) return null;
+  const queuedKeys = await queuedKeysForSendingItems(job);
+  for (const item of job.items || []) {
+    const key = item.status === 'sending' && !item.idempotency_key
+      ? queuedKeys.get(String(item.lead_profile_id))
+      : '';
+    if (!key || !item.lead_profile_id) continue;
+    await BulkNurtureJob.updateOne(
+      {
+        _id: jobId,
+        items: {
+          $elemMatch: {
+            lead_profile_id: item.lead_profile_id,
+            status: 'sending',
+            idempotency_key: { $in: [null, ''] },
+          },
+        },
+      },
+      { $set: { 'items.$.status': 'queued', 'items.$.idempotency_key': key, expires_at: nextExpiry() } },
+    );
+  }
+  await BulkNurtureJob.updateOne(
+    { _id: jobId },
+    {
+      $set: {
+        'items.$[item].status': 'error',
+        'items.$[item].selected_default': false,
+        'items.$[item].error': message,
+        expires_at: nextExpiry(),
+      },
+    },
+    {
+      arrayFilters: [{
+        'item.status': { $in: ['pending', 'sending'] },
+        'item.idempotency_key': { $in: [null, ''] },
+      }],
+    },
+  );
+  return BulkNurtureJob.findById(jobId).select('items progress source_job_id status user_id').lean();
+}
+
 async function settleStaleJob(job, { user } = {}) {
   if (!job || !['queued', 'running'].includes(job.status)) return job;
   const updatedAt = job.updatedAt ? new Date(job.updatedAt).getTime() : 0;
-  const interruptedByRestart = updatedAt > 0 && updatedAt < PROCESS_STARTED_AT_MS;
+  const lockOpen = !job.locked_until || new Date(job.locked_until).getTime() <= Date.now();
   const staleByAge = updatedAt > 0 && Date.now() - updatedAt >= STALE_RUNNING_JOB_MS;
-  if (!interruptedByRestart && !staleByAge) return job;
+  if (!lockOpen && !staleByAge) return job;
 
   if (job.type === 'bulk_nurture_draft' && user) {
     return resumeInterruptedDraftJob(job, user);
   }
 
-  const activeStatuses = new Set(['pending', 'queued', 'generating', 'sending']);
-  const items = (job.items || []).map((item) =>
-    activeStatuses.has(item.status)
-      ? {
-          ...item,
-          status: 'error',
-          selected_default: false,
-          error: 'This bulk job stopped before finishing. Generate again for this client if needed.',
-        }
-      : item,
-  );
-  const progress = buildDraftProgress(items);
+  if (job.type === 'bulk_nurture_send') {
+    const message = 'This bulk send stopped before this email was sent.';
+    const beforeStatus = new Map((job.items || []).map((item) => [String(item.lead_profile_id), item.status]));
+    const fresh = await failUnreachedSendItems(job._id, message);
+    if (!fresh) return job;
+    const newlyFailed = (fresh.items || []).filter((item) => item.status === 'error' && beforeStatus.get(String(item.lead_profile_id)) !== 'error').length;
+    const stillDelivering = (fresh.items || []).some((item) => item.status === 'queued' && item.idempotency_key);
+    const progress = {
+      ...(job.progress || {}),
+      completed: Number(job.progress?.completed || 0) + newlyFailed,
+      failed: Number(job.progress?.failed || 0) + newlyFailed,
+    };
+    if (stillDelivering) {
+      await releaseSendJobClaims(fresh);
+      return BulkNurtureJob.findOneAndUpdate(
+        { _id: job._id, status: job.status },
+        { $set: { progress, status: 'running', error: message, expires_at: nextExpiry() } },
+        { returnDocument: 'after' },
+      ).lean().then((saved) => saved || BulkNurtureJob.findById(job._id).lean());
+    }
+    await BulkNurtureJob.updateOne(
+      { _id: job._id, status: job.status },
+      { $set: { progress, status: 'running', error: message } },
+    );
+    await releaseSendJobClaims(fresh);
+    const completed = await completeBulkSendJob(job._id);
+    return completed || BulkNurtureJob.findById(job._id).lean();
+  }
 
-  return BulkNurtureJob.findByIdAndUpdate(
-    job._id,
-    {
-      $set: {
-        items,
-        progress,
-        status: 'completed',
-        error: interruptedByRestart
-          ? 'Previous bulk job was interrupted by a server restart.'
-          : 'Previous bulk job was stopped before finishing.',
-        expires_at: nextExpiry(),
-      },
-    },
-    { returnDocument: 'after' },
-  ).lean();
+  return job;
 }
 
 async function runBulkDraftJob(jobId, { user, tokenBody }) {
+  const owner = await claimBulkWorker(jobId);
+  if (!owner) return;
   try {
-    await touchJob(jobId, { $set: { status: 'running', error: '' } });
     const profiles = await loadProfilesForBulk(user._id, tokenBody || {});
     const items = profiles.map((profile) => {
       const email = contactEmail(profile);
@@ -555,35 +670,107 @@ async function loadSendItems(userId, { source_job_id, item_ids, send_all = false
     throw err;
   }
   const selectedIds = new Set((Array.isArray(item_ids) ? item_ids : []).map((id) => String(id)));
-  return (sourceJob.items || [])
-    .filter(
-      (item) =>
-        item.status === 'ready' &&
-        (send_all || selectedIds.has(String(item.lead_profile_id))),
-    )
-    .map((item) => ({
-      id: String(item.lead_profile_id),
-      name: item.name || 'Client',
-      email: item.email || '',
-      subject: item.subject || '',
-      body: item.body || '',
-    }));
+  const ready = (sourceJob.items || []).filter((item) => (
+    item.status === 'ready' && (send_all || selectedIds.has(String(item.lead_profile_id)))
+  ));
+  const ids = ready.map((item) => item.lead_profile_id).filter(Boolean);
+  if (!ids.length) return { rows: [], token: '' };
+  const token = crypto.randomUUID();
+  await BulkNurtureJob.updateOne(
+    { _id: sourceJob._id },
+    { $set: { 'items.$[item].status': 'sending', 'items.$[item].claim_token': token } },
+    { arrayFilters: [{ 'item.lead_profile_id': { $in: ids }, 'item.status': 'ready' }] },
+  );
+  const claimed = await BulkNurtureJob.findById(sourceJob._id).select('items.lead_profile_id items.claim_token').lean();
+  const claimedIds = new Set((claimed?.items || [])
+    .filter((item) => item.claim_token === token)
+    .map((item) => String(item.lead_profile_id)));
+  return {
+    token,
+    rows: ready
+      .filter((item) => claimedIds.has(String(item.lead_profile_id)))
+      .map((item) => ({
+        id: String(item.lead_profile_id),
+        name: item.name || 'Client',
+        email: item.email || '',
+        subject: item.subject || '',
+        body: item.body || '',
+        operation_id: item.operation_id || '',
+      })),
+  };
+}
+
+export async function releaseClaimedSourceItems(sourceJobId, token, keepIds = []) {
+  if (!sourceJobId || !token) return;
+  await BulkNurtureJob.updateOne(
+    { _id: sourceJobId },
+    {
+      $set: {
+        'items.$[item].status': 'ready',
+        'items.$[item].claim_token': '',
+        'items.$[item].error': '',
+        expires_at: nextExpiry(),
+      },
+    },
+    {
+      arrayFilters: [{
+        'item.status': 'sending',
+        'item.claim_token': token,
+        'item.idempotency_key': { $in: [null, ''] },
+        'item.lead_profile_id': { $nin: keepIds || [] },
+      }],
+    },
+  );
+}
+
+async function releaseSendJobClaims(job) {
+  if (!job?.source_job_id) return;
+  const keep = (job.items || []).filter((item) => item.idempotency_key).map((item) => item.lead_profile_id);
+  const tokens = [...new Set((job.items || []).map((item) => item.claim_token).filter(Boolean))];
+  for (const token of tokens) {
+    await releaseClaimedSourceItems(job.source_job_id, token, keep);
+  }
+}
+
+async function stopSendJob(jobId, sourceJobId, message) {
+  const prior = await BulkNurtureJob.findById(jobId).select('items progress source_job_id status').lean().catch(() => null);
+  if (!prior) return null;
+  const beforeStatus = new Map((prior.items || []).map((item) => [String(item.lead_profile_id), item.status]));
+  const fresh = await failUnreachedSendItems(jobId, message);
+  if (!fresh) return null;
+  const newlyFailed = (fresh.items || []).filter((item) => item.status === 'error' && beforeStatus.get(String(item.lead_profile_id)) !== 'error').length;
+  const stillDelivering = (fresh.items || []).some((item) => item.status === 'queued' && item.idempotency_key);
+  const saved = { ...fresh, source_job_id: sourceJobId || fresh.source_job_id };
+  await touchJob(jobId, {
+    $set: {
+      status: stillDelivering ? 'running' : 'failed',
+      error: message,
+      'progress.completed': Number(prior.progress?.completed || 0) + newlyFailed,
+      'progress.failed': Number(prior.progress?.failed || 0) + newlyFailed,
+    },
+  });
+  await releaseSendJobClaims(saved);
+  return saved;
 }
 
 async function runBulkSendJob(jobId, { user, source_job_id, item_ids, send_all = false }) {
+  const owner = await claimBulkWorker(jobId);
+  if (!owner) return;
+  let sourceJobId = null;
   try {
-    await touchJob(jobId, { $set: { status: 'running', error: '' } });
-    const sourceJobId =
-      source_job_id && mongoose.Types.ObjectId.isValid(String(source_job_id))
-        ? new mongoose.Types.ObjectId(String(source_job_id))
-        : null;
+    sourceJobId = source_job_id && mongoose.Types.ObjectId.isValid(String(source_job_id))
+      ? new mongoose.Types.ObjectId(String(source_job_id))
+      : null;
     const selected = await loadSendItems(user._id, { source_job_id, item_ids, send_all });
-    const sendItems = selected.map((item) => ({
+    const claimToken = selected.token || '';
+    const sendItems = (selected.rows || []).map((item) => ({
       lead_profile_id: new mongoose.Types.ObjectId(String(item.id)),
       name: item.name || 'Client',
       email: item.email,
       subject: item.subject,
       body: item.body,
+      operation_id: item.operation_id || '',
+      claim_token: claimToken,
       status: 'pending',
       error: '',
     }));
@@ -602,10 +789,15 @@ async function runBulkSendJob(jobId, { user, source_job_id, item_ids, send_all =
       },
     });
 
+    let lostLock = false;
     await runBatchedPool(
       sendItems,
       async (item) => {
         const leadProfileId = String(item.lead_profile_id);
+        if (lostLock || !(await holdBulkWorker(jobId, owner))) {
+          lostLock = true;
+          return;
+        }
         await updateJobItem(jobId, leadProfileId, { status: 'sending', error: '' });
         if (sourceJobId) {
           await updateJobItem(sourceJobId, leadProfileId, { status: 'sending', error: '' });
@@ -614,24 +806,37 @@ async function runBulkSendJob(jobId, { user, source_job_id, item_ids, send_all =
           if (!leadProfileId || !item.email || !item.subject || !item.body) {
             throw new Error('Missing client, email, subject, or body.');
           }
-          await callController(postNurtureSend, {
+          const operationId = String(item.operation_id || '').trim() || crypto.randomUUID();
+          await updateJobItem(jobId, leadProfileId, { operation_id: operationId });
+          const sentBody = await callController(postNurtureSend, {
             user,
+            nurtureSendPriority: 'bulk',
             body: {
               lead_profile_id: leadProfileId,
               to_email: item.email,
               subject: item.subject,
               body: item.body,
               include_property_cards: userIncludesPropertyCards(user),
+              operation_id: operationId,
             },
           });
-          await updateJobItem(
-            jobId,
-            leadProfileId,
-            { status: 'sent', selected_default: false, error: '' },
-            { 'progress.completed': 1, 'progress.sent': 1 },
-          );
-          if (sourceJobId) {
-            await removeJobItem(sourceJobId, leadProfileId);
+          if (sentBody?.delivered) {
+            await updateJobItem(
+              jobId,
+              leadProfileId,
+              { status: 'sent', selected_default: false, error: '', idempotency_key: sentBody.idempotency_key || '' },
+              { 'progress.completed': 1, 'progress.sent': 1 },
+            );
+            if (sourceJobId) await removeJobItem(sourceJobId, leadProfileId);
+          } else {
+            await updateJobItem(
+              jobId,
+              leadProfileId,
+              { status: 'queued', selected_default: false, error: '', idempotency_key: sentBody?.idempotency_key || '' },
+            );
+            await settleBulkItemFromDelivery(sentBody?.idempotency_key).catch((settleErr) => {
+              logger.warn('bulk nurture item could not be settled from its delivery', { job_id: String(jobId), error: settleErr?.message });
+            });
           }
         } catch (err) {
           const error = err?.message || 'Failed to send.';
@@ -646,23 +851,69 @@ async function runBulkSendJob(jobId, { user, source_job_id, item_ids, send_all =
           }
         }
       },
-      { workerCount: BULK_SEND_WORKER_COUNT, batchSize: BULK_SEND_BATCH_SIZE },
+      { workerCount: BULK_SEND_WORKER_COUNT, batchSize: BULK_SEND_BATCH_SIZE, shouldContinue: async () => !lostLock },
     );
 
-    const completed = await touchJob(jobId, { $set: { status: 'completed' } });
-    await notifyBulkSendJobCompleted(completed);
+    if (lostLock) {
+      await stopSendJob(jobId, sourceJobId, 'This bulk send stopped before this email was sent.');
+      return;
+    }
+    await completeBulkSendJob(jobId);
   } catch (err) {
-    await touchJob(jobId, {
-      $set: {
-        status: 'failed',
-        error: err?.message || 'Bulk send job failed',
-      },
-    });
+    await stopSendJob(jobId, sourceJobId, err?.message || 'This bulk send stopped before this email was sent.')
+      .catch((touchErr) => {
+        logger.warn('bulk send job could not be marked failed', { job_id: String(jobId), error: touchErr?.message });
+      });
   }
+}
+
+export async function prepareBulkNurtureIndexes() {
+  if (mongoose.connection.readyState !== 1) return;
+  try {
+    const grouped = await BulkNurtureJob.aggregate([
+      { $match: { $or: [{ status: { $in: ['queued', 'running'] } }, { active: true }] } },
+      { $sort: { updatedAt: -1 } },
+      { $group: { _id: { user_id: '$user_id', type: '$type' }, ids: { $push: '$_id' }, count: { $sum: 1 } } },
+      { $match: { count: { $gt: 1 } } },
+    ]);
+    for (const row of grouped) {
+      await BulkNurtureJob.updateMany(
+        { _id: { $in: row.ids.slice(1) } },
+        { $set: { status: 'failed', active: false, error: 'Stopped because another bulk job was already running.' } },
+      );
+    }
+    await BulkNurtureJob.updateMany(
+      { status: { $in: ['queued', 'running'] }, active: { $ne: true } },
+      { $set: { active: true } },
+    );
+    await BulkNurtureJob.updateMany(
+      { status: { $nin: ['queued', 'running'] }, active: true },
+      { $set: { active: false } },
+    );
+    await BulkNurtureJob.syncIndexes();
+  } catch (error) {
+    logger.warn(`Bulk follow-up index was not built. Reason: ${error?.message || 'unknown error'}.`);
+  }
+}
+
+export async function settleExpiredBulkSendJobs(now = new Date(), jobs = BulkNurtureJob) {
+  if (typeof jobs?.find !== 'function') return 0;
+  const found = await jobs.find({
+    type: 'bulk_nurture_send',
+    status: { $in: ['queued', 'running'] },
+    locked_until: { $ne: null, $lt: now },
+  }).limit(20).lean();
+  for (const job of found || []) {
+    await settleStaleJob(job);
+  }
+  return (found || []).length;
 }
 
 export async function startBulkNurtureDraftJob(req, res, next) {
   try {
+    if (await activeBulkJob(req.user._id, 'bulk_nurture_draft')) {
+      return res.status(409).json({ success: false, message: 'A bulk draft is already running.' });
+    }
     const job = await BulkNurtureJob.create({
       type: 'bulk_nurture_draft',
       user_id: req.user._id,
@@ -670,15 +921,25 @@ export async function startBulkNurtureDraftJob(req, res, next) {
       filter: { icp_tier: String(req.body?.icp_tier || '').trim().toLowerCase() },
       expires_at: nextExpiry(),
     });
-    setImmediate(() => runBulkDraftJob(job._id, { user: req.user, tokenBody: req.body || {} }));
+    setImmediate(() => {
+      runBulkDraftJob(job._id, { user: req.user, tokenBody: req.body || {} }).catch((error) => {
+        logger.warn('bulk draft job crashed', { job_id: String(job._id), error: error?.message });
+      });
+    });
     return res.status(202).json(publicJob(job));
   } catch (err) {
+    if (duplicateKey(err)) {
+      return res.status(409).json({ success: false, message: 'A bulk draft is already running.' });
+    }
     return next(err);
   }
 }
 
 export async function startBulkNurtureSendJob(req, res, next) {
   try {
+    if (await activeBulkJob(req.user._id, 'bulk_nurture_send')) {
+      return res.status(409).json({ success: false, message: 'A bulk send is already running.' });
+    }
     const sourceJobId = String(req.body?.source_job_id || '').trim() || null;
     const job = await BulkNurtureJob.create({
       type: 'bulk_nurture_send',
@@ -687,16 +948,21 @@ export async function startBulkNurtureSendJob(req, res, next) {
       source_job_id: sourceJobId,
       expires_at: nextExpiry(),
     });
-    setImmediate(() =>
+    setImmediate(() => {
       runBulkSendJob(job._id, {
         user: req.user,
         source_job_id: sourceJobId,
         item_ids: req.body?.item_ids || [],
         send_all: Boolean(req.body?.send_all),
-      }),
-    );
+      }).catch((error) => {
+        logger.warn('bulk send job crashed', { job_id: String(job._id), error: error?.message });
+      });
+    });
     return res.status(202).json(publicJob(job));
   } catch (err) {
+    if (duplicateKey(err)) {
+      return res.status(409).json({ success: false, message: 'A bulk send is already running.' });
+    }
     return next(err);
   }
 }
@@ -866,7 +1132,7 @@ export async function getBulkNurtureJob(req, res) {
   }
   job = await settleStaleJob(job, { user: req.user });
   job = await ensureBulkJobCompleted(job);
-  if (job.items?.some((item) => item.status === 'sent' || item.status === 'error')) {
+  if (job.status === 'completed' && job.items?.some((item) => item.status === 'sent' || item.status === 'error')) {
     await removeCompletedItems(job._id);
     job = await BulkNurtureJob.findById(job._id).lean();
   }
@@ -891,7 +1157,7 @@ export async function getLatestBulkNurtureJob(req, res) {
   }
   job = await settleStaleJob(job, { user: req.user });
   job = await ensureBulkJobCompleted(job);
-  if (job.items?.some((item) => item.status === 'sent' || item.status === 'error')) {
+  if (job.status === 'completed' && job.items?.some((item) => item.status === 'sent' || item.status === 'error')) {
     await removeCompletedItems(job._id);
     job = await BulkNurtureJob.findById(job._id).lean();
   }

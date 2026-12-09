@@ -85,6 +85,7 @@ import {
   landingChatPreviewService,
 } from '../services/admin/adminLandingChatService.js';
 import { deleteAdminSalesLeadService, getAdminSalesLeadService, listAdminSalesPipelineService, moveAdminLeadStageService, updateAdminSalesLeadRoleService } from '../services/admin/adminSalesPipelineService.js';
+import { readNurtureFollowupState, saveNurtureFollowupEnabled } from '../jobs/nurtureFollowupJob.js';
 import { closeAdminLeadService, draftAdminLeadEmailService, insightAdminLeadService, saveAdminLeadEmailDraftService, sendAdminLeadEmailService } from '../services/admin/adminLeadGuideEmailService.js';
 import { sendStoredFile } from '../utils/fileResponse.js';
 import { adminVoiceSalesAnalyticsService } from '../services/admin/voiceSalesAnalyticsService.js';
@@ -360,7 +361,9 @@ export const adminCancelLeadCalendlyBooking = handle((req) =>
   adminCancelLeadCalendlyBookingService(req.params.id, req.body, req.user),
 );
 export const adminListSalesPipeline = handle((req) => listAdminSalesPipelineService(req.query));
-export const adminGetSalesLead = handle((req) => getAdminSalesLeadService(req.params.id));
+export const adminGetNurtureFollowup = handle(() => readNurtureFollowupState());
+export const adminSetNurtureFollowup = handle((req) => saveNurtureFollowupEnabled(req.body?.enabled));
+export const adminGetSalesLead = handle((req) => getAdminSalesLeadService(req.params.id, req.query || {}));
 export const adminDraftSalesLeadEmail = handle((req) => draftAdminLeadEmailService(req.params.id, req.body || {}));
 export const adminSaveSalesLeadEmailDraft = handle((req) => saveAdminLeadEmailDraftService(req.params.id, req.body || {}));
 export const adminSendSalesLeadEmail = handle((req) => sendAdminLeadEmailService(req.params.id, req.body));

@@ -318,9 +318,11 @@ test('a language switch holds the forced reply, and an unknown wait uses medium'
 
 test('auto hearing stays on the fast model and uses a detected Punjabi line', () => {
   assert.equal(HEARING_MODEL, 'gpt-4o-mini-transcribe');
-  assert.match(hearingPrompt('auto'), /Punjabi/);
-  assert.match(hearingPrompt('auto'), /Urdu script/);
-  assert.equal(hearingPrompt('english').includes('may speak English'), false);
+  assert.match(hearingPrompt('auto'), /میں رئیلٹر ہوں/);
+  assert.match(hearingPrompt('auto'), /میں وکیل آں/);
+  assert.equal(hearingPrompt('auto').includes('Write Urdu'), false);
+  assert.equal(hearingPrompt('auto').includes('may speak English'), false);
+  assert.equal(hearingPrompt('english').includes('میں رئیلٹر'), false);
   const shahmukhi = 'مجھے ایک گھر چاہیے';
   assert.equal(hintedLanguage(shahmukhi, ''), 'ur');
   assert.equal(hintedLanguage(shahmukhi, 'pa'), 'pa');

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import LeadMatch from '../models/LeadMatch.js';
 import LeadProfile from '../models/LeadProfile.js';
@@ -6,10 +7,10 @@ import ChatConversation from '../models/ChatConversation.js';
 import NurtureLog from '../models/NurtureLog.js';
 import { PROFESSIONAL_TYPE } from '../constants/roles.js';
 import { resolveMortgageCalendlyUrl } from '../services/chat/mortgageBroker/mortgageCalendlyUtils.js';
-import sendEmail from '../utils/sendEmail.js';
+import { queueDirectEmail } from '../services/email/emailDeliveryService.js';
+import { inNurtureSendTurn, nurtureManualIdempotencyKey, nurtureOperationId, sendWithNurtureLog } from '../services/nurture/nurtureSendLog.js';
 import logger from '../utils/logger.js';
 import { parsePageLimitPagination, buildPaginationMeta, PAGINATION_PRESETS } from '../utils/pagination.js';
-import { recordLeadKpiEvent } from '../services/analytics/leadKpiService.js';
 import {
   buildLeadContext,
   finalizeNurtureDraftBody,
@@ -25,7 +26,7 @@ import {
 } from '../services/nurture/nurtureEmailTemplate.js';
 import { withNestiNurtureCalendlyTracking } from '../services/nurture/nurtureCalendlyTracking.js';
 import { ownerQuery } from '../services/lead/leadProfileHelpers.js';
-import { leadOptedOutOfNurture, withNurtureUnsubscribeFooter } from '../services/nurture/nurtureUnsubscribe.js';
+import { isNurtureSuppressed, leadOptedOutOfNurture, nurtureUnsubscribeTarget, withNurtureUnsubscribeFooter } from '../services/nurture/nurtureUnsubscribe.js';
 import { getOrCreateSubscriptionForUser } from '../services/billing/subscriptionService.js';
 import {
   assertWithinPlanQuota,
@@ -229,6 +230,7 @@ function nurtureLogPayload({ userId, leadMatch, convId, recipient, subject, body
     subject,
     body,
     status,
+    kpi_grade: String(leadMatch?.lead_type || '').split('_')[0] || '',
   };
 }
 
@@ -420,7 +422,12 @@ export async function postNurtureRefine(req, res, next) {
   }
 }
 
-export async function postNurtureSend(req, res, next) {
+
+export function postNurtureSend(req, res, next) {
+  return sendNurtureEmail(req, res, next);
+}
+
+async function sendNurtureEmail(req, res, next) {
   try {
     const {
       lead_match_id,
@@ -460,7 +467,13 @@ export async function postNurtureSend(req, res, next) {
       throw err;
     }
 
-    if (leadOptedOutOfNurture(bundle.leadMatch)) {
+    const clientId = bundle.leadMatch?._id || bundle.profile?._id || bundle.leadMatch?.lead_profile_id;
+    if (leadOptedOutOfNurture(bundle.leadMatch) || await isNurtureSuppressed({
+      userId: req.user._id,
+      leadMatchId: bundle.leadMatch?._id || null,
+      leadProfileId: bundle.profile?._id || bundle.leadMatch?.lead_profile_id || null,
+      email: resolveRecipientEmail(to_email, bundle),
+    })) {
       return res.status(409).json({
         success: false,
         message: 'This client unsubscribed from follow-up emails, so no email was sent.',
@@ -537,19 +550,33 @@ export async function postNurtureSend(req, res, next) {
       });
     }
 
+    const unsubscribeUrl = nurtureUnsubscribeTarget({
+      leadMatchId: bundle.leadMatch?._id || null,
+      leadProfileId: bundle.profile?._id || bundle.leadMatch?.lead_profile_id || null,
+    });
+    if (!unsubscribeUrl) {
+      return res.status(503).json({
+        success: false,
+        message: 'The unsubscribe link is not configured, so this email was not sent.',
+      });
+    }
     const withOptOut = withNurtureUnsubscribeFooter(
       { message: plainMessageForSend, htmlMessage: htmlForSend },
       bundle.leadMatch?._id || null,
+      unsubscribeUrl,
     );
-    const result = await sendEmail({
-      email: recipient,
-      subject,
-      message: withOptOut.message,
-      htmlMessage: withOptOut.htmlMessage || htmlForSend,
-      // Sent on the professional's behalf: replies go to them, not the unmonitored From inbox.
-      ...(req.user?.email ? { replyTo: String(req.user.email).trim() } : {}),
+    const digest = crypto.createHash('sha256').update(`${subject}\n${withOptOut.message}`).digest('hex').slice(0, 16);
+    const operationId = nurtureOperationId({
+      operationId: req.body?.operation_id,
+      confirmResend: req.body?.confirm_resend === true,
+      digest,
     });
-
+    const manualKey = nurtureManualIdempotencyKey({
+      userId: req.user._id,
+      clientId,
+      recipient,
+      operationId,
+    });
     const baseLog = nurtureLogPayload({
       userId: req.user._id,
       leadMatch: bundle.leadMatch,
@@ -557,9 +584,62 @@ export async function postNurtureSend(req, res, next) {
       recipient,
       subject,
       body,
-      status: result.success ? 'sent' : 'failed',
+      status: 'queued',
     });
-    await NurtureLog.create(baseLog);
+    const result = await inNurtureSendTurn(req.user._id, async () => {
+      try {
+        await assertWithinPlanQuota({
+          userId: req.user._id,
+          subscription,
+          limitKey: 'followup_actions',
+        });
+      } catch (err) {
+        if (err instanceof PlanQuotaError) {
+          const payload = await handleWorkspacePlanQuotaError(req.user._id, err);
+          res.status(403).json(payload);
+          return null;
+        }
+        throw err;
+      }
+      if (leadOptedOutOfNurture(bundle.leadMatch) || await isNurtureSuppressed({
+        userId: req.user._id,
+        leadMatchId: bundle.leadMatch?._id || null,
+        leadProfileId: bundle.profile?._id || bundle.leadMatch?.lead_profile_id || null,
+        email: recipient,
+      })) {
+        res.status(409).json({
+          success: false,
+          message: 'This client unsubscribed from follow-up emails, so no email was sent.',
+        });
+        return null;
+      }
+      return sendWithNurtureLog({
+        NurtureLog,
+        key: manualKey,
+        payload: baseLog,
+        queue: () => queueDirectEmail({
+          email: recipient,
+          subject,
+          message: withOptOut.message,
+          htmlMessage: withOptOut.htmlMessage || htmlForSend,
+          idempotencyKey: manualKey,
+          source: 'nurture_manual',
+          ...(req.user?.email ? { replyTo: String(req.user.email).trim() } : {}),
+        }),
+      });
+    }, { priority: req.nurtureSendPriority === 'bulk' ? 'bulk' : 'manual' });
+    if (!result) return;
+    if (result?.alreadySent) {
+      return res.json({
+        success: true,
+        message: 'Email sent',
+        duplicate: true,
+        delivered: true,
+        idempotency_key: manualKey,
+        to_email: recipient,
+        ...nurtureLeadIdsResponse(bundle),
+      });
+    }
 
     if (!result.success) {
       const failureMessage = describeEmailSendFailure(result);
@@ -575,24 +655,10 @@ export async function postNurtureSend(req, res, next) {
       return res.status(502).json({ success: false, message: failureMessage });
     }
 
-    if (bundle.leadMatch?._id) {
-      try {
-        await recordLeadKpiEvent({
-          user_id: req.user._id,
-          lead_match_id: bundle.leadMatch._id,
-          conversation_id: convId,
-          event_type: 'nurture_email_sent',
-          grade: bundle.leadMatch.lead_type?.split('_')[0] || null,
-          metadata: { subject_len: String(subject || '').length },
-        });
-      } catch (kpiErr) {
-        logger.warn('nurture KPI event failed', { error: kpiErr.message });
-      }
-    }
-
     return res.json({
       success: true,
-      message: 'Email sent',
+      message: 'Email queued',
+      idempotency_key: manualKey,
       to_email: recipient,
       ...nurtureLeadIdsResponse(bundle),
     });

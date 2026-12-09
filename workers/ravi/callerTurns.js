@@ -145,6 +145,7 @@ export function watchCallerTurns(c) {
     }
     if (isPhantomTurn(event.transcript, c)) {
       applyHeardLanguage(c, { transcript: event.transcript, phantom: true });
+      c.dropPhantomFinal?.();
       c.phantomLines.push(text(event.transcript));
       logger.info('Ravi ignored a phantom caller line', { call_id: callId, text: text(event.transcript).slice(0, 80) });
       return;

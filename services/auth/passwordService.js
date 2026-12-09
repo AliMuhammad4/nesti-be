@@ -239,18 +239,26 @@ async function issueResetCode(normalizedEmail, ip) {
   const otp = randomOtp();
   const windowOpen = user.reset_window_started_at
     && now.getTime() - new Date(user.reset_window_started_at).getTime() < RESET_WINDOW_MS;
+  const token = hashCode(resetCodeScope(user._id), otp);
+  const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
   await User.updateOne(
     { _id: user._id },
     {
       $set: {
-        reset_password_token: hashCode(resetCodeScope(user._id), otp),
-        reset_password_expires: new Date(now.getTime() + OTP_TTL_MS),
+        reset_password_token: token,
+        reset_password_expires: expiresAt,
         reset_password_attempts: 0,
         ...(windowOpen ? {} : { reset_window_started_at: now, reset_failures_in_window: 0 }),
       },
     },
   );
-  queuePasswordResetEmail(user.email, otp);
+  const queued = await queuePasswordResetEmail(user.email, otp, expiresAt);
+  if (queued && queued.success === false && !queued.skipped) {
+    await User.updateOne(
+      { _id: user._id, reset_password_token: token },
+      { $set: { reset_password_token: '', reset_password_expires: now } },
+    );
+  }
   return codeSentResponse();
 }
 

@@ -25,7 +25,13 @@ export async function countCapturedLeads(userId) {
 }
 
 export async function countNurtureSends(userId) {
-  return NurtureLog.countDocuments({ user_id: userId, status: 'sent' });
+  return NurtureLog.countDocuments({
+    user_id: userId,
+    $or: [
+      { status: 'sent' },
+      { status: 'queued', createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+    ],
+  });
 }
 
 export async function countChatbotConversations(userId) {

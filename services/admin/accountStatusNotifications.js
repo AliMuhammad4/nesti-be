@@ -1,6 +1,6 @@
-import sendEmail from '../../utils/sendEmail.js';
+import { queueDirectEmail } from '../email/emailDeliveryService.js';
 import logger from '../../utils/logger.js';
-import { renderAccountReinstatedEmail, renderAccountSuspendedEmail } from '../email/userLifecycleEmails.js';
+import { renderAccountReinstatedEmail, renderAccountSuspendedEmail } from '../email/userLifecycleEmails.js';
 import { supportEmail } from '../../constants/support.js';
 
 /** Same Nesti account layout as the other account emails; copy lives in userLifecycleEmails.js. */
@@ -45,11 +45,12 @@ async function sendAccountStatusMail(mail, label) {
   }
 
   logger.info(`Sending ${label}`, { email: mail.email });
-  const result = await sendEmail({
+  const minute = Math.floor(Date.now() / 60000);
+  const result = await queueDirectEmail({
     ...mail,
     replyTo: supportEmail(),
-    timeoutMs: 10000,
-    maxAttempts: 2,
+    source: 'account_status',
+    idempotencyKey: `account-status:${mail.email}:${mail.subject}:${minute}`,
   });
   if (!result?.success) {
     logger.error(`${label} failed`, {

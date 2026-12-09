@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
+import EmailDelivery from '../../models/EmailDelivery.js';
 import Subscription from '../../models/Subscription.js';
 import ClientSubscription from '../../models/ClientSubscription.js';
 import User from '../../models/User.js';
@@ -12,7 +13,9 @@ import ChatMessage from '../../models/ChatMessage.js';
 import { parsePageLimitPagination } from '../../utils/pagination.js';
 import { emitAdminPlatformLead } from '../realtime/workspaceSocket.js';
 import logger from '../../utils/logger.js';
-import { leadNurtureSources } from './adminLeadGuideEmailService.js';
+import { DRAFT_NOT_WRITTEN, abandonStaleEmailDraft, emailDraftIsPending, leadNurtureSources, queueAdminLeadFollowUp } from './adminLeadGuideEmailService.js';
+import { salesPlanCards, salesTemplateFor } from './salesLeadEmailTemplates.js';
+import { reconcileGuideEmails } from '../../jobs/emailOutboxJob.js';
 import {
   cleanDisplayText,
   lastVisibleMessage,
@@ -82,6 +85,7 @@ async function presentInquiries(inquiries, { fullTranscript = false } = {}) {
   const usersByEmail = new Map(emailUsers.map((user) => [text(user.email).toLowerCase(), user]));
 
   return inquiries.map((row) => {
+    abandonStaleEmailDraft(row);
     const linked = row.user_id ? usersById.get(String(row.user_id)) : null;
     const user = linked || usersByEmail.get(text(row.email).toLowerCase()) || null;
     const company = displayCompany(row.company_name);
@@ -134,20 +138,29 @@ async function presentInquiries(inquiries, { fullTranscript = false } = {}) {
         generated_at: row.insights?.generated_at || null,
       },
       next_action: recommendedAdminLeadAction({ ...row, on_plan: Boolean(user && subscribed.has(String(user._id))) }),
-      email_draft: {
-        subject: text(row.email_draft?.subject),
-        body: text(row.email_draft?.body),
-        origin: row.email_draft?.origin || '',
-        updated_at: row.email_draft?.updated_at || null,
-      },
+      email_draft: presentEmailDraft(row.email_draft),
+      cta_label: salesTemplateFor(row.interest_role).cta,
+      plan_cards: salesPlanCards(row.interest_role),
       guide_emails: Array.isArray(row.guide_emails)
         ? row.guide_emails.map((item) => ({
           to_email: text(item.to_email),
           subject: text(item.subject),
           body: text(item.body),
+          ...(Array.isArray(item.plan_cards) ? {
+            plan_cards: item.plan_cards.map((plan) => ({
+              name: text(plan.name),
+              price: text(plan.price),
+              description: text(plan.description),
+              features: Array.isArray(plan.features) ? plan.features.map((feature) => text(feature)).filter(Boolean) : [],
+              popular: Boolean(plan.popular),
+            })),
+          } : {}),
           type: item.type || 'manual',
           status: item.status || 'sent',
+          failure_reason: text(item.failure_reason),
+          idempotency_key: text(item.idempotency_key),
           sent_at: item.sent_at || null,
+          queued_at: item.queued_at || null,
         }))
         : [],
     };
@@ -175,24 +188,66 @@ async function transcriptFromHomepageChat(row) {
     .filter((item) => item.text);
 }
 
-const STALE_SENDING_MS = 2 * 60 * 1000;
-
-// A finished send used to leave the row on "sending". Anything older than the
-// live request is already done, so the history can show it as sent.
 async function settleSentGuideEmails(row) {
-  const cutoff = new Date(Date.now() - STALE_SENDING_MS);
-  const stuck = (row.guide_emails || []).filter((item) => item.status === 'sending' && item.sent_at && new Date(item.sent_at) < cutoff);
-  if (!stuck.length) return;
-  stuck.forEach((item) => { item.status = 'sent'; });
-  await EnterpriseInquiry.updateOne(
-    { _id: row._id },
-    { $set: { 'guide_emails.$[email].status': 'sent' } },
-    { arrayFilters: [{ 'email.status': 'sending', 'email.sent_at': { $lt: cutoff } }] },
-  );
+  const changes = await reconcileGuideEmails(row);
+  (row.guide_emails || []).forEach((item) => {
+    const change = changes[item.idempotency_key];
+    if (!change) return;
+    item.status = change.status;
+    item.failure_reason = change.reason;
+  });
 }
 
-export async function getAdminSalesLeadService(id) {
+function presentEmailDraft(draft) {
+  const stale = Boolean(draft?.pending) && !emailDraftIsPending(draft);
+  return {
+    subject: text(draft?.subject),
+    body: text(draft?.body),
+    origin: draft?.origin || '',
+    source: draft?.source || '',
+    pending: emailDraftIsPending(draft),
+    pending_at: draft?.pending_at || null,
+    used_template: Boolean(draft?.used_template),
+    error: stale ? DRAFT_NOT_WRITTEN : text(draft?.error),
+    updated_at: draft?.updated_at || null,
+    epoch: Number(draft?.epoch || 0),
+  };
+}
+
+function presentGuideEmailStatus(items) {
+  return (items || []).map((item) => ({
+    idempotency_key: text(item.idempotency_key),
+    status: item.status || 'sent',
+    failure_reason: text(item.failure_reason),
+    sent_at: item.sent_at || null,
+    queued_at: item.queued_at || null,
+  }));
+}
+
+export async function getAdminSalesLeadService(id, query = {}) {
   if (!mongoose.isValidObjectId(id)) return fail(400, 'Lead id is invalid.');
+  if (text(query.view) === 'draft') {
+    const row = await EnterpriseInquiry.findById(id).select('source email_draft').lean();
+    if (!row || !DESK_SOURCES.includes(row.source || '')) return fail(404, 'Admin lead not found.');
+    abandonStaleEmailDraft(row);
+    return ok({ item: { id: String(row._id), email_draft: presentEmailDraft(row.email_draft) } });
+  }
+  if (text(query.view) === 'status') {
+    const row = await EnterpriseInquiry.findById(id).select('source follow_up_pending guide_emails').lean();
+    if (!row || !DESK_SOURCES.includes(row.source || '')) return fail(404, 'Admin lead not found.');
+    try {
+      await settleSentGuideEmails(row);
+    } catch (error) {
+      logger.warn('Could not settle sent nurture emails', { inquiry_id: String(row._id), error: error?.message });
+    }
+    return ok({
+      item: {
+        id: String(row._id),
+        follow_up_pending: Boolean(row.follow_up_pending),
+        guide_emails: presentGuideEmailStatus(row.guide_emails),
+      },
+    });
+  }
   const row = await EnterpriseInquiry.findById(id).lean();
   if (!row || !DESK_SOURCES.includes(row.source || '')) {
     return fail(404, 'Admin lead not found.');
@@ -203,28 +258,28 @@ export async function getAdminSalesLeadService(id) {
     logger.warn('Could not settle sent nurture emails', { inquiry_id: String(row._id), error: error?.message });
   }
   const [item] = await presentInquiries([row], { fullTranscript: true });
-  if (!item.transcript.length) {
-    try {
-      item.transcript = await transcriptFromHomepageChat(row);
-    } catch (error) {
+  const rowHasTranscript = item.transcript.length > 0;
+  const [fallbackTranscript, sources] = await Promise.all([
+    rowHasTranscript ? [] : transcriptFromHomepageChat(row).catch((error) => {
       logger.warn('Could not load the linked homepage chat transcript', {
         inquiry_id: String(row._id),
         error: error?.message,
       });
-    }
-  }
-  try {
-    item.nurture_sources = await leadNurtureSources(row);
-  } catch (error) {
-    logger.warn('Could not check nurture sources for this lead', {
-      inquiry_id: String(row._id),
-      error: error?.message,
-    });
-    item.nurture_sources = {
-      conversation: item.transcript.length > 0,
-      minutes: false,
-    };
-  }
+      return [];
+    }),
+    leadNurtureSources(row, rowHasTranscript, { chatChecked: true }).catch((error) => {
+      logger.warn('Could not check nurture sources for this lead', {
+        inquiry_id: String(row._id),
+        error: error?.message,
+      });
+      return null;
+    }),
+  ]);
+  if (fallbackTranscript.length) item.transcript = fallbackTranscript;
+  item.nurture_sources = sources
+    ? { ...sources, conversation: sources.conversation || item.transcript.length > 0 }
+    : { conversation: item.transcript.length > 0, minutes: false };
+  item.follow_up_pending = Boolean(row.follow_up_pending);
   return ok({ item });
 }
 
@@ -236,6 +291,7 @@ const STATUS_FILTERS = ['open', 'joined', 'nurture'];
 
 export function deskRoleKey(value) {
   const role = text(value).toLowerCase();
+  if (role.includes('investor')) return 'investor';
   if (role.includes('lawyer')) return 'lawyer';
   if (role.includes('broker') || role.includes('mortgage')) return 'broker';
   if (role.includes('agent') || role.includes('realtor')) return 'agent';
@@ -248,6 +304,7 @@ function pipelineRoleExpression() {
   return {
     $switch: {
       branches: [
+        { case: { $regexMatch: { input: role, regex: 'investor' } }, then: 'investor' },
         { case: { $regexMatch: { input: role, regex: 'lawyer' } }, then: 'lawyer' },
         { case: { $regexMatch: { input: role, regex: 'broker|mortgage' } }, then: 'broker' },
         { case: { $regexMatch: { input: role, regex: 'agent|realtor' } }, then: 'agent' },
@@ -303,7 +360,63 @@ function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function pipelineFilter(query = {}) {
+const RECENT_SALES_EMAIL_MS = 7 * 24 * 60 * 60 * 1000;
+const LIVE_EMAIL_STATUSES = ['sent', 'queued', 'sending'];
+
+export function recentSalesEmailSince(now = new Date()) {
+  return new Date(now.getTime() - RECENT_SALES_EMAIL_MS);
+}
+
+export function guideEmailIsRecent(item, since) {
+  const status = item?.status || 'sent';
+  if (!LIVE_EMAIL_STATUSES.includes(status)) return false;
+  const when = item.sent_at || item.queued_at;
+  if (!when) return true;
+  const time = new Date(when).getTime();
+  return Number.isFinite(time) && time >= since.getTime();
+}
+
+function recentGuideEmailMatch(since) {
+  return {
+    $or: [
+      { status: { $in: [...LIVE_EMAIL_STATUSES, ''] }, sent_at: { $gte: since } },
+      { status: { $in: [...LIVE_EMAIL_STATUSES, ''] }, queued_at: { $gte: since } },
+      { status: { $in: LIVE_EMAIL_STATUSES }, sent_at: null, queued_at: null },
+    ],
+  };
+}
+
+async function loadRecentSalesEmails(since) {
+  const empty = { ids: [], emails: [] };
+  if (mongoose.connection.readyState !== 1) return empty;
+  const rows = await EmailDelivery.find({
+    status: { $in: LIVE_EMAIL_STATUSES },
+    $or: [{ createdAt: { $gte: since } }, { settled_at: { $gte: since } }],
+  }).select('inquiry_id recipient').limit(5000).lean();
+  const ids = [];
+  const emails = [];
+  for (const row of rows || []) {
+    const inquiryId = String(row.inquiry_id || '').trim();
+    if (mongoose.isValidObjectId(inquiryId)) ids.push(inquiryId);
+    const recipient = String(row.recipient || '').trim().toLowerCase();
+    if (recipient) emails.push(recipient);
+  }
+  return {
+    ids: [...new Set(ids)].map((id) => new mongoose.Types.ObjectId(id)),
+    emails: [...new Set(emails)],
+  };
+}
+
+function emailedRecently(item, recent, since) {
+  if ((recent?.ids || []).some((id) => String(id) === String(item.id))) return true;
+  const addresses = [item.email, ...(item.guide_emails || []).map((email) => email.to_email)]
+    .map((value) => String(value || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (addresses.some((address) => (recent?.emails || []).includes(address))) return true;
+  return (item.guide_emails || []).some((email) => guideEmailIsRecent(email, since));
+}
+
+function pipelineFilter(query = {}, recent = null, since = recentSalesEmailSince()) {
   const clauses = [];
   const status = text(query.status).toLowerCase();
   if (STATUS_FILTERS.includes(status)) {
@@ -322,6 +435,16 @@ function pipelineFilter(query = {}) {
   } else if (['new', 'calling', 'closed'].includes(stage)) {
     clauses.push({ resolved_pipeline_stage: stage });
   }
+  if (['1', 'true'].includes(text(query.needs_email).toLowerCase())) {
+    clauses.push({ close_outcome: { $ne: 'won' } });
+    clauses.push({ guide_emails: { $not: { $elemMatch: recentGuideEmailMatch(since) } } });
+    if (recent?.ids?.length) clauses.push({ _id: { $nin: recent.ids } });
+    if (recent?.emails?.length) {
+      clauses.push({
+        $expr: { $not: { $in: [{ $toLower: { $ifNull: ['$email', ''] } }, recent.emails] } },
+      });
+    }
+  }
   const needle = text(query.q);
   if (needle) {
     const regex = new RegExp(escapeRegex(needle), 'i');
@@ -333,8 +456,8 @@ function pipelineFilter(query = {}) {
   return clauses.length ? { $and: clauses } : {};
 }
 
-export function buildAdminSalesPipelineAggregation(query, { skip, limit, activeOnly }) {
-  const selected = [{ $match: pipelineFilter(query) }, { $sort: { createdAt: -1, _id: -1 } }];
+export function buildAdminSalesPipelineAggregation(query, { skip, limit, activeOnly, recent = null, since = recentSalesEmailSince() } = {}) {
+  const selected = [{ $match: pipelineFilter(query, recent, since) }, { $sort: { createdAt: -1, _id: -1 } }];
   if (!activeOnly) selected.push({ $skip: skip });
   selected.push(
     { $limit: limit },
@@ -347,7 +470,7 @@ export function buildAdminSalesPipelineAggregation(query, { skip, limit, activeO
     {
       $facet: {
         items: selected,
-        filtered: [{ $match: pipelineFilter(query) }, { $count: 'total' }],
+        filtered: [{ $match: pipelineFilter(query, recent, since) }, { $count: 'total' }],
         counts: [{
           $group: {
             _id: null,
@@ -383,6 +506,50 @@ export function buildAdminSalesPipelineAggregation(query, { skip, limit, activeO
                 ],
               },
             },
+            needs_email: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $ne: ['$close_outcome', 'won'] },
+                      {
+                        $eq: [
+                          {
+                            $size: {
+                              $filter: {
+                                input: { $ifNull: ['$guide_emails', []] },
+                                as: 'email',
+                                cond: {
+                                  $and: [
+                                    { $in: [{ $ifNull: ['$$email.status', 'sent'] }, ['sent', 'queued', 'sending', '']] },
+                                    {
+                                      $or: [
+                                        { $gte: ['$$email.sent_at', { $subtract: ['$$NOW', 7 * 24 * 60 * 60 * 1000] }] },
+                                        { $gte: ['$$email.queued_at', { $subtract: ['$$NOW', 7 * 24 * 60 * 60 * 1000] }] },
+                                        {
+                                          $and: [
+                                            { $in: [{ $ifNull: ['$$email.sent_at', null] }, [null]] },
+                                            { $in: [{ $ifNull: ['$$email.queued_at', null] }, [null]] },
+                                            { $in: [{ $ifNull: ['$$email.status', 'sent'] }, ['sent', 'queued', 'sending']] },
+                                          ],
+                                        },
+                                      ],
+                                    },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                          0,
+                        ],
+                      },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
           },
         }],
       },
@@ -400,16 +567,34 @@ export async function listAdminSalesPipelineService(query = {}) {
   }
   const { page, limit, skip } = parsePageLimitPagination(query, { defaultLimit: 10, maxLimit: 1000 });
   const activeOnly = wantsActiveBoard(query);
+  const since = recentSalesEmailSince();
+  let recent = { ids: [], emails: [] };
+  try {
+    recent = await loadRecentSalesEmails(since);
+  } catch (error) {
+    logger.warn('Could not load recent sales emails', { error: error?.message });
+  }
   const [aggregate = {}] = await EnterpriseInquiry.aggregate(
-    buildAdminSalesPipelineAggregation(query, { skip, limit, activeOnly }),
+    buildAdminSalesPipelineAggregation(query, { skip, limit, activeOnly, recent, since }),
   );
   const items = await presentInquiries(aggregate.items || []);
+  for (const item of items) item.emailed_recently = emailedRecently(item, recent, since);
   const counts = {
     new: 0, calling: 0, ready: 0, closed: 0, open: 0, joined: 0,
-    nurture: 0, chatbot: 0, direct: 0, ready_open: 0, total: 0,
+    nurture: 0, chatbot: 0, direct: 0, ready_open: 0, needs_email: 0, total: 0,
     ...(aggregate.counts?.[0] || {}),
   };
   delete counts._id;
+  if (mongoose.connection.readyState === 1) {
+    try {
+      counts.needs_email = await EnterpriseInquiry.countDocuments({
+        source: { $in: DESK_SOURCES },
+        ...pipelineFilter({ needs_email: '1' }, recent, since),
+      });
+    } catch (error) {
+      logger.warn('Could not count leads that need an email', { error: error?.message });
+    }
+  }
   const total = aggregate.filtered?.[0]?.total || 0;
   const totalPages = Math.max(1, Math.ceil(total / limit));
   return ok({
@@ -461,12 +646,13 @@ export async function moveAdminLeadStageService(id, body = {}) {
 export async function updateAdminSalesLeadRoleService(id, body = {}) {
   if (!mongoose.isValidObjectId(id)) return fail(400, 'Lead id is invalid.');
   const role = text(body.role);
-  const VALID_ROLES = ['client', 'agent', 'broker', 'mortgage_broker', 'lawyer', 'visitor'];
+  const VALID_ROLES = ['client', 'investor', 'agent', 'broker', 'mortgage_broker', 'lawyer', 'visitor'];
   if (!VALID_ROLES.includes(role)) return fail(400, 'Choose a valid role.');
   const row = await EnterpriseInquiry.findById(id);
   if (!row || !DESK_SOURCES.includes(row.source || '')) return fail(404, 'Admin lead not found.');
   row.interest_role = role;
   await row.save();
+  queueAdminLeadFollowUp(row._id);
   emitAdminPlatformLead({
     schema: 1,
     kind: 'admin_lead_updated',

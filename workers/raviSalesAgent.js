@@ -102,8 +102,9 @@ const raviSalesAgent = defineAgent({
       return;
     }
     if (phoneAnswer) {
-      if ((await phoneAnswer) !== 'answered') {
-        await c.finish('phone was not answered');
+      const phoneOutcome = await phoneAnswer;
+      if (phoneOutcome !== 'answered') {
+        await c.finish(phoneOutcome === 'hangup' ? 'phone hung up before the greeting' : 'phone was not answered');
         return;
       }
       callerAt = Date.now();

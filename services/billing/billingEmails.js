@@ -2,15 +2,16 @@ import User from '../../models/User.js';
 import Subscription from '../../models/Subscription.js';
 import ClientSubscription from '../../models/ClientSubscription.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
+import InvoiceEmailState from '../../models/InvoiceEmailState.js';
 import logger from '../../utils/logger.js';
 import { supportEmail } from '../../constants/support.js';
-import { sendIdempotentEmail } from '../email/emailDeliveryService.js';
+import { queueDirectEmail } from '../email/emailDeliveryService.js';
 import { renderPaymentFailedEmail, renderPaymentRestoredEmail } from '../email/userLifecycleEmails.js';
 import { getPlan } from './plans.js';
 import { getClientPlan } from '../client/plans.js';
 import { getInvoiceSubscriptionId, normalizeStripeId } from './subscriptionShared.js';
 
-export const billingEmailDeps = { sendIdempotentEmail };
+export const billingEmailDeps = { queueDirectEmail };
 
 function usd(cents) {
   const value = Number(cents || 0) / 100;
@@ -53,6 +54,12 @@ export async function sendPaymentFailedEmail(userId, invoice = {}) {
   if (!userId || !invoiceId) return { skipped: true };
   // A first checkout that fails never unlocked anything, and a zero invoice has nothing to pay.
   if (invoice.billing_reason === 'subscription_create' || !(Number(invoice.amount_due) > 0)) return { skipped: true };
+  const state = await InvoiceEmailState.findOneAndUpdate(
+    { invoice_id: invoiceId },
+    { $setOnInsert: { invoice_id: invoiceId } },
+    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true },
+  );
+  if (state?.paid_at) return { skipped: true };
   const user = await loadRecipient(userId);
   if (!user) return { skipped: true };
   const planName = await planNameForInvoice(invoice);
@@ -66,7 +73,7 @@ export async function sendPaymentFailedEmail(userId, invoice = {}) {
     nextAttempt: unixToDate(invoice.next_payment_attempt),
     payUrl,
   });
-  return billingEmailDeps.sendIdempotentEmail({
+  const queued = await billingEmailDeps.queueDirectEmail({
     email: user.email,
     subject,
     message: text,
@@ -75,14 +82,37 @@ export async function sendPaymentFailedEmail(userId, invoice = {}) {
     source: 'billing_payment_failed',
     replyTo: supportEmail(),
   });
+  if (queued?.success) {
+    await InvoiceEmailState.updateOne(
+      { invoice_id: invoiceId, paid_at: null },
+      { $set: { failed_queued_at: new Date() } },
+    );
+    const paid = await InvoiceEmailState.findOne({ invoice_id: invoiceId, paid_at: { $ne: null } }).select('_id').lean();
+    if (paid) {
+      await EmailDelivery.updateOne(
+        { idempotency_key: failedKey(invoiceId), status: 'queued' },
+        { $set: { status: 'failed', last_error: 'Invoice was paid', lease_until: null, settled_at: new Date() } },
+      );
+    }
+  }
+  return queued;
 }
 
 /** "Payment received" email, only for an invoice that earlier triggered a payment-failed email. */
 export async function sendPaymentRestoredEmail(userId, invoice = {}) {
   const invoiceId = String(invoice.id || '').trim();
   if (!userId || !invoiceId) return { skipped: true };
-  const failed = await EmailDelivery.findOne({ idempotency_key: failedKey(invoiceId), status: 'sent' }).select('_id').lean();
-  if (!failed) return { skipped: true };
+  await InvoiceEmailState.updateOne(
+    { invoice_id: invoiceId },
+    { $set: { paid_at: new Date() }, $setOnInsert: { invoice_id: invoiceId } },
+    { upsert: true },
+  );
+  await EmailDelivery.updateOne(
+    { idempotency_key: failedKey(invoiceId), status: 'queued' },
+    { $set: { status: 'failed', last_error: 'Invoice was paid', lease_until: null, settled_at: new Date() } },
+  );
+  const state = await InvoiceEmailState.findOne({ invoice_id: invoiceId }).select('failed_queued_at restored_queued_at').lean();
+  if (!state?.failed_queued_at || state.restored_queued_at) return { skipped: true };
   const user = await loadRecipient(userId);
   if (!user) return { skipped: true };
   const { subject, html, text } = renderPaymentRestoredEmail({
@@ -91,7 +121,7 @@ export async function sendPaymentRestoredEmail(userId, invoice = {}) {
     planName: await planNameForInvoice(invoice),
     amount: usd(invoice.amount_paid),
   });
-  return billingEmailDeps.sendIdempotentEmail({
+  const queued = await billingEmailDeps.queueDirectEmail({
     email: user.email,
     subject,
     message: text,
@@ -100,6 +130,10 @@ export async function sendPaymentRestoredEmail(userId, invoice = {}) {
     source: 'billing_payment_restored',
     replyTo: supportEmail(),
   });
+  if (queued?.success) {
+    await InvoiceEmailState.updateOne({ invoice_id: invoiceId }, { $set: { restored_queued_at: new Date() } });
+  }
+  return queued;
 }
 
 /** Runs a billing email without holding the webhook response; outcomes are logged. */

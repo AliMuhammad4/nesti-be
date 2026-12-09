@@ -23,6 +23,14 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 function withTimeout(promise, timeoutMs, onTimeout) {
   let timeoutId;
   const timeout = new Promise((_, reject) => {
@@ -86,8 +94,9 @@ const sendEmail = async (options) => {
           to: [options.email],
           subject: options.subject,
           text: options.message,
-          html: options.htmlMessage || `<p>${options.message}</p>`,
+          html: options.htmlMessage || `<p>${escapeHtml(options.message)}</p>`,
           ...(replyTo ? { replyTo } : {}),
+          ...(options.headers ? { headers: options.headers } : {}),
         };
         const request = idempotencyKey
           ? resend.emails.send(payload, {
@@ -113,12 +122,7 @@ const sendEmail = async (options) => {
           throw attemptError;
         }
         const backoffMs = 500 * 2 ** (attempt - 1);
-        logger.warn('Transient email send failure; retrying', {
-          attempt,
-          maxAttempts,
-          backoffMs,
-          error: attemptError?.message,
-        });
+        logger.warn(`Transient email send failure. Retrying attempt ${attempt} of ${maxAttempts} in ${backoffMs}ms. Reason: ${attemptError?.message || 'unknown error'}.`);
         await sleep(backoffMs);
       }
     }

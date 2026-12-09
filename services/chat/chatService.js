@@ -59,6 +59,7 @@ export const handleChatService = async ({
     return handleLandingChatTurn({
       message: trimmedMessage,
       embedToken,
+      embed,
       sessionId,
       visitorId,
       clientIp,

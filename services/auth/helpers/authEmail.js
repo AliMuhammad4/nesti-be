@@ -1,4 +1,6 @@
+import { createHash } from 'crypto';
 import sendEmail, { isResendConfigured } from '../../../utils/sendEmail.js';
+import { queueDirectEmail } from '../../email/emailDeliveryService.js';
 import logger from '../../../utils/logger.js';
 import { EMAIL_BRAND, EMAIL_GREEN_CTA_STYLE, EMAIL_LINK_STYLE, renderBrandedEmailShell } from '../../email/emailTheme.js';
 import { supportContactUrl, supportEmail } from '../../../constants/support.js';
@@ -64,6 +66,7 @@ export const sendSignupOtpEmail = async ({ email, first_name, last_name, otp }) 
     // Signup waits on this send, so keep it short; the user can resend if it times out.
     timeoutMs: 5000,
     maxAttempts: 2,
+    idempotencyKey: `signup-otp:${createHash('sha256').update(`${String(email || '').trim().toLowerCase()}\n${otp}`).digest('hex').slice(0, 32)}`,
   });
   if (!result?.success) {
     logger.error(`Signup code email failed to send to ${email}`);
@@ -93,17 +96,26 @@ function brandNoticeEmailHtml({ title, paragraphs = [], ctaLabel = '', ctaUrl = 
   });
 }
 
-/** Sends a notice in the background; skipped (logged) when email isn't set up outside production. */
-function queueNoticeEmail({ email, subject, message, htmlMessage, label }) {
+function queueNoticeEmail({ email, subject, message, htmlMessage, label, idempotencyKey, source = 'auth_notice' }) {
   if (process.env.NODE_ENV !== 'production' && !isResendConfigured()) {
     logger.warn(`Email is not configured; skipped ${label} email to ${email}`);
-    return;
+    return Promise.resolve({ success: false, skipped: true });
   }
-  sendEmail({ email, subject, message, htmlMessage })
-    .then((result) => {
-      if (!result?.success) logger.error(`${label} email failed to send to ${email}`);
-    })
-    .catch((error) => logger.error(`${label} email failed to send to ${email}: ${error?.message || error}`));
+  return queueDirectEmail({
+    email,
+    subject,
+    message,
+    htmlMessage,
+    replyTo: supportEmail(),
+    source,
+    idempotencyKey,
+  }).then((result) => {
+    if (!result?.success) logger.error(`${label} email failed to queue for ${email}`);
+    return result;
+  }).catch((error) => {
+    logger.error(`${label} email failed to queue for ${email}: ${error?.message || error}`);
+    return { success: false, error };
+  });
 }
 
 /** Forgot password on a Google sign-in account: there is no password, so point to Google. */
@@ -118,6 +130,7 @@ export const queueGoogleSignInReminderEmail = (email) => {
   queueNoticeEmail({
     email,
     label: 'Google sign-in reminder',
+    idempotencyKey: `auth-notice:google:${String(email || '').trim().toLowerCase()}:${new Date().toISOString().slice(0, 10)}`,
     subject: 'Nesti AI - Sign in with Google',
     message: `${paragraphs.join(' ')}${loginUrl ? ` Log in: ${loginUrl}` : ''}\n\n${supportNoteText()}`,
     htmlMessage: brandNoticeEmailHtml({ title: 'Sign in with Google', paragraphs, ctaLabel: 'Go to login', ctaUrl: loginUrl }),
@@ -137,15 +150,20 @@ export const queuePasswordChangedEmail = (email, { via = 'change', at = new Date
   queueNoticeEmail({
     email,
     label: 'Password changed notice',
+    idempotencyKey: `auth-notice:password:${String(email || '').trim().toLowerCase()}:${when}`,
     subject: 'Nesti AI - Your password was changed',
     message: `${paragraphs.join(' ')}${resetUrl ? ` Reset your password: ${resetUrl}` : ''}\n\n${supportNoteText()}`,
     htmlMessage: brandNoticeEmailHtml({ title: 'Your password was changed', paragraphs, ctaLabel: 'Reset password', ctaUrl: resetUrl }),
   });
 };
 
-export const queuePasswordResetEmail = (email, otp) => {
-  sendEmail({
+export const queuePasswordResetEmail = (email, otp, expiresAt = new Date()) => {
+  const stamp = new Date(expiresAt).getTime();
+  return queueNoticeEmail({
     email,
+    label: 'Password reset code',
+    source: 'auth_reset',
+    idempotencyKey: `auth-reset:${String(email || '').trim().toLowerCase()}:${stamp}`,
     subject: 'Nesti AI - Password Reset Code',
     message: `You requested a password reset. Your code is: ${otp}. It will expire in 10 minutes.\n\n${supportNoteText()}`,
     htmlMessage: brandOtpEmailHtml({
@@ -154,9 +172,5 @@ export const queuePasswordResetEmail = (email, otp) => {
       otp,
       footerNote: 'If you did not request this, you can safely ignore this email.',
     }),
-  }).then((result) => {
-    if (!result.success) {
-      logger.error(`Password reset email failed to send to ${email}`);
-    }
   });
 };

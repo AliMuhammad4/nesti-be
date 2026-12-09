@@ -169,6 +169,7 @@ async function saveAdminLeadOnce({ sessionId, contact, audience, spoken, reply, 
 export async function handleLandingChatTurn({
   message,
   embedToken,
+  embed: knownEmbed = null,
   sessionId,
   visitorId,
   clientIp,
@@ -181,7 +182,7 @@ export async function handleLandingChatTurn({
   if (!embedToken) return { status: 400, body: { success: false, message: 'embedToken is required' } };
   if (spoken.length > 4000) return { status: 400, body: { success: false, message: 'message is too long' } };
 
-  const embed = await ChatbotEmbedUrl.findOne({ token: embedToken }).lean();
+  const embed = knownEmbed || await ChatbotEmbedUrl.findOne({ token: embedToken }).lean();
   if (!embed || !isLandingEmbed(embed)) {
     return { status: 403, body: { success: false, message: 'This chat is only for the homepage guide.' } };
   }

@@ -215,17 +215,33 @@ test('storefront content allows safe navigation targets but keeps media URLs abs
     assert.ok(error, `${unsafeUrl} should be rejected`);
   }
 
-  for (const relativeMediaUrl of ['#portrait', '/images/portrait.jpg']) {
+  {
     const { error } = saveStorefrontDraftSchema.validate({
       draft: {
         blocks: [{
           id: 'hero',
           type: 'hero',
-          data: { content: { image_url: relativeMediaUrl } },
+          data: { content: { image_url: '#portrait' } },
         }],
       },
     });
-    assert.ok(error, `${relativeMediaUrl} should not be accepted as an image URL`);
+    assert.ok(error, '#portrait should not be accepted as an image URL');
+  }
+
+  {
+    const { error, value } = saveStorefrontDraftSchema.validate({
+      draft: {
+        blocks: [{
+          id: 'hero',
+          type: 'hero',
+          data: { content: { image_url: '/images/portrait.jpg', hero_image: '/images/storefront-templates/agent-atelier-cover.jpg', tour_url: '#' } },
+        }],
+      },
+    });
+    assert.equal(error, undefined);
+    assert.equal(value.draft.blocks[0].data.content.image_url, '/images/portrait.jpg');
+    assert.equal(value.draft.blocks[0].data.content.hero_image, '/images/storefront-templates/agent-atelier-cover.jpg');
+    assert.equal(value.draft.blocks[0].data.content.tour_url, '');
   }
 });
 

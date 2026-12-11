@@ -192,6 +192,20 @@ const BROKER_NORTHMERE_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const BROKER_KINETIC_TEMPLATE_ID = 'mortgage_broker-kinetic';
+const BROKER_KINETIC_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'mortgage-calculator',
+  'mortgage-programs',
+  'services',
+  'guidance',
+  'credentials',
+  'testimonials',
+  'about',
+  'faq',
+  'cta',
+  'footer',
+]);
 const BROKER_ASHFORD_TEMPLATE_ID = 'mortgage_broker-ashford';
 const BROKER_ASHFORD_BLOCK_TYPES = Object.freeze([
   'hero',
@@ -231,6 +245,84 @@ const AGENT_OPEN_PLACE_BLOCK_TYPES = Object.freeze([
 ]);
 const AGENT_NORTHMERE_TEMPLATE_ID = 'agent-northmere';
 const AGENT_NORTHMERE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_METRO_TEMPLATE_ID = 'agent-metro';
+const AGENT_METRO_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_AURA_TEMPLATE_ID = 'agent-aura';
+const AGENT_AURA_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_DRIFT_TEMPLATE_ID = 'agent-drift';
+const AGENT_DRIFT_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_FRAME_TEMPLATE_ID = 'agent-frame';
+const AGENT_FRAME_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_KOVA_TEMPLATE_ID = 'agent-kova';
+const AGENT_KOVA_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_SUNLIT_TEMPLATE_ID = 'agent-sunlit';
+const AGENT_SUNLIT_BLOCK_TYPES = Object.freeze([
   'hero',
   'featured-listings',
   'expertise',
@@ -359,8 +451,14 @@ const COLOR_VALUE_PATTERN = /^#[0-9A-Fa-f]{6}$/;
 const EMPTY_SURFACE_COLORS = new Set(['transparent', 'none', 'inherit', 'initial']);
 const SAFE_BLOCK_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const URL_KEY_PATTERN = /(?:url|uri|href|link|image|logo|target)$/i;
-// Legacy atelier CTA labels were authored under *link keys; keep them as plain text.
-const PLAIN_TEXT_LINK_KEYS = new Set(['rail_end_link', 'kit_link']);
+// CTA labels sometimes land under *link keys (atelier + toolbar link candidates).
+const PLAIN_TEXT_LINK_KEYS = new Set([
+  'rail_end_link',
+  'kit_link',
+  'primary_cta_link',
+  'secondary_cta_link',
+  'cta_link',
+]);
 const MEDIA_URL_KEY_PATTERN = /(?:image|logo|photo|avatar|cover)(?:[_-]?(?:url|uri|href|link))?$/i;
 const COLOR_KEY_PATTERN = /(?:color|colour|background)$/i;
 const CSS_VAR_HEX_FALLBACK_PATTERN = /^var\(\s*--[a-zA-Z0-9_-]+\s*,\s*(#[0-9A-Fa-f]{3,8})\s*\)$/;
@@ -419,6 +517,18 @@ function isSafeNavigationValue(value) {
   }
 }
 
+/** Same-origin static/media paths used by stock covers and atelier packs. */
+function isSafeRelativeMediaUrl(value) {
+  if (!value.startsWith('/') || value.startsWith('//')) return false;
+  if (/[\u0000-\u001F\u007F\\]/.test(value)) return false;
+  try {
+    const resolved = new URL(value, 'https://storefront.invalid');
+    return resolved.origin === 'https://storefront.invalid';
+  } catch {
+    return false;
+  }
+}
+
 function sanitizeStorefrontContent(value, depth = 0, key = '') {
   if (value === null || typeof value === 'boolean') {
     return { value, error: null };
@@ -429,7 +539,14 @@ function sanitizeStorefrontContent(value, depth = 0, key = '') {
       return { value, error: 'contains text that is too long' };
     }
     if (URL_KEY_PATTERN.test(key) && value && !PLAIN_TEXT_LINK_KEYS.has(key)) {
+      // Preview placeholders and empty fragments — clear instead of rejecting the draft.
+      if (value === '#') {
+        return { value: '', error: null };
+      }
       if (!MEDIA_URL_KEY_PATTERN.test(key) && isSafeNavigationValue(value)) {
+        return { value, error: null };
+      }
+      if (MEDIA_URL_KEY_PATTERN.test(key) && isSafeRelativeMediaUrl(value)) {
         return { value, error: null };
       }
       try {
@@ -816,6 +933,12 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
   }
   if (
     role === PROFESSIONAL_TYPE.MORTGAGE_BROKER
+    && templateId === BROKER_KINETIC_TEMPLATE_ID
+  ) {
+    return [...BROKER_KINETIC_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.MORTGAGE_BROKER
     && templateId === BROKER_ASHFORD_TEMPLATE_ID
   ) {
     return [...BROKER_ASHFORD_BLOCK_TYPES];
@@ -861,6 +984,42 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === AGENT_NORTHMERE_TEMPLATE_ID
   ) {
     return [...AGENT_NORTHMERE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_METRO_TEMPLATE_ID
+  ) {
+    return [...AGENT_METRO_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_AURA_TEMPLATE_ID
+  ) {
+    return [...AGENT_AURA_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_DRIFT_TEMPLATE_ID
+  ) {
+    return [...AGENT_DRIFT_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_FRAME_TEMPLATE_ID
+  ) {
+    return [...AGENT_FRAME_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_KOVA_TEMPLATE_ID
+  ) {
+    return [...AGENT_KOVA_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_SUNLIT_TEMPLATE_ID
+  ) {
+    return [...AGENT_SUNLIT_BLOCK_TYPES];
   }
   if (
     role === PROFESSIONAL_TYPE.AGENT

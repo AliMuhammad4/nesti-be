@@ -23,7 +23,7 @@ export function watchPipeline(c) {
     }
     try {
       const sent = await sendVoiceCallSummary({ callId, pipeline });
-      if (sent.sent) logger.info('Ravi sent the call summary email', { call_id: callId });
+      if (sent.sent) logger.info('Ravi queued the call summary email', { call_id: callId });
     } catch (error) {
       logger.warn('Ravi call summary email failed', { call_id: callId, message: error?.message });
     }

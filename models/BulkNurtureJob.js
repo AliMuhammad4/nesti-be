@@ -23,6 +23,9 @@ const bulkNurtureJobItemSchema = new mongoose.Schema(
     body: { type: String, default: '' },
     previewHtml: { type: String, default: '' },
     error: { type: String, default: '' },
+    idempotency_key: { type: String, default: '' },
+    operation_id: { type: String, default: '' },
+    claim_token: { type: String, default: '' },
   },
   { _id: false },
 );
@@ -64,6 +67,9 @@ const bulkNurtureJobSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    owner_token: { type: String, default: '' },
+    locked_until: { type: Date, default: null },
+    active: { type: Boolean, default: false },
     items: {
       type: [bulkNurtureJobItemSchema],
       default: [],
@@ -77,8 +83,34 @@ const bulkNurtureJobSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+function applyBulkActiveFlag(update) {
+  if (!update || Array.isArray(update)) return;
+  const status = update.$set?.status ?? update.status;
+  if (status !== 'queued' && status !== 'running' && status !== 'paused' && status !== 'completed' && status !== 'failed') return;
+  const active = status === 'queued' || status === 'running';
+  if (update.$set) update.$set.active = active;
+  else update.active = active;
+}
+
+bulkNurtureJobSchema.pre('save', function stampBulkActive() {
+  this.active = this.status === 'queued' || this.status === 'running';
+});
+['updateOne', 'updateMany', 'findOneAndUpdate'].forEach((hook) => {
+  bulkNurtureJobSchema.pre(hook, function stampBulkActive() {
+    applyBulkActiveFlag(this.getUpdate());
+  });
+});
+
 bulkNurtureJobSchema.index({ user_id: 1, type: 1, updatedAt: -1 });
+bulkNurtureJobSchema.index(
+  { user_id: 1, type: 1 },
+  { unique: true, partialFilterExpression: { active: true } },
+);
 bulkNurtureJobSchema.index({ user_id: 1, status: 1, updatedAt: -1 });
 bulkNurtureJobSchema.index({ expires_at: 1 }, { expireAfterSeconds: 0 });
+bulkNurtureJobSchema.index(
+  { 'items.idempotency_key': 1 },
+  { partialFilterExpression: { 'items.idempotency_key': { $gt: '' } } },
+);
 
 export default mongoose.model('BulkNurtureJob', bulkNurtureJobSchema);

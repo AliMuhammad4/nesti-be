@@ -246,6 +246,13 @@ export async function processMinutesForCall(call) {
       transcription_status: call.transcription_status || 'completed',
       minutes_status: 'ready',
     });
+    if (call?.voice_target_type === 'sales' && call?.voice_target_id) {
+      void import('../admin/adminLeadGuideEmailService.js')
+        .then((mod) => mod.queueAdminLeadFollowUp(call.voice_target_id, { source: 'minutes' }))
+        .catch((error) => {
+          logger.warn('Sales lead draft was not refreshed from the minutes', { call_id: text(call._id), message: error?.message });
+        });
+    }
     return true;
   } catch (error) {
     const attempts = Number(claim.attempts || 1);
@@ -305,8 +312,9 @@ export async function reconcileCallMinutes() {
     status: { $in: ['ended', 'expired'] },
     $or: [{ started_at: { $ne: null } }, { transcription_started_at: { $ne: null } }],
     transcription_status: { $in: ['completed', 'failed'] },
-    minutes_status: { $in: ['not_ready', 'pending', 'processing', 'failed'] },
+    minutes_status: { $in: ['not_ready', 'pending', 'processing'] },
     transcription_error_code: { $nin: ['empty_minutes', 'no_transcript_segments'] },
+    $nor: [{ transcription_status: 'failed', transcript_segment_count: 0 }],
     // Admin test calls get in-memory minutes only (voiceTestMinutesService).
     voice_target_type: { $ne: 'test' },
   })
@@ -337,7 +345,7 @@ export function startCallMinutesReconciliation() {
   void reconcileCallMinutes().catch((error) => {
     logger.warn('Initial call minutes reconciliation failed', { message: error?.message });
   });
-  const intervalMs = positiveIntEnv(process.env.CALL_MINUTES_RECONCILE_INTERVAL_MS, 5000);
+  const intervalMs = positiveIntEnv(process.env.CALL_MINUTES_RECONCILE_INTERVAL_MS, 15000);
   reconciliationTimer = setInterval(() => {
     void reconcileCallMinutes().catch((error) => {
       logger.warn('Call minutes reconciliation failed', { message: error?.message });

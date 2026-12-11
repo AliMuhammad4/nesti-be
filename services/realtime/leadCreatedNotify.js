@@ -1,5 +1,7 @@
 import User from '../../models/User.js';
-import sendEmail, { isResendConfigured } from '../../utils/sendEmail.js';
+import { isResendConfigured } from '../../utils/sendEmail.js';
+import { queueDirectEmail } from '../email/emailDeliveryService.js';
+import { supportEmail } from '../../constants/support.js';
 import logger from '../../utils/logger.js';
 import { emitNotification } from './workspaceSocket.js';
 import {
@@ -253,9 +255,12 @@ export async function sendNewLeadCreatedEmailIfEnabled(ownerUserId, ctx) {
     const user = await User.findById(ownerUserId).select('email first_name').lean();
     if (!user?.email) return;
 
-    const result = await sendEmail({
+    const result = await queueDirectEmail({
       email: user.email,
       subject: newLeadEmailSubject({ newLeadMatch, persistedGrade, details }),
+      replyTo: supportEmail(),
+      source: 'new_lead',
+      idempotencyKey: `new-lead:${String(newLeadMatch._id)}:${String(ownerUserId)}`,
       message: `${summary}${detailText}\n\nOpen your dashboard to follow up.\nLead ID: ${String(newLeadMatch._id)}`,
       htmlMessage: renderBrandedEmailShell({
         kicker: 'Nesti Workspace',

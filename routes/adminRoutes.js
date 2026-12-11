@@ -30,7 +30,7 @@ import {
 import { leadConversationMessageSchema } from '../schemas/leadSchemas.js';
 import { embedGenerateBodySchema, embedPatchBodySchema } from '../schemas/chatSchemas.js';
 import { objectId } from '../schemas/common.js';
-import { adminPipelineRoleSchema, adminPipelineStageSchema, adminSalesLeadCloseSchema, adminSalesLeadEmailSendSchema, landingChatFaqGenerateSchema, landingChatPreviewSchema, landingChatSettingsSchema } from '../schemas/opsSchemas.js';
+import { adminNurtureFollowupSchema, adminPipelineRoleSchema, adminPipelineStageSchema, adminSalesLeadCloseSchema, adminSalesLeadEmailDraftSchema, adminSalesLeadEmailSaveSchema, adminSalesLeadEmailSendSchema, landingChatFaqGenerateSchema, landingChatPreviewSchema, landingChatSettingsSchema } from '../schemas/opsSchemas.js';
 import { runProfileUpload } from '../middleware/uploadProfileImage.js';
 import { runCallRecordingUpload } from '../middleware/uploadCallRecording.js';
 import {
@@ -101,6 +101,8 @@ import {
   adminListVoiceSuggestions,
   adminDecideVoiceSuggestion,
   adminListSalesPipeline,
+  adminGetNurtureFollowup,
+  adminSetNurtureFollowup,
   adminGetSalesLead,
   adminDraftSalesLeadEmail,
   adminSaveSalesLeadEmailDraft,
@@ -340,11 +342,18 @@ router.patch(
   patchAdminReferral,
 );
 
+router.get('/nurture-followup', requirePermission(P.LEADS_READ), adminGetNurtureFollowup);
+router.patch(
+  '/nurture-followup',
+  requirePermission(P.LEADS_WRITE),
+  validateBody(adminNurtureFollowupSchema),
+  adminSetNurtureFollowup,
+);
 router.get('/sales-pipeline', requirePermission(P.LEADS_READ), adminListSalesPipeline);
 router.get('/sales-pipeline/:id', requirePermission(P.LEADS_READ), adminGetSalesLead);
 router.delete('/sales-pipeline/:id', requirePermission(P.LEADS_WRITE), adminDeleteSalesLead);
-router.post('/sales-pipeline/:id/email/draft', requirePermission(P.LEADS_WRITE), adminDraftSalesLeadEmail);
-router.put('/sales-pipeline/:id/email/draft', requirePermission(P.LEADS_WRITE), adminSaveSalesLeadEmailDraft);
+router.post('/sales-pipeline/:id/email/draft', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadEmailDraftSchema), adminDraftSalesLeadEmail);
+router.put('/sales-pipeline/:id/email/draft', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadEmailSaveSchema), adminSaveSalesLeadEmailDraft);
 router.post('/sales-pipeline/:id/email/send', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadEmailSendSchema), adminSendSalesLeadEmail);
 router.post('/sales-pipeline/:id/insights', requirePermission(P.LEADS_WRITE), adminInsightSalesLead);
 router.post('/sales-pipeline/:id/close', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadCloseSchema), adminCloseSalesLead);

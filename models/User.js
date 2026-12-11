@@ -133,7 +133,9 @@ const userSchema = new mongoose.Schema({
   },
   /** Trial reminder emails already sent (the daily trial job skips these). */
   trial_notices: {
+    ending_queued_at: { type: Date, default: null },
     ending_sent_at: { type: Date, default: null },
+    ended_queued_at: { type: Date, default: null },
     ended_sent_at: { type: Date, default: null },
   },
   /** Public HTTPS URL (e.g. Cloudinary) for avatar in app shell / dashboard. */

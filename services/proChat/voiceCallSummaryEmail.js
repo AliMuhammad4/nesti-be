@@ -3,7 +3,8 @@ import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import ProfessionalCall from '../../models/ProfessionalCall.js';
 import { supportEmail } from '../../constants/support.js';
 import { isResendConfigured } from '../../utils/sendEmail.js';
-import { sendIdempotentEmail } from '../email/emailDeliveryService.js';
+import { enqueueEmail } from '../email/emailDeliveryService.js';
+import { salesLeadUnsubscribeUrl } from '../nurture/nurtureUnsubscribe.js';
 import { EMAIL_GREEN_CTA_STYLE, renderBrandedEmailShell } from '../email/emailTheme.js';
 import { escapeHtml } from '../email/userLifecycleEmails.js';
 import { painConnections, planPriceText } from './salesPipeline.js';
@@ -19,7 +20,7 @@ const NEXT_STEP_TEXT = {
   summary_email: 'Reply to this email or contact support if you have any questions.',
 };
 
-export function renderVoiceCallSummary({ firstName = '', pipeline = {}, checkoutUrl = '' } = {}) {
+export function renderVoiceCallSummary({ firstName = '', pipeline = {}, checkoutUrl = '', unsubscribeUrl = '' } = {}) {
   const pains = (pipeline.pain_points || []).slice(0, 3);
   const helps = painConnections(pipeline.role, pains).slice(0, 3);
   const plan = text(pipeline.plan_fit);
@@ -34,10 +35,12 @@ export function renderVoiceCallSummary({ firstName = '', pipeline = {}, checkout
     `Next step: ${next}`,
     checkoutUrl ? `Signup link: ${checkoutUrl}` : '',
     `Questions? Contact ${supportEmail()}.`,
+    unsubscribeUrl ? `You are receiving this email because you spoke with Ravi from Nesti. Unsubscribe: ${unsubscribeUrl}` : '',
   ].filter(Boolean);
   const innerHtml = [
-    ...lines.filter((line) => !line.startsWith('Signup link:')).map((line) => `<p style="margin:0 0 12px;">${escapeHtml(line)}</p>`),
+    ...lines.filter((line) => !line.startsWith('Signup link:') && !line.startsWith('You are receiving')).map((line) => `<p style="margin:0 0 12px;">${escapeHtml(line)}</p>`),
     checkoutUrl ? `<p style="margin:16px 0;"><a href="${escapeHtml(checkoutUrl)}" style="${EMAIL_GREEN_CTA_STYLE}">Start with Nesti</a></p>` : '',
+    unsubscribeUrl ? `<p style="margin:16px 0 0;font-size:12px;color:#64748b;">You are receiving this email because you spoke with Ravi from Nesti. <a href="${escapeHtml(unsubscribeUrl)}" style="color:#64748b;">Unsubscribe</a></p>` : '',
   ].join('');
   return {
     subject: 'Your Nesti call summary',
@@ -51,8 +54,10 @@ async function recipientFor(call) {
   const id = text(call?.voice_target_id);
   if (!id) return null;
   if (type === 'sales') {
-    const inquiry = await EnterpriseInquiry.findById(id).select('email full_name').lean();
-    return inquiry?.email ? { email: text(inquiry.email), firstName: text(inquiry.full_name).split(/\s+/)[0] } : null;
+    const inquiry = await EnterpriseInquiry.findById(id).select('email full_name email_opted_out').lean();
+    return inquiry?.email
+      ? { email: text(inquiry.email), firstName: text(inquiry.full_name).split(/\s+/)[0], optedOut: Boolean(inquiry.email_opted_out) }
+      : null;
   }
   if (type === 'client') {
     const client = await ClientProfile.findById(id).populate('user_id', 'email first_name').lean();
@@ -69,20 +74,55 @@ export async function sendVoiceCallSummary({ callId, pipeline }) {
   if (!call || call.voice_target_type === 'test') return { sent: false, reason: 'not a live call' };
   const to = await recipientFor(call);
   if (!to?.email) return { sent: false, reason: 'no email on file' };
-  const message = renderVoiceCallSummary({ firstName: to.firstName, pipeline, checkoutUrl: text(call.voice_checkout_url) });
-  const result = await sendIdempotentEmail({
-    email: to.email,
+  if (to.optedOut) return { sent: false, reason: 'unsubscribed' };
+  const sales = call.voice_target_type === 'sales';
+  const message = renderVoiceCallSummary({ firstName: to.firstName, pipeline, checkoutUrl: text(call.voice_checkout_url), unsubscribeUrl: sales ? salesLeadUnsubscribeUrl(call.voice_target_id) : '' });
+  const key = `ravi-call-summary:${callId}`;
+  const guideEmail = {
+    to_email: to.email,
     subject: message.subject,
-    message: message.text,
-    htmlMessage: message.html,
-    source: 'ravi_call_summary',
-    idempotencyKey: `ravi-call-summary:${callId}`,
-  });
-  if (result?.success) {
-    await ProfessionalCall.updateOne({ _id: callId }, { $set: { 'voice_pipeline.summary_sent_at': new Date() } });
-    if (call.voice_target_type === 'sales') {
-      await EnterpriseInquiry.updateOne({ _id: call.voice_target_id }, { $set: { 'voice_pipeline.summary_sent_at': new Date() } });
-    }
+    body: message.text,
+    type: 'automatic',
+    status: 'queued',
+    plan_cards: [],
+    idempotency_key: key,
+    queued_at: new Date(),
+    sent_at: null,
+  };
+  if (sales) {
+    await EnterpriseInquiry.updateOne(
+      { _id: call.voice_target_id, 'guide_emails.idempotency_key': { $ne: key } },
+      { $push: { guide_emails: guideEmail } },
+    );
   }
-  return { sent: Boolean(result?.success) };
+  let result;
+  try {
+    result = await enqueueEmail({
+      email: to.email,
+      subject: message.subject,
+      message: message.text,
+      htmlMessage: message.html,
+      source: 'ravi_call_summary',
+      idempotencyKey: key,
+      inquiryId: sales ? text(call.voice_target_id) : '',
+      callId: text(callId),
+    });
+  } catch (error) {
+    if (sales) {
+      await EnterpriseInquiry.updateOne(
+        { _id: call.voice_target_id },
+        { $set: { 'guide_emails.$[email].status': 'failed', 'guide_emails.$[email].failure_reason': 'This email was not queued.' } },
+        { arrayFilters: [{ 'email.idempotency_key': key }] },
+      ).catch(() => {});
+    }
+    throw error;
+  }
+  if (sales && result?.alreadySent) {
+    await EnterpriseInquiry.updateOne(
+      { _id: call.voice_target_id },
+      { $set: { 'guide_emails.$[email].status': 'sent', 'guide_emails.$[email].failure_reason': '' } },
+      { arrayFilters: [{ 'email.idempotency_key': key }] },
+    );
+  }
+  return { sent: Boolean(result?.queued || result?.alreadySent), queued: Boolean(result?.queued) };
 }

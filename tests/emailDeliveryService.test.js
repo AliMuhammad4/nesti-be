@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { emailDeliveryDeps, sendIdempotentEmail } from '../services/email/emailDeliveryService.js';
+import { emailDeliveryDeps, enqueueEmail, sendIdempotentEmail } from '../services/email/emailDeliveryService.js';
 
 function stub(object, key, replacement) {
   const original = object[key];
@@ -31,9 +31,12 @@ function createMemoryDeliveryModel() {
       return records.get(filter.idempotency_key) || null;
     },
     async findOneAndUpdate(filter, update) {
+      const statusOk = (item) => (
+        filter.status?.$in ? filter.status.$in.includes(item.status) : item.status === filter.status
+      );
       const record = [...records.values()].find((item) => (
         item._id === String(filter._id)
-        && item.status === filter.status
+        && statusOk(item)
         && (!filter.updatedAt || item.updatedAt?.getTime() === new Date(filter.updatedAt).getTime())
       ));
       if (!record) return null;
@@ -177,5 +180,63 @@ test('expired delivery reservations transition to uncertain without an automatic
     assert.equal(record.status, 'uncertain');
   } finally {
     restores.reverse().forEach((restore) => restore());
+  }
+});
+
+test('a failed queued email with the same key is queued again', async () => {
+  const model = createMemoryDeliveryModel();
+  const record = await model.create({
+    idempotency_key: 'landing_welcome:1',
+    recipient: 'lead@example.com',
+    subject: 'Old',
+    text_body: 'Old note',
+    status: 'failed',
+    attempt_count: 5,
+    last_error: 'rejected',
+  });
+  const restores = [stub(emailDeliveryDeps, 'EmailDelivery', model)];
+  try {
+    const result = await enqueueEmail({
+      email: 'lead@example.com',
+      subject: 'Welcome',
+      message: 'A new note',
+      idempotencyKey: 'landing_welcome:1',
+      source: 'landing_welcome',
+    });
+    assert.equal(result.queued, true);
+    assert.equal(result.requeued, true);
+    assert.equal(result.status, 'queued');
+    assert.equal(record.status, 'queued');
+    assert.equal(record.attempt_count, 0);
+    assert.equal(record.subject, 'Welcome');
+  } finally {
+    restores.forEach((restore) => restore());
+  }
+});
+
+test('a sent duplicate is not reported as newly queued', async () => {
+  const model = createMemoryDeliveryModel();
+  await model.create({
+    idempotency_key: 'ravi-call-summary:1',
+    recipient: 'lead@example.com',
+    subject: 'Your call',
+    text_body: 'Summary',
+    status: 'sent',
+    attempt_count: 1,
+  });
+  const restores = [stub(emailDeliveryDeps, 'EmailDelivery', model)];
+  try {
+    const result = await enqueueEmail({
+      email: 'lead@example.com',
+      subject: 'Your call',
+      message: 'Summary',
+      idempotencyKey: 'ravi-call-summary:1',
+      source: 'ravi_call_summary',
+    });
+    assert.equal(result.queued, false);
+    assert.equal(result.alreadySent, true);
+    assert.equal(result.status, 'sent');
+  } finally {
+    restores.forEach((restore) => restore());
   }
 });

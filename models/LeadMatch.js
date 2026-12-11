@@ -102,5 +102,9 @@ leadMatchSchema.index(
   { unique: true, partialFilterExpression: { lead_slot: { $type: 'string' } } },
 );
 leadMatchSchema.index({ match_status: 1, createdAt: -1 });
+leadMatchSchema.index(
+  { user_id: 1, 'compatibility_factors.contact.email': 1 },
+  { partialFilterExpression: { nurture_opted_out: true } },
+);
 
 export default mongoose.model('LeadMatch', leadMatchSchema);

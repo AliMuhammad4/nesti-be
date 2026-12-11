@@ -76,12 +76,13 @@ export async function prepareProfessionalChatTurn(input) {
   } = input;
   const userId = embed.user_id;
 
-  const [visitor, professionalProfile, publicProfile] = await Promise.all([
+  const [visitor, professionalProfile, publicProfile, ownerRow] = await Promise.all([
     resolveVisitor({ visitorUuid: visitorId, embedToken, userAgent, clientIp }),
-    ProfessionalProfile.findOne({ user_id: userId }),
+    ProfessionalProfile.findOne({ user_id: userId }).select('-credential_events -credential_documents'),
     landingMode
       ? null
       : PublicProfile.findOne({ user_id: userId }).select('stats.years_experience stats.years_practice').lean(),
+    !landingMode && preview !== true ? User.findById(userId).select('is_active').lean() : null,
   ]);
 
   const previewForOwner =
@@ -112,7 +113,7 @@ export async function prepareProfessionalChatTurn(input) {
   }
   if (!landingMode && !previewForOwner) {
     // A suspended professional's widget, or a paused widget, does not take new chats or leads.
-    const owner = await User.findById(userId).select('is_active').lean();
+    const owner = ownerRow;
     if ((owner && owner.is_active === false) || isEmbedPaused(embed)) {
       return {
         response: {
@@ -155,7 +156,7 @@ export async function prepareProfessionalChatTurn(input) {
 
   const existingConversation = forceNewLead
     ? null
-    : await ChatConversation.findOne({ session_id: sessionId }).select('_id').lean();
+    : await ChatConversation.findOne({ session_id: sessionId });
   if (!landingMode && !previewForOwner && !existingConversation) {
     try {
       const quotaSubscription = subscription || await getOrCreateSubscriptionForUser({ _id: userId });
@@ -196,7 +197,7 @@ export async function prepareProfessionalChatTurn(input) {
       user_id: String(userId),
     });
   } else {
-    conversation = await ChatConversation.findOne({ session_id: sessionId });
+    conversation = existingConversation || await ChatConversation.findOne({ session_id: sessionId });
     if (!conversation) {
       conversation = await ChatConversation.create(
         conversationCreateFields({ sessionId, ...conversationBase }),

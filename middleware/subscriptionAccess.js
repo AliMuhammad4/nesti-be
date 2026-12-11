@@ -11,7 +11,7 @@ import {
   getPlanLimitsForSubscription,
   hasFeature,
 } from '../services/billing/entitlements.js';
-import { getPlanUsageForUser } from '../services/billing/planQuota.js';
+import { countCapturedLeads, countNurtureSends } from '../services/billing/planQuota.js';
 import { evaluateCredentialAccess } from './authMiddleware.js';
 
 async function loadSubscription(req, { refresh = false } = {}) {
@@ -104,7 +104,11 @@ function trialQuotaRequiredResponse(limitStates) {
 async function getTrialQuotaLimitStates(req) {
   if (req.subscriptionAccountStatus !== ACCOUNT_STATUS.FREE_TRIAL) return [];
   if (req.subscription?.trial_end && new Date(req.subscription.trial_end) > new Date()) return [];
-  const [usage] = await Promise.all([getPlanUsageForUser(req.user._id)]);
+  const [captured_leads, followup_actions] = await Promise.all([
+    countCapturedLeads(req.user._id),
+    countNurtureSends(req.user._id),
+  ]);
+  const usage = { captured_leads, followup_actions };
   req.subscriptionUsage = usage;
   return Object.entries(req.subscriptionLimits || {})
     .filter(([key]) => key === 'captured_leads' || key === 'followup_actions')

@@ -61,8 +61,12 @@ export const adminPipelineStageSchema = Joi.object({
   stage: Joi.string().valid('new', 'calling', 'ready', 'closed').required(),
 });
 
+export const adminNurtureFollowupSchema = Joi.object({
+  enabled: Joi.boolean().required(),
+});
+
 export const adminPipelineRoleSchema = Joi.object({
-  role: Joi.string().valid('client', 'agent', 'broker', 'mortgage_broker', 'lawyer', 'visitor').required(),
+  role: Joi.string().valid('client', 'investor', 'agent', 'broker', 'mortgage_broker', 'lawyer', 'visitor').required(),
 });
 
 export const adminSalesLeadCloseSchema = Joi.object({
@@ -73,6 +77,21 @@ export const adminSalesLeadCloseSchema = Joi.object({
 export const adminSalesLeadEmailSendSchema = Joi.object({
   subject: Joi.string().trim().min(1).max(200).required(),
   body: Joi.string().trim().min(1).max(6000).required(),
+  confirm_resend: Joi.boolean().optional(),
+});
+
+export const adminSalesLeadEmailDraftSchema = Joi.object({
+  source: Joi.string().valid('conversation', 'minutes', '').optional(),
+  instruction: Joi.string().trim().allow('').max(800),
+  subject: Joi.string().trim().allow('').max(200),
+  body: Joi.string().trim().allow('').max(6000),
+});
+
+export const adminSalesLeadEmailSaveSchema = Joi.object({
+  subject: Joi.string().trim().allow('').max(200),
+  body: Joi.string().trim().allow('').max(6000),
+  source: Joi.string().valid('conversation', 'minutes', '').optional(),
+  epoch: Joi.number().integer().min(0).optional(),
 });
 
 const LANDING_PERSONALITIES = ['friendly', 'executive', 'consultative', 'sales', 'luxury', 'caring'];

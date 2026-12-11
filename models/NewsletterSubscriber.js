@@ -8,6 +8,7 @@ const newsletterSubscriberSchema = new mongoose.Schema(
     consent: { type: Boolean, default: true },
     unsubscribe_token: { type: String, required: true, unique: true },
     unsubscribed_at: { type: Date, default: null },
+    welcome_sent_at: { type: Date, default: null },
   },
   { timestamps: true },
 );

@@ -744,7 +744,7 @@ MEETING PREPARATION SECTION (required for every draft):
 STRUCTURE:
 - Subject: specific and professional (reflect role-appropriate topic); no clickbait; ~120 chars or less.
 - Body order:
-  1) "Hi {first_name}," or "Hi there,"
+  1) "Hi {first_name}," or, when no first name is on file, "Hello,"
   2) One context sentence grounded in their situation
   3) One value/next-step paragraph with a decisive, role-appropriate CTA
   4) Meeting preparation heading + 3–5 tailored checklist items

@@ -1,7 +1,8 @@
-import sendEmail from '../../utils/sendEmail.js';
+import { queueDirectEmail } from './emailDeliveryService.js';
 import logger from '../../utils/logger.js';
-import { EMAIL_BRAND, EMAIL_FONT, EMAIL_GREEN_CTA_STYLE, EMAIL_LINK_STYLE, renderBrandedEmailShell } from './emailTheme.js';
+import { EMAIL_BRAND, EMAIL_FONT, EMAIL_GREEN_CTA_STYLE, EMAIL_LINK_STYLE, renderBrandedEmailShell } from './emailTheme.js';
 import { supportContactUrl, supportEmail } from '../../constants/support.js';
+import { publicAppOrigin } from './publicAppOrigin.js';
 
 /** Email HTML for the account owner: welcome, credentials approved, credentials need updates. */
 
@@ -15,7 +16,7 @@ export function escapeHtml(value) {
 }
 
 export function appBaseUrl() {
-  return String(process.env.FRONTEND_URL || process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  return publicAppOrigin();
 }
 
 // Same layout as the other Nesti account emails (see authEmail.js and accountStatusNotifications.js):
@@ -31,6 +32,7 @@ function greeting(firstName) {
 }
 
 function button(href, label) {
+  if (!/^https?:\/\//i.test(String(href || ''))) return '';
   return `<p style="margin:22px 0 0;"><a href="${escapeHtml(href)}" style="${EMAIL_GREEN_CTA_STYLE}">${escapeHtml(label)}</a></p>
     <p style="margin:12px 0 0;font-size:12px;line-height:1.55;color:${EMAIL_BRAND.muted};">Or open this link: <a href="${escapeHtml(href)}" style="${EMAIL_LINK_STYLE}">${escapeHtml(href)}</a></p>`;
 }
@@ -62,7 +64,10 @@ function shell({ title, headline, innerHtml }) {
 function supportNote(lead = 'Need help?') {
   const url = supportContactUrl();
   const email = supportEmail();
-  return `<p style="${NOTE}">${escapeHtml(lead)} Contact Nesti support through the <a href="${escapeHtml(url)}" style="${EMAIL_LINK_STYLE}">support form</a> or at <a href="mailto:${escapeHtml(email)}" style="${EMAIL_LINK_STYLE}">${escapeHtml(email)}</a>.</p>`;
+  const form = /^https?:\/\//i.test(url)
+    ? ` through the <a href="${escapeHtml(url)}" style="${EMAIL_LINK_STYLE}">support form</a>`
+    : '';
+  return `<p style="${NOTE}">${escapeHtml(lead)} Contact Nesti support${form} at <a href="mailto:${escapeHtml(email)}" style="${EMAIL_LINK_STYLE}">${escapeHtml(email)}</a>.</p>`;
 }
 
 function supportText(lead = 'Need help?') {
@@ -550,19 +555,20 @@ export async function sendWelcomeEmail(user) {
   if (!to || String(user?.role || '').toLowerCase() === 'admin') return { email_status: 'skipped' };
   try {
     const { subject, html, text } = renderWelcomeEmail({ firstName: user.first_name, role: user.role });
-    const result = await sendEmail({
+    const result = await queueDirectEmail({
       email: to,
       subject,
       message: text,
       htmlMessage: html,
       replyTo: supportEmail(),
+      source: 'welcome',
       idempotencyKey: `welcome-${String(user._id || to)}`,
     });
     if (result && result.success === false) {
       logger.warn('Welcome email failed', { error: result.error?.message || 'unknown' });
       return { email_status: 'failed' };
     }
-    return { email_status: 'sent' };
+    return { email_status: result?.queued ? 'queued' : 'sent' };
   } catch (error) {
     logger.warn('Welcome email failed', { error: error?.message });
     return { email_status: 'failed' };

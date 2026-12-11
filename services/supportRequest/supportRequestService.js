@@ -1,12 +1,18 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import User from '../../models/User.js';
 import ProfessionalNotification from '../../models/ProfessionalNotification.js';
 import ProfessionalSupportRequest, { SUPPORT_REQUEST_STATUSES } from '../../models/ProfessionalSupportRequest.js';
-import sendEmail, { isResendConfigured } from '../../utils/sendEmail.js';
+import { isResendConfigured } from '../../utils/sendEmail.js';
+import { queueDirectEmail } from '../email/emailDeliveryService.js';
+import { kickEmailOutbox } from '../../jobs/emailOutboxJob.js';
+
+export const supportReplyDeps = { queueDirectEmail, kickEmailOutbox, isResendConfigured };
 import logger from '../../utils/logger.js';
 import { buildPaginationMeta, parsePageLimitPagination } from '../../utils/pagination.js';
 import { emitNotification } from '../realtime/workspaceSocket.js';
 import { renderBrandedEmailShell } from '../email/emailTheme.js';
+import { absoluteAppUrl } from '../email/publicAppOrigin.js';
 
 const OPEN_STATUSES = ['new', 'open', 'in_progress'];
 
@@ -43,10 +49,6 @@ function escapeHtml(value) {
 
 function envTruthy(value) {
   return ['1', 'true', 'yes'].includes(String(value ?? '').trim().toLowerCase());
-}
-
-function appBaseUrl() {
-  return String(process.env.FRONTEND_URL || process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
 }
 
 /** What the contact form visitor picked ("I am interested in" / "Legal service needed" / "I need help with"). */
@@ -149,11 +151,13 @@ async function emailProfessionalOfSupportRequest(request) {
     ['Topic', request.topic],
     ['Message', request.message],
   ].filter(([, v]) => v);
-  const link = `${appBaseUrl()}/support-requests/${String(request._id)}`;
-  const result = await sendEmail({
+  const link = absoluteAppUrl(`/support-requests/${String(request._id)}`);
+  const result = await queueDirectEmail({
     email: user.email,
     subject: `New support request${request.full_name ? ` from ${request.full_name}` : ''}`,
-    message: `A visitor sent a support request from the contact page on your web page.\n\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nOpen it: ${link}`,
+    source: 'support_request',
+    idempotencyKey: `support-request-notice:${request._id}`,
+    message: `A visitor sent a support request from the contact page on your web page.\n\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}${link ? `\n\nOpen it: ${link}` : ''}`,
     ...(request.email ? { replyTo: request.email } : {}),
     htmlMessage: renderBrandedEmailShell({
       kicker: 'Nesti Workspace',
@@ -164,7 +168,7 @@ async function emailProfessionalOfSupportRequest(request) {
         <table style="width:100%;border-collapse:collapse;margin:0 0 14px;font-size:13px;color:#2D3748;">
           ${rows.map(([k, v]) => `<tr><td style="padding:6px 8px;font-weight:600;vertical-align:top;width:90px;">${escapeHtml(k)}</td><td style="padding:6px 8px;white-space:pre-wrap;">${escapeHtml(v)}</td></tr>`).join('')}
         </table>
-        <p style="margin:0;font-size:13px;"><a href="${escapeHtml(link)}">Open the support request</a></p>`,
+        ${link ? `<p style="margin:0;font-size:13px;"><a href="${escapeHtml(link)}">Open the support request</a></p>` : ''}`,
     }),
   });
   if (!result?.success) logger.warn('Support request email failed', { support_request_id: String(request._id) });
@@ -324,6 +328,18 @@ export async function deleteSupportRequestNoteService(userId, id, noteId) {
   return { status: 200, body: { success: true, item: serializeSupportRequest(doc.toObject(), { full: true }) } };
 }
 
+function supportReplyOperationId(body, subject, text) {
+  const given = String(body?.operation_id || '').trim();
+  if (/^[A-Za-z0-9_-]{8,80}$/.test(given)) return given;
+  return `content-${crypto.createHash('sha256').update(`${subject}\n${text}`).digest('hex').slice(0, 16)}`;
+}
+
+function replyOutcome(reply) {
+  if (reply?.status === 'sent') return 'Reply sent';
+  if (reply?.status === 'failed') return 'The reply could not be sent. Please try again.';
+  return 'Reply queued';
+}
+
 /** Email the requester from the platform address; replies go to the professional's own email. */
 export async function replySupportRequestService(user, id, body = {}) {
   const doc = await findOwned(user._id, id);
@@ -331,19 +347,33 @@ export async function replySupportRequestService(user, id, body = {}) {
   if (!doc.email) {
     return { status: 400, body: { success: false, message: 'This request has no email address to reply to.' } };
   }
-  if (!isResendConfigured()) {
+  if (!supportReplyDeps.isResendConfigured()) {
     return { status: 503, body: { success: false, message: 'Email sending is not configured.' } };
   }
   const owner = await User.findById(user._id).select('email first_name last_name').lean();
   const senderName = [owner?.first_name, owner?.last_name].filter(Boolean).join(' ').trim();
   const subject = clean(body.subject, 200) || `Re: ${doc.topic || 'your request'}`;
   const text = clean(body.message, 10000);
-  const replyId = new mongoose.Types.ObjectId();
-  const result = await sendEmail({
+  const operationId = supportReplyOperationId(body, subject, text);
+  const idempotencyKey = `support-reply:${String(doc._id)}:${operationId}`;
+  const loaded = (doc.replies || []).find((reply) => reply.idempotency_key === idempotencyKey);
+  if (loaded && loaded.status !== 'failed') {
+    return {
+      status: 200,
+      body: {
+        success: true,
+        duplicate: true,
+        message: replyOutcome(loaded),
+        item: serializeSupportRequest(doc.toObject(), { full: true }),
+      },
+    };
+  }
+  const replyEmail = {
     email: doc.email,
     subject,
     message: text,
-    idempotencyKey: `support-reply-${String(doc._id)}-${String(replyId)}`,
+    idempotencyKey,
+    source: 'support_reply',
     ...(owner?.email ? { replyTo: owner.email } : {}),
     htmlMessage: renderBrandedEmailShell({
       kicker: senderName || 'Nesti',
@@ -351,27 +381,79 @@ export async function replySupportRequestService(user, id, body = {}) {
       maxWidth: 560,
       innerHtml: `<div style="font-size:14px;line-height:1.6;color:#2D3748;white-space:pre-wrap;">${escapeHtml(text)}</div>`,
     }),
-  });
-  const sent = Boolean(result?.success);
-  doc.replies.push({
-    _id: replyId,
-    subject,
-    body: text,
-    to_email: doc.email,
-    status: sent ? 'sent' : 'failed',
-    provider_message_id: sent ? String(result?.id || '') : '',
-    error: sent ? '' : clean(result?.error?.message || result?.error || 'send failed', 300),
-    author_id: user._id,
-  });
-  if (sent && (doc.status === 'new' || doc.status === 'open')) doc.status = 'in_progress';
-  await doc.save();
-  if (!sent) {
+  };
+  const claimed = await ProfessionalSupportRequest.findOneAndUpdate(
+    { _id: doc._id, user_id: user._id, 'replies.idempotency_key': { $ne: idempotencyKey } },
+    {
+      $push: {
+        replies: {
+          _id: new mongoose.Types.ObjectId(),
+          subject,
+          body: text,
+          to_email: doc.email,
+          status: 'queued',
+          provider_message_id: '',
+          idempotency_key: idempotencyKey,
+          error: '',
+          author_id: user._id,
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  const requeued = claimed || await ProfessionalSupportRequest.findOneAndUpdate(
+    {
+      _id: doc._id,
+      user_id: user._id,
+      replies: { $elemMatch: { idempotency_key: idempotencyKey, status: 'failed' } },
+    },
+    { $set: { 'replies.$.status': 'queued', 'replies.$.error': '' } },
+    { returnDocument: 'after' },
+  );
+  if (!requeued) {
+    const fresh = await findOwned(user._id, id);
+    const existing = (fresh?.replies || []).find((reply) => reply.idempotency_key === idempotencyKey);
+    if (!fresh || !existing) return notFound();
     return {
-      status: 502,
-      body: { success: false, message: 'The reply could not be sent. Please try again.', item: serializeSupportRequest(doc.toObject(), { full: true }) },
+      status: 200,
+      body: {
+        success: true,
+        duplicate: true,
+        message: replyOutcome(existing),
+        item: serializeSupportRequest(fresh.toObject(), { full: true }),
+      },
     };
   }
-  return { status: 200, body: { success: true, message: 'Reply sent', item: serializeSupportRequest(doc.toObject(), { full: true }) } };
+  const queued = await supportReplyDeps.queueDirectEmail(replyEmail);
+  if (!queued?.success) {
+    await ProfessionalSupportRequest.updateOne(
+      { _id: doc._id, 'replies.idempotency_key': idempotencyKey },
+      { $set: { 'replies.$.status': 'failed', 'replies.$.error': clean(queued?.error?.message || queued?.error || 'send failed', 300) } },
+    );
+    const failedDoc = await findOwned(user._id, id);
+    return {
+      status: 502,
+      body: {
+        success: false,
+        message: 'The reply could not be sent. Please try again.',
+        item: serializeSupportRequest((failedDoc || doc).toObject(), { full: true }),
+      },
+    };
+  }
+  await ProfessionalSupportRequest.updateOne(
+    { _id: doc._id, status: { $in: ['new', 'open'] } },
+    { $set: { status: 'in_progress' } },
+  );
+  const saved = await findOwned(user._id, id);
+  supportReplyDeps.kickEmailOutbox();
+  return {
+    status: 200,
+    body: {
+      success: true,
+      message: queued.alreadySent ? 'Reply sent' : 'Reply queued',
+      item: serializeSupportRequest((saved || doc).toObject(), { full: true }),
+    },
+  };
 }
 
 export async function deleteSupportRequestService(userId, id) {

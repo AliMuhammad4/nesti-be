@@ -1,6 +1,7 @@
-import sendEmail, { isResendConfigured } from '../../utils/sendEmail.js';
+import { isResendConfigured } from '../../utils/sendEmail.js';
+import { queueDirectEmail } from '../email/emailDeliveryService.js';
 import NewsletterSubscriber from '../../models/NewsletterSubscriber.js';
-import { EMAIL_BRAND, EMAIL_FONT, renderBrandedEmailShell } from '../email/emailTheme.js';
+import { EMAIL_BRAND, EMAIL_FONT, renderBrandedEmailShell } from '../email/emailTheme.js';
 import { supportEmail } from '../../constants/support.js';
 
 function frontendBaseUrl() {
@@ -53,10 +54,6 @@ export async function ensureNewsletterSubscriber(email, listName = 'The Ravinna 
   });
 }
 
-/**
- * Every outbound Ravinna Report / list email must go through here so the
- * unsubscribe footer is always present (welcome and future campaigns).
- */
 export async function sendNewsletterCampaignEmail({
   subscriber,
   subject,
@@ -76,7 +73,6 @@ export async function sendNewsletterCampaignEmail({
   });
   const bodyText = [String(text || '').trim(), footer.text].filter(Boolean).join('\n\n');
   const innerHtml = String(html || '').trim() || `<p>${String(text || '').replace(/</g, '&lt;')}</p>`;
-  // Branded sends use the same shell as the other Nesti emails; campaigns keep their plain layout.
   const bodyHtml = branded
     ? renderBrandedEmailShell({
       kicker: 'Nesti AI',
@@ -93,12 +89,13 @@ export async function sendNewsletterCampaignEmail({
     </div>
   `;
 
-  const result = await sendEmail({
+  const result = await queueDirectEmail({
     email: subscriber.email,
     subject: String(subject || 'The Ravinna Report').trim() || 'The Ravinna Report',
     message: bodyText,
     htmlMessage: bodyHtml,
     replyTo: supportEmail(),
+    source: 'newsletter',
     idempotencyKey:
       String(idempotencyKey || '').trim()
       || `newsletter:${subscriber.email}:${Date.now()}`,

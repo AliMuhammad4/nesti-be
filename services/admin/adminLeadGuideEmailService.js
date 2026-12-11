@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
 import Subscription from '../../models/Subscription.js';
@@ -13,10 +14,14 @@ import { fail, ok } from './adminCommon.js';
 import sendEmail from '../../utils/sendEmail.js';
 import logger from '../../utils/logger.js';
 import { formalityFor, guideForAudience, landingBotIdentity, landingChatPlanCards, loadLandingChatSettings, personalityFor } from '../chat/nestiLanding/landingChatConfig.js';
-import { EMAIL_BRAND, EMAIL_FONT, renderBrandedEmailShell } from '../email/emailTheme.js';
 import { supportEmail } from '../../constants/support.js';
+import { enqueueEmail } from '../email/emailDeliveryService.js';
+import { salesLeadUnsubscribeUrl } from '../nurture/nurtureUnsubscribe.js';
+import { normalizeSalesEmailBody, renderSalesLeadEmail, repeatsTitledServiceCard, salesPlanCards, salesTemplateFor } from './salesLeadEmailTemplates.js';
+import { publicAppOrigin } from '../email/publicAppOrigin.js';
 
-export const salesEmailDeps = { sendEmail };
+export const salesEmailDeps = { sendEmail, enqueueEmail };
+const AI_TIMEOUT_MS = 45_000;
 
 function text(value) {
   return String(value || '').trim();
@@ -41,6 +46,7 @@ function plainText(value) {
 
 function audienceKey(role) {
   const raw = text(role).toLowerCase();
+  if (raw === 'investor') return 'investor';
   if (raw === 'agent' || raw === 'lawyer' || raw === 'mortgage_broker' || raw === 'broker') {
     return raw === 'broker' ? 'broker' : raw;
   }
@@ -49,7 +55,7 @@ function audienceKey(role) {
 
 function planLines(audience) {
   const cards = landingChatPlanCards();
-  const list = audience === 'client' ? cards.client : cards.professional;
+  const list = audience === 'client' || audience === 'investor' ? cards.client : cards.professional;
   return list.map((plan) => `${plan.name} ${plan.price}${plan.period}: ${plan.description}`).join('\n');
 }
 
@@ -120,11 +126,11 @@ const CLIENT_SERVICE_CARDS = [
 ];
 
 function serviceCardsFor(audience) {
-  return audience === 'client' ? CLIENT_SERVICE_CARDS : PROFESSIONAL_SERVICE_CARDS;
+  return audience === 'client' || audience === 'investor' ? CLIENT_SERVICE_CARDS : PROFESSIONAL_SERVICE_CARDS;
 }
 
 function bulletTitle(line) {
-  const raw = text(line).replace(/^[-•]\s+/, '');
+  const raw = text(line).replace(/^[-•*]\s+/, '');
   const splitAt = raw.indexOf(':');
   return (splitAt < 0 ? raw : raw.slice(0, splitAt)).trim();
 }
@@ -141,11 +147,13 @@ function ensureServiceCards(body, audience) {
   lines.forEach((line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    if (/^[-•]\s+/.test(trimmed) && !closing.length) {
+    if (/^[-•*]\s+/.test(trimmed) && !closing.length) {
       seenBullet = true;
+      if (repeatsTitledServiceCard(trimmed, lines)) return;
       cards.push(trimmed);
       return;
     }
+    if (/^here(?:'s|’s| is) how nesti can support\b/i.test(trimmed)) return;
     if (!seenBullet) intro.push(trimmed);
     else closing.push(trimmed);
   });
@@ -154,12 +162,12 @@ function ensureServiceCards(body, audience) {
     const index = cards.findIndex((card, cardIndex) => !used.has(cardIndex) && spec.title.test(bulletTitle(card)));
     if (index < 0) return `- ${spec.line}`;
     used.add(index);
-    const card = cards[index].replace(/^•\s+/, '- ');
+    const card = cards[index].replace(/^[•*]\s+/, '- ');
     if (spec.phrase.test(card)) return card;
     const base = card.replace(/[.!?]+\s*$/, '');
     return `${base}. ${spec.extra}`;
   });
-  const extras = cards.filter((_, index) => !used.has(index)).map((card) => card.replace(/^•\s+/, '- '));
+  const extras = cards.filter((_, index) => !used.has(index)).map((card) => card.replace(/^[•*]\s+/, '- '));
   return [intro.join('\n\n'), [...required, ...extras].join('\n'), closing.join('\n\n')]
     .map((part) => part.trim())
     .filter(Boolean)
@@ -167,84 +175,35 @@ function ensureServiceCards(body, audience) {
 }
 
 function cleanEmailBody(value) {
-  return text(value).replace(/\*\*/g, '').replace(/\s+\n/g, '\n').trim();
+  return normalizeSalesEmailBody(value);
 }
 
-function escapeHtml(value) {
-  return text(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function appBaseUrl() {
-  return String(process.env.FRONTEND_URL || process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
-}
-
-function emailHtml(subject, body) {
-  const lines = cleanEmailBody(body).split('\n');
-  const parts = [];
-  let items = [];
-  const flush = () => {
-    if (!items.length) return;
-    parts.push(`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:8px 0 18px;">${items.join('')}</table>`);
-    items = [];
-  };
-  lines.forEach((line) => {
-    const trimmed = line.trim();
-    if (!trimmed || /^-\s*:?\s*$/.test(trimmed)) {
-      flush();
-      return;
+function parseModelJson(raw) {
+  const source = String(raw || '').trim();
+  const candidates = [];
+  const fence = source.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence?.[1]) candidates.push(fence[1].trim());
+  candidates.push(source);
+  const first = source.indexOf('{');
+  const last = source.lastIndexOf('}');
+  if (first !== -1 && last > first) candidates.push(source.slice(first, last + 1));
+  let lastError = null;
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate);
+    } catch (error) {
+      lastError = error;
     }
-    if (/^[-•]\s+/.test(trimmed)) {
-      const item = escapeHtml(trimmed.replace(/^[-•]\s+/, ''));
-      const bits = item.split(/:\s+/);
-      const title = bits.length > 1 ? bits[0] : '';
-      const detail = bits.length > 1 ? bits.slice(1).join(': ') : item;
-      if (!title && !detail) return;
-      items.push(`<tr><td style="padding:0 0 10px;">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid ${EMAIL_BRAND.border};border-radius:10px;background:#f8fafc;">
-          <tr><td style="padding:14px 16px;font-family:${EMAIL_FONT.body};">
-            ${title ? `<div style="font-size:14px;font-weight:700;color:${EMAIL_BRAND.heading};line-height:1.4;">${title}</div>` : ''}
-            ${detail ? `<div style="margin-top:${title ? '4px' : '0'};font-size:14px;line-height:1.55;color:${EMAIL_BRAND.body};">${detail}</div>` : ''}
-          </td></tr>
-        </table>
-      </td></tr>`);
-      return;
-    }
-    flush();
-    parts.push(`<p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:${EMAIL_BRAND.body};font-family:${EMAIL_FONT.body};">${escapeHtml(trimmed)}</p>`);
-  });
-  flush();
-  const signupUrl = `${appBaseUrl()}/sign-up`;
-  const innerHtml = `
-    ${parts.join('') || `<p style="margin:0;font-size:15px;line-height:1.6;color:${EMAIL_BRAND.body};">${escapeHtml(body)}</p>`}
-    <p style="margin:22px 0 0;">
-      <a href="${escapeHtml(signupUrl)}" style="display:inline-block;background:#0a6b3a;color:#ffffff !important;padding:14px 28px;border-radius:999px;text-decoration:none;font-weight:600;font-size:15px;font-family:${EMAIL_FONT.body};">Join Nesti</a>
-    </p>
-    <p style="margin:14px 0 0;font-size:13px;line-height:1.55;color:${EMAIL_BRAND.muted};font-family:${EMAIL_FONT.body};">
-      Or open this link: <a href="${escapeHtml(signupUrl)}" style="color:#0a6b3a;font-weight:600;">${escapeHtml(signupUrl)}</a>
-    </p>
-    <p style="margin:14px 0 0;font-size:13px;line-height:1.55;color:${EMAIL_BRAND.muted};font-family:${EMAIL_FONT.body};">
-      Reply to this email if you want a walkthrough before you join.
-    </p>`;
-  return renderBrandedEmailShell({
-    kicker: 'Nesti',
-    title: escapeHtml(subject || 'Your next step with Nesti'),
-    innerHtml,
-    headerFrom: '#0a6b3a',
-    headerTo: '#004b25',
-    maxWidth: 600,
-  });
+  }
+  throw lastError || new Error('Invalid JSON');
 }
 
-function fallbackEmail({ name, audience, services, plans }) {
+function fallbackEmail({ name, audience, services, plans, role = '' }) {
   const who = name || 'there';
-  const roleLabel = audience === 'client' ? 'buying or selling a home' : `your work as a ${audience.replaceAll('_', ' ')}`;
+  const template = salesTemplateFor(role || audience);
   return {
-    subject: 'A Nesti plan for your next step',
-    body: ensureServiceCards(`Hi ${who},\n\nNesti can help with ${roleLabel}. ${services}\n\nPlans you can start:\n${plans.split('\n').map((line) => `- ${line}`).join('\n')}\n\nCreate an account and start the subscription that fits. A specialist can walk you through it if you reply to this email.`, audience),
+    subject: template.subject,
+    body: ensureServiceCards(`Hi ${who},\n\n${template.intro} ${services}\n\nPlans you can start:\n${plans.split('\n').map((line) => `- ${line}`).join('\n')}\n\nCreate an account and start the subscription that fits. A specialist can walk you through it if you reply to this email.`, audience),
   };
 }
 
@@ -256,7 +215,7 @@ async function loadLead(id) {
 
 function transcriptLines(items) {
   return (items || [])
-    .map((item) => `${item.role}: ${text(item.text || item.content).split('###META###')[0]}`)
+    .map((item) => `${item.role}: ${text(item.text || item.content).split('###META###')[0].slice(0, 600)}`)
     .filter((line) => line.trim().length > line.indexOf(':') + 1);
 }
 
@@ -317,8 +276,8 @@ async function minutesForLead(id) {
   const segments = await ProfessionalCallTranscriptSegment.find({
     call_id: minutes.call_id,
     final: true,
-  }).sort({ createdAt: 1 }).limit(30).select('speaker_name text').lean();
-  const spoken = segments.map((item) => {
+  }).sort({ start_time_ms: -1, _id: -1 }).limit(30).select('speaker_name text').lean();
+  const spoken = segments.reverse().map((item) => {
     const line = text(item.text);
     if (!line) return '';
     const who = /nesti voice/i.test(text(item.speaker_name)) ? 'Ravi' : 'Caller';
@@ -345,24 +304,52 @@ export function nurtureContext({ source = '', conversation = '', minutes = '' } 
   return { ok: true, source: '', label: 'Lead note', text: '' };
 }
 
-export async function leadNurtureSources(row) {
-  const [conversation, minutes] = await Promise.all([
-    conversationForLead(row),
-    minutesForLead(row?._id),
-  ]);
-  return { conversation: Boolean(conversation), minutes: Boolean(minutes) };
+export async function leadNurtureSources(row, hasTranscript = false, options = {}) {
+  const cached = row?.nurture_sources || {};
+  let conversation = hasTranscript || Boolean(text(row?.message)) || Boolean(cached.conversation);
+  if (!conversation && !options.chatChecked) {
+    conversation = Boolean(await conversationForLead(row));
+  }
+  let minutesReady = Boolean(cached.minutes);
+  let minutesAt = cached.minutes_at || null;
+  const checkedAt = cached.checked_at ? new Date(cached.checked_at).getTime() : 0;
+  const fresh = checkedAt > 0 && Date.now() - checkedAt < 60 * 1000;
+  if (!minutesReady && row?._id && !fresh) {
+    const calls = await ProfessionalCall.find({
+      voice_target_type: 'sales',
+      voice_target_id: String(row._id),
+    }).sort({ createdAt: -1 }).limit(8).select('_id').lean();
+    const minutes = calls.length
+      ? await ProfessionalCallMinutes.findOne({ call_id: { $in: calls.map((item) => item._id) }, status: 'ready' }).sort({ ready_at: -1, updatedAt: -1 }).select('ready_at').lean()
+      : null;
+    minutesReady = Boolean(minutes);
+    minutesAt = minutes?.ready_at || null;
+  }
+  const next = {
+    conversation,
+    minutes: minutesReady,
+    minutes_at: minutesAt || null,
+    checked_at: new Date(),
+  };
+  const changed = Boolean(conversation) !== Boolean(cached.conversation)
+    || Boolean(minutesReady) !== Boolean(cached.minutes)
+    || String(minutesAt || '') !== String(cached.minutes_at || '');
+  if ((changed || (!minutesReady && !fresh)) && row?._id) {
+    void EnterpriseInquiry.updateOne({ _id: row._id }, { $set: { nurture_sources: next } }).catch(() => {});
+  }
+  return { conversation, minutes: minutesReady, minutes_at: minutesAt || null };
 }
 
-async function readInsights(row, settings) {
+async function readInsights(row, settings, minutes = '', knownConversation = undefined) {
   const audience = audienceKey(row.interest_role);
   const services = guideForAudience(settings || {}, audience);
   const plans = planLines(audience);
     const fromRequest = row.source === 'direct_inquiry';
-    const chat = fromRequest ? '' : await conversationForLead(row);
+    const chat = fromRequest ? '' : (knownConversation !== undefined ? knownConversation : await conversationForLead(row));
     const requestNote = [text(row.inquiry_topic) ? `Topic: ${text(row.inquiry_topic)}` : '', text(row.city) ? `City: ${text(row.city)}` : '', text(row.country) ? `Country: ${text(row.country)}` : '', text(row.company_name) ? `Company: ${text(row.company_name)}` : ''].filter(Boolean).join('\n');
     const fallback = fallbackInsights({ audience, services, plans });
   try {
-    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: AI_TIMEOUT_MS, maxRetries: 1 });
     const completion = await client.chat.completions.create({
       model: 'gpt-4o-mini',
       temperature: 0.3,
@@ -372,16 +359,16 @@ async function readInsights(row, settings) {
           role: 'system',
           content: fromRequest
             ? 'You brief an admin on one written Nesti request. There is no chat. Return only JSON with keys summary, services, plan_fit, next_step. summary is three or four sentences about what this person asked for. services is an array of strings, each "Service name: two sentences", naming only services that match their written requirements. plan_fit is one string, never an object, naming one plan from the list with its price and why it fits their message. next_step is one string. Do not mention a score. Do not say the purchase is complete.'
-            : 'You brief an admin on one Nesti sales lead from the homepage conversation. Return only JSON with keys summary, services, plan_fit, next_step. summary is three or four sentences about what this person wants and how Nesti fits. services is an array of strings, each "Service name: two sentences describing how it helps this person". For a professional, include every one of these even if the chat mentioned only one: Chatbot (they create it and place it on their own site or any page), Storefront (their own web page), Voice agent (answers calls), Pipeline (tracks each lead through follow-up), Email marketing (personal campaigns), and Support (notes and client questions). You may add other services that fit. For a client, include matched professionals, progress tracking, budget tools, and support, and do not add the professional modules. plan_fit is one string, never an object, naming one plan from the list with its price and why it fits. next_step is one string. Base the summary on the conversation. Do not mention a score. Do not say the purchase is complete.',
+            : 'You brief an admin on one Nesti sales lead from the homepage conversation. Return only JSON with keys summary, services, plan_fit, next_step. summary is three or four sentences about what this person wants and how Nesti fits. services is an array of strings, each "Service name: two sentences describing how it helps this person". For a professional, include every one of these even if the chat mentioned only one: Chatbot (they create it and place it on their own site or any page), Storefront (their own web page), Voice agent (answers calls), Pipeline (tracks each lead through follow-up), Email marketing (personal campaigns), and Support (notes and client questions). You may add other services that fit. For a client or investor, include matched professionals, progress tracking, budget tools, and support, and do not add the professional modules. plan_fit is one string, never an object, naming one plan from the list with its price and why it fits. next_step is one string. Base the summary on the conversation. Do not mention a score. Do not say the purchase is complete.',
         },
         {
           role: 'user',
-          content: `Name: ${text(row.full_name) || 'there'}\nRole: ${audience}\nWhat they said: ${text(row.message) || 'No note.'}\n${requestNote}\nServices for this role: ${services}\nPlans:\n${plans}\n${fromRequest ? 'Written request only. Do not invent a conversation.' : `Conversation:\n${chat || 'No chat saved yet.'}`}`,
+          content: `Name: ${text(row.full_name) || 'there'}\nRole: ${audience}\nWhat they said: ${text(row.message) || 'No note.'}\n${requestNote}\nServices for this role: ${services}\nPlans:\n${plans}\n${fromRequest ? 'Written request only. Do not invent a conversation.' : `Conversation:\n${chat || 'No chat saved yet.'}`}${text(minutes) ? `\nLast call minutes:\n${text(minutes)}` : ''}`,
         },
       ],
     });
     const raw = completion.choices?.[0]?.message?.content || '';
-    const json = JSON.parse(raw.replace(/^```json\s*|\s*```$/g, ''));
+    const json = parseModelJson(raw);
     return {
       summary: plainText(json.summary).slice(0, 1200) || fallback.summary,
       services: Array.isArray(json.services) ? json.services.map((item) => plainText(item)).filter(Boolean).slice(0, 12) : fallback.services,
@@ -394,148 +381,320 @@ async function readInsights(row, settings) {
   }
 }
 
-async function readEmail({ row, insight, instruction = '', currentSubject = '', currentBody = '', sourceLabel = 'Lead note', sourceText = '' }) {
+async function readEmail({ row, insight, instruction = '', currentSubject = '', currentBody = '', sourceLabel: pickedLabel = 'Lead note', sourceText = '', settings: givenSettings = null }) {
+  const sourceLabel = row.source === 'direct_inquiry' && pickedLabel === 'Conversation' && !transcriptLines(row.transcript).length ? 'Written request' : pickedLabel;
   const audience = audienceKey(row.interest_role);
-  const settings = await loadLandingChatSettings().catch(() => null);
+  const settings = givenSettings || await loadLandingChatSettings().catch(() => null);
   const services = guideForAudience(settings || {}, audience);
   const plans = planLines(audience);
   const { botName } = landingBotIdentity(settings || {});
   const persona = personalityFor(settings?.personality);
   const register = formalityFor(settings?.formality);
-  const fallback = fallbackEmail({ name: text(row.full_name), audience, services, plans });
+  const fallback = fallbackEmail({ name: text(row.full_name), audience, services, plans, role: row.interest_role });
   const serviceLines = (insight?.services || []).map((line) => `- ${line}`).join('\n');
+  const note = text(sourceText);
+  const clippedNote = note.length > 2800 ? note.slice(-2800) : note;
   try {
-    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: AI_TIMEOUT_MS, maxRetries: 0 });
     const completion = await client.chat.completions.create({
       model: 'gpt-4o-mini',
       temperature: 0.4,
-      max_tokens: 1800,
+      max_tokens: 1100,
+      response_format: { type: 'json_object' },
       messages: [
         {
           role: 'system',
-          content: `You are ${botName} at Nesti. ${persona.directive} ${register.directive} Write the subscription email in that voice. Return only JSON with keys subject and body. Body is plain text. When Current email is None yet, write a new email from the note and do not reuse an older pitch. Open with their name and one paragraph taken from the provided ${sourceLabel.toLowerCase()}. When that note is meeting minutes, write about the last call and what the caller asked for, using the minutes and the spoken lines. Do not invent a call, a chat, or a request that is not in that note. Then one line per service, each starting with "- ", then the service name, a colon, and two sentences. For a professional, include all of these lines even when the chat mentioned only one: Chatbot, Storefront, Voice agent, Pipeline, Email marketing, and Support. The chatbot line must say they can place it on their own site or any page. The storefront line must say it is their own web page. The voice agent line must describe answering calls. The pipeline line must describe tracking each lead through follow-up. The email marketing line must describe personal campaigns. The support line must describe the support module for notes and client questions. You may add other relevant service lines after these. For a client, include matched professionals, progress tracking, budget tools, and support, and do not add those professional modules. Then a short paragraph that names the recommended plan, its price, and why it fits. Close by inviting them once to create an account and start that subscription. Never use asterisks or markdown. Do not mention a score. Do not say the purchase is complete. If a revision note is present, revise the current email to follow it, keep the same person, and still include every required service line.`,
+          content: `You are ${botName} at Nesti. ${persona.directive} ${register.directive} Write the subscription email in that voice. Return only JSON with keys subject and body. Body is plain text. When Current email is None yet, write a new email from the note and do not reuse an older pitch. Open with their name and one paragraph taken from the provided ${sourceLabel.toLowerCase()}. When that note is meeting minutes, write about the last call and what the caller asked for, using the minutes and the spoken lines. Do not invent a call, a chat, or a request that is not in that note. Then one line per service, each on its own line, starting with "- ", then the service name, a colon, and two sentences. Do not also describe those services in a paragraph or in a second list. For a professional, include all of these lines even when the chat mentioned only one: Chatbot, Storefront, Voice agent, Pipeline, Email marketing, and Support. The chatbot line must say they can place it on their own site or any page. The storefront line must say it is their own web page. The voice agent line must describe answering calls. The pipeline line must describe tracking each lead through follow-up. The email marketing line must describe personal campaigns. The support line must describe the support module for notes and client questions. You may add other relevant service lines after these. For a client or investor, include matched professionals, progress tracking, budget tools, and support, and do not add those professional modules. Each service line must start at the beginning of its own line. Do not place several services in one paragraph. Then one short paragraph that names the recommended plan and why it fits. Do not list the other plans or their features. Close by inviting them once to create an account and start that subscription. Never use asterisks or markdown. Do not mention a score. Do not say the purchase is complete. If a revision note is present, revise the current email to follow it, keep the same person, and still include every required service line.`,
         },
         {
           role: 'user',
-          content: `Name: ${text(row.full_name) || 'there'}\nRole: ${audience}\nInsight summary: ${text(insight?.summary)}\nServices:\n${serviceLines || services}\nPlan fit: ${text(insight?.plan_fit)}\nNext step: ${text(insight?.next_step)}\nPlan list:\n${plans}\n${sourceLabel}:\n${text(sourceText) || 'None saved.'}\nRevision note: ${text(instruction) || 'None.'}\nCurrent subject: ${text(currentSubject) || 'None.'}\nCurrent email:\n${cleanEmailBody(currentBody) || 'None yet.'}`,
+          content: `Name: ${text(row.full_name) || 'there'}\nRole: ${audience}\nInsight summary: ${text(insight?.summary)}\nServices:\n${serviceLines || services}\nPlan fit: ${text(insight?.plan_fit)}\nNext step: ${text(insight?.next_step)}\nPlan list:\n${plans}\n${sourceLabel}:\n${clippedNote || 'None saved.'}\nRevision note: ${text(instruction) || 'None.'}\nCurrent subject: ${text(currentSubject) || 'None.'}\nCurrent email:\n${cleanEmailBody(currentBody) || 'None yet.'}`,
         },
       ],
     });
     const raw = completion.choices?.[0]?.message?.content || '';
-    const json = JSON.parse(raw.replace(/^```json\s*|\s*```$/g, ''));
+    const json = parseModelJson(raw);
     return {
       subject: text(json.subject).slice(0, 200) || fallback.subject,
       body: ensureServiceCards(cleanEmailBody(json.body), audience).slice(0, 6000) || fallback.body,
+      used_template: false,
     };
   } catch (error) {
-    logger.warn('Admin lead email draft used the role template', { error: error?.message });
-    return fallback;
+    logger.warn(`Admin lead email draft used the role template. Reason: ${error?.message || 'the model reply could not be read'}.`);
+    return { ...fallback, used_template: true };
   }
 }
 
-function assignEmailDraft(row, subject, body, origin) {
-  row.email_draft = {
+const DRAFT_PENDING_MS = 2 * 60 * 1000;
+export const DRAFT_NOT_WRITTEN = 'The email was not written. Try again.';
+const DESK_SOURCES = ['demo', 'contact', 'landing_chat', 'direct_inquiry'];
+
+export function emailDraftIsPending(draft, now = Date.now()) {
+  if (!draft?.pending) return false;
+  const at = new Date(draft.pending_at || 0).getTime();
+  return Boolean(at) && now - at < DRAFT_PENDING_MS;
+}
+
+function draftRecord({ subject, body, origin, source = '', usedTemplate = false, epoch = 0 }) {
+  const picked = source === 'minutes' || source === 'conversation' ? source : '';
+  const nextEpoch = Number(epoch);
+  return {
     subject: text(subject).slice(0, 200),
     body: cleanEmailBody(body).slice(0, 6000),
-    origin: origin === 'manual' ? 'manual' : 'auto',
+    origin: origin === 'manual' ? 'manual' : (origin === 'auto' ? 'auto' : ''),
+    source: picked,
+    pending: false,
+    pending_at: null,
+    used_template: Boolean(usedTemplate),
+    error: '',
+    epoch: Number.isFinite(nextEpoch) ? nextEpoch : 0,
     updated_at: new Date(),
   };
+}
+
+function assignEmailDraft(row, subject, body, origin, source = '', usedTemplate = false) {
+  const picked = source === 'minutes' || source === 'conversation' ? source : text(row.email_draft?.source);
+  row.email_draft = draftRecord({
+    subject,
+    body,
+    origin,
+    source: picked,
+    usedTemplate,
+    epoch: Number(row.email_draft?.epoch || 0),
+  });
+}
+
+export function abandonStaleEmailDraft(row) {
+  if (!row?._id || !row.email_draft?.pending || emailDraftIsPending(row.email_draft)) return false;
+  void EnterpriseInquiry.updateOne(
+    { _id: row._id, 'email_draft.pending_at': row.email_draft.pending_at },
+    { $set: { 'email_draft.pending': false, 'email_draft.pending_at': null, 'email_draft.error': DRAFT_NOT_WRITTEN } },
+  ).catch(() => {});
+  return true;
 }
 
 export async function draftAdminLeadEmailService(id, input = {}) {
   const row = await loadLead(id);
   if (!row) return fail(404, 'Admin lead not found.');
   if (!text(row.email)) return fail(400, 'This lead has no email address.');
-  const settings = await loadLandingChatSettings().catch(() => null);
-  const insight = row.insights?.summary ? row.insights : await readInsights(row, settings);
-  if (!row.insights?.summary) {
-    row.insights = { ...insight, generated_at: new Date() };
-  }
   const requested = text(input.source).toLowerCase();
   const source = requested === 'minutes' || requested === 'conversation' ? requested : '';
-  const [conversation, minutes] = await Promise.all([
-    conversationForLead(row),
-    source === 'conversation' ? '' : minutesForLead(row._id),
-  ]);
-  const context = nurtureContext({ source, conversation, minutes });
-  if (source && !context.ok) return fail(400, context.message);
-  const drafted = await readEmail({
-    row,
-    insight,
+  const pendingAt = new Date();
+  await EnterpriseInquiry.updateOne(
+    { _id: row._id },
+    { $set: { 'email_draft.pending': true, 'email_draft.pending_at': pendingAt, 'email_draft.error': '' } },
+  );
+  void finishAdminLeadDraft(String(row._id), {
     instruction: text(input.instruction).slice(0, 800),
     currentSubject: text(input.subject).slice(0, 200),
     currentBody: cleanEmailBody(input.body).slice(0, 6000),
-    sourceLabel: context.label,
-    sourceText: context.ok ? context.text : '',
+    source,
+    pendingAt,
+    lead: {
+      _id: row._id,
+      interest_role: row.interest_role,
+      full_name: row.full_name,
+      source: row.source,
+      message: row.message,
+      transcript: row.transcript,
+      insights: row.insights,
+      inquiry_topic: row.inquiry_topic,
+      city: row.city,
+      country: row.country,
+      company_name: row.company_name,
+      email: row.email,
+      session_id: row.session_id,
+      email_draft: { source: row.email_draft?.source || '', epoch: Number(row.email_draft?.epoch || 0) },
+    },
   });
-  assignEmailDraft(row, drafted.subject, drafted.body, 'auto');
-  await row.save();
-  return ok({ subject: row.email_draft.subject, body: row.email_draft.body, to_email: text(row.email) });
+  return ok({ pending: true, pending_at: pendingAt, to_email: text(row.email) });
+}
+
+function announceDraftReady(id) {
+  return import('../realtime/workspaceSocket.js').then(({ emitAdminPlatformLead }) => {
+    emitAdminPlatformLead({
+      kind: 'admin_lead_draft_ready',
+      inquiry_id: String(id),
+      href: `/admin/leads/detail/${id}`,
+    });
+  }).catch(() => {});
+}
+
+async function finishAdminLeadDraft(id, snapshot) {
+  try {
+    const stamp = await EnterpriseInquiry.findById(id).select('email_draft.pending_at email_draft.epoch').lean();
+    if (!stamp) return;
+    if (new Date(stamp.email_draft?.pending_at || 0).getTime() !== new Date(snapshot.pendingAt).getTime()) return;
+    const row = snapshot.lead;
+    const started = Date.now();
+    const [conversation, minutes] = await Promise.all([
+      conversationForLead(row),
+      snapshot.source === 'conversation' ? '' : minutesForLead(id),
+    ]);
+    const context = nurtureContext({ source: snapshot.source, conversation, minutes });
+    if (snapshot.source && !context.ok) {
+      await EnterpriseInquiry.updateOne(
+        { _id: id, 'email_draft.pending_at': snapshot.pendingAt },
+        { $set: { 'email_draft.pending': false, 'email_draft.pending_at': null, 'email_draft.error': context.message } },
+      );
+      await announceDraftReady(id);
+      return;
+    }
+    const settings = await loadLandingChatSettings().catch(() => null);
+    const audience = audienceKey(row.interest_role);
+    const insight = text(row.insights?.summary)
+      ? row.insights
+      : fallbackInsights({
+        audience,
+        services: guideForAudience(settings || {}, audience),
+        plans: planLines(audience),
+      });
+    const drafted = await readEmail({
+      row,
+      insight,
+      instruction: snapshot.instruction,
+      currentSubject: snapshot.currentSubject,
+      currentBody: snapshot.currentBody,
+      sourceLabel: context.label,
+      sourceText: context.ok ? context.text : '',
+      settings,
+    });
+    const source = snapshot.source === 'minutes' || snapshot.source === 'conversation'
+      ? snapshot.source
+      : text(row.email_draft?.source);
+    const saved = await EnterpriseInquiry.updateOne(
+      { _id: id, 'email_draft.pending_at': snapshot.pendingAt },
+      { $set: { email_draft: draftRecord({
+        subject: drafted.subject,
+        body: drafted.body,
+        origin: 'manual',
+        source,
+        usedTemplate: drafted.used_template,
+        epoch: Number(stamp.email_draft?.epoch || row.email_draft?.epoch || 0),
+      }) } },
+    );
+    if (saved?.modifiedCount) logger.info(`Nurture draft ready in ${Math.max(1, Math.round((Date.now() - started) / 1000))} seconds.`);
+    if (!saved?.modifiedCount) return;
+    await announceDraftReady(id);
+  } catch (error) {
+    logger.warn('Admin lead draft was not written', { error: error?.message, inquiry_id: id });
+    await EnterpriseInquiry.updateOne(
+      { _id: id, 'email_draft.pending_at': snapshot.pendingAt },
+      { $set: { 'email_draft.pending': false, 'email_draft.pending_at': null, 'email_draft.error': DRAFT_NOT_WRITTEN } },
+    ).catch(() => {});
+  }
 }
 
 const followUpQueue = new Map();
+const followUpTimers = new Map();
+const FOLLOW_UP_DEBOUNCE_MS = 60_000;
 
-export function queueAdminLeadFollowUp(id) {
-  const key = String(id || '');
-  if (!key) return;
+function runAdminLeadFollowUp(key, source) {
   if (followUpQueue.has(key)) {
-    followUpQueue.set(key, 'again');
+    followUpQueue.set(key, { state: 'again', source: source || followUpQueue.get(key).source });
     return;
   }
-  followUpQueue.set(key, 'run');
-  const run = async () => {
+  followUpQueue.set(key, { state: 'run', source });
+  const run = async (current) => {
     try {
-      await EnterpriseInquiry.updateOne({ _id: key }, { $set: { follow_up_pending: true } });
-      await prepareAdminLeadFollowUp(key);
+      await prepareAdminLeadFollowUp(key, { source: current });
     } catch (error) {
       logger.warn('Admin lead follow-up was not prepared', { error: error?.message });
     } finally {
-      if (followUpQueue.get(key) === 'again') {
-        followUpQueue.set(key, 'run');
-        await run();
-        return;
+      const next = followUpQueue.get(key);
+      if (next?.state === 'again') {
+        followUpQueue.set(key, { state: 'run', source: next.source });
+        await run(next.source);
+      } else {
+        followUpQueue.delete(key);
       }
-      followUpQueue.delete(key);
     }
   };
-  void run();
+  void run(source);
+}
+
+export function queueAdminLeadFollowUp(id, options = {}) {
+  const key = String(id || '');
+  if (!key) return;
+  const pending = followUpTimers.get(key);
+  if (pending) clearTimeout(pending.timer);
+  const source = text(options.source) || pending?.source || '';
+  const timer = setTimeout(() => {
+    followUpTimers.delete(key);
+    runAdminLeadFollowUp(key, source);
+  }, FOLLOW_UP_DEBOUNCE_MS + Math.max(0, Number(options.delayMs) || 0));
+  timer.unref?.();
+  followUpTimers.set(key, { timer, source });
+  void EnterpriseInquiry.updateOne({ _id: key }, { $set: { follow_up_pending: true } }).catch((error) => {
+    logger.warn('Admin lead follow-up was not marked pending', { error: error?.message });
+  });
 }
 
 export async function resumePendingAdminLeadFollowUps() {
-  const rows = await EnterpriseInquiry.find({ follow_up_pending: true }).select('_id').limit(100).lean();
-  rows.forEach((row) => queueAdminLeadFollowUp(row._id));
+  const rows = await EnterpriseInquiry.find({
+    $or: [
+      { follow_up_pending: true },
+      { email: { $nin: ['', null] }, 'insights.summary': { $in: ['', null] } },
+    ],
+  }).select('_id').limit(100).lean();
+  rows.forEach((row, index) => queueAdminLeadFollowUp(row._id, { delayMs: index * 5000 }));
   return rows.length;
 }
 
-export async function prepareAdminLeadFollowUp(id) {
+export async function prepareAdminLeadFollowUp(id, options = {}) {
   const row = await loadLead(id);
   if (!row || !text(row.email)) {
     if (row?.follow_up_pending) {
-      row.follow_up_pending = false;
-      await row.save();
+      await EnterpriseInquiry.updateOne({ _id: row._id }, { $set: { follow_up_pending: false } });
     }
     return null;
   }
-  const settings = await loadLandingChatSettings().catch(() => null);
-  const insight = await readInsights(row, settings);
-  row.insights = { ...insight, generated_at: new Date() };
   const hasDraft = text(row.email_draft?.subject) || text(row.email_draft?.body);
-  if (!hasDraft || row.email_draft?.origin === 'auto') {
-    const [conversation, minutes] = await Promise.all([
+  const manual = Boolean(hasDraft) && row.email_draft?.origin === 'manual';
+  const keepInsight = manual && text(row.insights?.summary) && options.source !== 'minutes';
+  const settings = keepInsight ? null : await loadLandingChatSettings().catch(() => null);
+  let conversation;
+  let minutes = '';
+  if (!manual) {
+    [conversation, minutes] = await Promise.all([
       conversationForLead(row),
       minutesForLead(row._id),
     ]);
-    const context = nurtureContext({ conversation, minutes });
-    const drafted = await readEmail({
+  } else if (!keepInsight && options.source === 'minutes') {
+    minutes = await minutesForLead(row._id);
+  }
+  const insight = keepInsight ? row.insights : await readInsights(row, settings, minutes, conversation);
+  if (!keepInsight) row.insights = { ...insight, generated_at: new Date() };
+  let drafted = null;
+  if (!manual) {
+    const preferred = nurtureContext({ source: options.source || row.email_draft?.source, conversation, minutes });
+    const context = preferred.ok ? preferred : nurtureContext({ conversation, minutes });
+    drafted = await readEmail({
       row,
       insight,
       sourceLabel: context.label,
       sourceText: context.text,
+      settings,
     });
-    assignEmailDraft(row, drafted.subject, drafted.body, 'auto');
+    assignEmailDraft(row, drafted.subject, drafted.body, 'auto', context.source);
   }
-  row.follow_up_pending = false;
-  await row.save();
+  const draftFilter = drafted ? {
+    'email_draft.origin': { $ne: 'manual' },
+    $or: [
+      { 'email_draft.pending': { $ne: true } },
+      { 'email_draft.pending_at': { $lt: new Date(Date.now() - DRAFT_PENDING_MS) } },
+    ],
+  } : {};
+  const saved = await EnterpriseInquiry.updateOne(
+    { _id: row._id, ...draftFilter },
+    { $set: { insights: row.insights, follow_up_pending: false, ...(drafted ? { email_draft: row.email_draft } : {}) } },
+  );
+  if (drafted && !saved?.modifiedCount) {
+    await EnterpriseInquiry.updateOne(
+      { _id: row._id },
+      { $set: { insights: row.insights, follow_up_pending: false } },
+    );
+  }
   const { emitAdminPlatformLead } = await import('../realtime/workspaceSocket.js');
   emitAdminPlatformLead({
     kind: 'admin_lead_updated',
@@ -546,14 +705,74 @@ export async function prepareAdminLeadFollowUp(id) {
 }
 
 export async function saveAdminLeadEmailDraftService(id, input = {}) {
-  const row = await loadLead(id);
-  if (!row) return fail(404, 'Admin lead not found.');
+  if (!mongoose.isValidObjectId(id)) return fail(400, 'Lead id is invalid.');
   const subject = text(input.subject).slice(0, 200);
   const body = cleanEmailBody(input.body).slice(0, 6000);
-  if (!subject && !body) return ok({ subject: '', body: '' });
-  assignEmailDraft(row, subject, body, 'manual');
-  await row.save();
-  return ok({ subject: row.email_draft.subject, body: row.email_draft.body, updated_at: row.email_draft.updated_at });
+  const expectedEpoch = Number.isInteger(input.epoch) ? input.epoch : 0;
+  const emailDraft = subject || body
+    ? draftRecord({ subject, body, origin: 'manual', source: text(input.source).toLowerCase(), epoch: expectedEpoch })
+    : draftRecord({ subject: '', body: '', origin: '', source: '', epoch: expectedEpoch });
+  const filter = { _id: id, source: { $in: DESK_SOURCES } };
+  if (expectedEpoch === 0) {
+    filter.$or = [
+      { 'email_draft.epoch': 0 },
+      { 'email_draft.epoch': null },
+      { 'email_draft.epoch': { $exists: false } },
+    ];
+  } else {
+    filter['email_draft.epoch'] = expectedEpoch;
+  }
+  const saved = await EnterpriseInquiry.updateOne(filter, { $set: { email_draft: emailDraft } });
+  const matched = saved?.matchedCount != null ? Number(saved.matchedCount) : Number(saved?.modifiedCount || 0);
+  if (!matched) {
+    const exists = await EnterpriseInquiry.exists({ _id: id, source: { $in: DESK_SOURCES } });
+    if (!exists) return fail(404, 'Admin lead not found.');
+    const current = await EnterpriseInquiry.findOne({ _id: id, source: { $in: DESK_SOURCES } }).select('email_draft.epoch').lean();
+    return ok({ skipped: true, epoch: Number(current?.email_draft?.epoch || 0) });
+  }
+  return ok({
+    subject: emailDraft.subject,
+    body: emailDraft.body,
+    source: emailDraft.source,
+    epoch: emailDraft.epoch,
+    updated_at: emailDraft.updated_at,
+  });
+}
+
+async function currentGuideEmails(id, fallback = []) {
+  const query = EnterpriseInquiry.findById(id);
+  if (query && typeof query.select === 'function') {
+    const fresh = await query.select('guide_emails').lean();
+    if (Array.isArray(fresh?.guide_emails)) return fresh.guide_emails;
+  }
+  const row = await query;
+  if (Array.isArray(row?.guide_emails)) return row.guide_emails;
+  return fallback;
+}
+
+function presentPlanCards(cards) {
+  if (!Array.isArray(cards)) return undefined;
+  return cards.map((plan) => ({
+    name: plan.name || '',
+    price: plan.price || '',
+    description: plan.description || '',
+    features: Array.isArray(plan.features) ? plan.features : [],
+    popular: Boolean(plan.popular),
+  }));
+}
+
+function presentGuideEmails(items) {
+  return (items || []).map((item) => ({
+    to_email: item.to_email,
+    subject: item.subject,
+    body: item.body,
+    plan_cards: presentPlanCards(item.plan_cards),
+    type: item.type || 'manual',
+    status: item.status,
+    failure_reason: item.failure_reason || '',
+    idempotency_key: item.idempotency_key || '',
+    sent_at: item.sent_at,
+  }));
 }
 
 export async function sendAdminLeadEmailService(id, body) {
@@ -564,69 +783,98 @@ export async function sendAdminLeadEmailService(id, body) {
   const message = cleanEmailBody(body?.body).slice(0, 6000);
   if (!to) return fail(400, 'This lead has no email address.');
   if (!subject || !message) return fail(400, 'Subject and message are required.');
-  row.guide_emails = row.guide_emails || [];
-  let index = -1;
-  for (let i = row.guide_emails.length - 1; i >= 0; i -= 1) {
-    const item = row.guide_emails[i];
-    if (
-      item.status === 'sending'
-      && item.to_email === to
-      && item.subject === subject
-      && item.body === message
-      && item.idempotency_key
-    ) {
-      index = i;
-      break;
-    }
+  if (row.email_opted_out) return fail(409, 'This lead unsubscribed from Nesti emails.');
+  if (!publicAppOrigin()) return fail(503, 'The public site address is not configured, so this email was not sent.');
+  const unsubscribeUrl = salesLeadUnsubscribeUrl(row._id);
+  if (!unsubscribeUrl) return fail(503, 'The unsubscribe link is not configured, so this email was not sent.');
+  const justSent = (row.guide_emails || []).some((item) => (
+    item.status === 'sent'
+    && text(item.subject) === subject
+    && text(item.body) === message
+    && Date.now() - new Date(item.sent_at || 0).getTime() < 10 * 60 * 1000
+  ));
+  if (justSent && body?.confirm_resend !== true) {
+    return fail(409, 'This email was just sent. Confirm to send it again.');
   }
-  if (index < 0) {
-    row.guide_emails.push({
-      to_email: to,
-      subject,
-      body: message,
-      type: 'manual',
-      status: 'sending',
-      idempotency_key: crypto.randomUUID(),
-      sent_at: new Date(),
-    });
-    index = row.guide_emails.length - 1;
-    if (typeof row.markModified === 'function') row.markModified('guide_emails');
-    await row.save();
-  }
-  const stored = row.guide_emails[index];
-  const result = await salesEmailDeps.sendEmail({
-    email: to,
+  const entry = {
+    to_email: to,
     subject,
-    message,
-    htmlMessage: emailHtml(subject, message),
-    // The From inbox is not monitored; replies ("Reply to this email…") go to support.
-    replyTo: supportEmail(),
-    idempotencyKey: stored.idempotency_key,
-  });
-  // Write the result onto the stored row. A copied object would leave the email stuck on "sending".
-  stored.status = result?.success ? 'sent' : (result?.uncertain ? 'sending' : 'failed');
-  if (result?.success) {
-    stored.sent_at = new Date();
-    assignEmailDraft(row, subject, message, row.email_draft?.origin === 'manual' ? 'manual' : 'auto');
+    body: message,
+    plan_cards: salesPlanCards(row.interest_role),
+    type: 'manual',
+    status: 'queued',
+    idempotency_key: crypto.randomUUID(),
+    queued_at: new Date(),
+    sent_at: null,
+  };
+  const claimed = await EnterpriseInquiry.updateOne(
+    {
+      _id: row._id,
+      guide_emails: {
+        $not: {
+          $elemMatch: { status: { $in: ['queued', 'sending'] }, to_email: to, subject, body: message },
+        },
+      },
+    },
+    { $push: { guide_emails: entry } },
+  );
+  if (!claimed?.modifiedCount) {
+    const history = await currentGuideEmails(row._id, row.guide_emails);
+    return ok({ queued: true, sent: false, duplicate: true, guide_emails: presentGuideEmails(history) });
   }
-  if (typeof row.markModified === 'function') row.markModified('guide_emails');
-  await row.save();
-  if (!result?.success) {
-    return fail(502, result?.uncertain
-      ? 'The email is still being sent. It will show in sent history when it goes out.'
-      : 'The email could not be sent. The attempt has been recorded.');
-  }
-  return ok({
-    sent: true,
-    guide_emails: row.guide_emails.map((item) => ({
-      to_email: item.to_email,
-      subject: item.subject,
-      body: item.body,
-      type: item.type || 'manual',
-      status: item.status,
-      sent_at: item.sent_at,
-    })),
+  const history = [...(row.guide_emails || []), entry];
+  const rendered = renderSalesLeadEmail({
+    role: row.interest_role,
+    name: text(row.full_name),
+    subject,
+    body: message,
+    unsubscribeUrl,
   });
+  try {
+    await salesEmailDeps.enqueueEmail({
+      email: to,
+      subject: rendered.subject,
+      message: rendered.text,
+      htmlMessage: rendered.html,
+      replyTo: supportEmail(),
+      idempotencyKey: entry.idempotency_key,
+      source: 'admin_lead',
+      inquiryId: String(row._id),
+    });
+  } catch (error) {
+    logger.warn('Admin lead email was not queued', { error: error?.message, inquiry_id: String(row._id) });
+    entry.status = 'failed';
+    await EnterpriseInquiry.updateOne(
+      { _id: row._id },
+      { $set: { 'guide_emails.$[email].status': 'failed' } },
+      { arrayFilters: [{ 'email.idempotency_key': entry.idempotency_key }] },
+    ).catch(() => {});
+    return fail(502, 'The email could not be queued. The attempt has been recorded.');
+  }
+  const currentEpoch = Number(row.email_draft?.epoch || 0);
+  const clearFilter = { _id: row._id };
+  if (currentEpoch === 0) {
+    clearFilter.$or = [
+      { 'email_draft.epoch': 0 },
+      { 'email_draft.epoch': null },
+      { 'email_draft.epoch': { $exists: false } },
+    ];
+  } else {
+    clearFilter['email_draft.epoch'] = currentEpoch;
+  }
+  await EnterpriseInquiry.updateOne(
+    clearFilter,
+    { $set: { email_draft: draftRecord({
+      subject: '',
+      body: '',
+      origin: '',
+      source: '',
+      epoch: currentEpoch + 1,
+    }) } },
+  ).catch((error) => {
+    logger.warn('Admin lead draft was not cleared after the email was queued', { error: error?.message, inquiry_id: String(row._id) });
+  });
+  return ok({ queued: true, sent: false, guide_emails: presentGuideEmails(history) });
 }
 
 function fallbackInsights({ audience, services, plans }) {
@@ -642,9 +890,9 @@ export async function insightAdminLeadService(id) {
   const row = await loadLead(id);
   if (!row) return fail(404, 'Admin lead not found.');
   const settings = await loadLandingChatSettings().catch(() => null);
-  const insight = await readInsights(row, settings);
+  const insight = await readInsights(row, settings, await minutesForLead(row._id).catch(() => ''));
   row.insights = { ...insight, generated_at: new Date() };
-  await row.save();
+  await EnterpriseInquiry.updateOne({ _id: row._id }, { $set: { insights: row.insights } });
   return ok({ insights: row.insights });
 }
 

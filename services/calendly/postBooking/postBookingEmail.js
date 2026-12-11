@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import logger from '../../../utils/logger.js';
-import sendEmail, { isResendConfigured } from '../../../utils/sendEmail.js';
+import { isResendConfigured } from '../../../utils/sendEmail.js';
+import { queueDirectEmail } from '../../email/emailDeliveryService.js';
 import { EMAIL_LINK_STYLE, renderBrandedEmailShell } from '../../email/emailTheme.js';
 export { EMAIL_LINK_STYLE } from '../../email/emailTheme.js';
 
@@ -253,6 +255,12 @@ function normEmail(e) {
   return e.trim().toLowerCase();
 }
 
+export function bookingIdempotencyKey({ inviteeUri = '', conversationId = '', email = '', role = 'visitor' } = {}) {
+  const event = String(inviteeUri || conversationId || '');
+  const digest = createHash('sha256').update(`${event}\n${normEmail(email)}\n${role}`).digest('hex').slice(0, 32);
+  return `booking-${role}:${digest}`;
+}
+
 function agentEmailCopyEnabled() {
   const v = String(process.env.POST_BOOKING_AGENT_EMAIL_COPY ?? 'true').toLowerCase();
   return !['0', 'false', 'no', 'off'].includes(v);
@@ -266,12 +274,18 @@ export async function sendVisitorAndAgentCopy(ctx, { visitorSubject, html, text 
     return { status: 'skipped', detail: 'resend_not_configured' };
   }
 
-  const visitorSend = await sendEmail({
+  const visitorSend = await queueDirectEmail({
     email: ctx.inviteeEmail,
     subject: visitorSubject,
     message: text,
     htmlMessage: html,
-    // Sent on the professional's behalf: the client's replies go to them.
+    source: 'booking',
+    idempotencyKey: bookingIdempotencyKey({
+      inviteeUri: ctx.inviteeUri,
+      conversationId: ctx.conversation?._id,
+      email: ctx.inviteeEmail,
+      role: 'visitor',
+    }),
     ...(ctx.agentUser?.email ? { replyTo: String(ctx.agentUser.email).trim() } : {}),
   });
   if (!visitorSend.success) {
@@ -283,11 +297,19 @@ export async function sendVisitorAndAgentCopy(ctx, { visitorSubject, html, text 
   const sameInbox = Boolean(inviteeNorm && agentNorm && inviteeNorm === agentNorm);
 
   if (ctx.agentUser?.email && agentEmailCopyEnabled() && !sameInbox) {
-    const agentCopy = await sendEmail({
+    const agentMessage = `Copy of materials sent to the client at ${ctx.inviteeEmail}. Open the HTML version for the full message.`;
+    const agentCopy = await queueDirectEmail({
       email: ctx.agentUser.email,
       subject: `[Nesti] Copy: ${visitorSubject}`,
-      message: `Copy of materials sent to the client at ${ctx.inviteeEmail}. Open the HTML version for the full message.`,
+      message: agentMessage,
       htmlMessage: html,
+      source: 'booking',
+      idempotencyKey: bookingIdempotencyKey({
+        inviteeUri: ctx.inviteeUri,
+        conversationId: ctx.conversation?._id,
+        email: ctx.agentUser.email,
+        role: 'agent',
+      }),
     });
     if (!agentCopy.success) {
       logger.warn('postBooking: agent copy failed', {

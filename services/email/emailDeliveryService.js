@@ -1,5 +1,6 @@
 import EmailDelivery from '../../models/EmailDelivery.js';
-import sendEmail from '../../utils/sendEmail.js';
+import sendEmail, { isResendConfigured } from '../../utils/sendEmail.js';
+import { kickEmailOutbox } from '../../jobs/emailOutboxJob.js';
 
 export const emailDeliveryDeps = { EmailDelivery, sendEmail };
 const SENDING_LEASE_MS = 10 * 60 * 1000;
@@ -35,6 +36,7 @@ export async function sendIdempotentEmail(options = {}) {
       ...payload,
       status: 'sending',
       attempt_count: 1,
+      next_attempt_at: new Date(),
     });
   } catch (error) {
     if (!duplicateKey(error)) throw error;
@@ -98,7 +100,6 @@ export async function sendIdempotentEmail(options = {}) {
       message: payload.text_body,
       htmlMessage: payload.html_body,
       idempotencyKey,
-      // Admin notices pass no replyTo and keep none (sendEmail would default it to support).
       replyTo: options.replyTo || null,
     });
   } catch (error) {
@@ -133,4 +134,86 @@ export async function sendIdempotentEmail(options = {}) {
     { $set: update },
   );
   return result;
+}
+
+export async function enqueueEmail(options = {}) {
+  const idempotencyKey = String(options.idempotencyKey || '').trim();
+  const payload = deliveryInput(options);
+  if (!idempotencyKey) throw new Error('An idempotency key is required for queued email delivery.');
+  if (!payload.recipient || !payload.subject || !payload.text_body) {
+    throw new Error('Queued email requires a recipient, subject, and text body.');
+  }
+  await emailDeliveryDeps.EmailDelivery.init();
+  try {
+    await emailDeliveryDeps.EmailDelivery.create({
+      idempotency_key: idempotencyKey,
+      ...payload,
+      reply_to: String(options.replyTo || '').trim(),
+      inquiry_id: String(options.inquiryId || '').trim(),
+      call_id: String(options.callId || '').trim(),
+      status: 'queued',
+      attempt_count: 0,
+      next_attempt_at: new Date(),
+    });
+  } catch (error) {
+    if (!duplicateKey(error)) throw error;
+    const existing = await emailDeliveryDeps.EmailDelivery.findOne({ idempotency_key: idempotencyKey });
+    if (!existing) throw error;
+    if (existing.status === 'failed' || existing.status === 'uncertain') {
+      const requeued = await emailDeliveryDeps.EmailDelivery.findOneAndUpdate(
+        { _id: existing._id, status: { $in: ['failed', 'uncertain'] } },
+        {
+          $set: {
+            ...payload,
+            reply_to: String(options.replyTo || '').trim(),
+            inquiry_id: String(options.inquiryId || '').trim(),
+            call_id: String(options.callId || '').trim(),
+            status: 'queued',
+            attempt_count: 0,
+            next_attempt_at: new Date(),
+            last_error: '',
+            lease_until: null,
+            settled_at: null,
+          },
+        },
+        { returnDocument: 'after' },
+      );
+      if (requeued) {
+        kickEmailOutbox();
+        return { queued: true, duplicate: true, requeued: true, status: 'queued' };
+      }
+    }
+    const latest = await emailDeliveryDeps.EmailDelivery.findOne({ idempotency_key: idempotencyKey });
+    const status = latest?.status || existing.status || 'queued';
+    return {
+      queued: status === 'queued' || status === 'sending',
+      duplicate: true,
+      status,
+      alreadySent: status === 'sent',
+    };
+  }
+  kickEmailOutbox();
+  return { queued: true, duplicate: false, status: 'queued' };
+}
+
+export async function queueDirectEmail(options = {}) {
+  if (!isResendConfigured()) {
+    return { success: false, error: new Error('Missing Resend config: RESEND_API_KEY or RESEND_FROM_EMAIL') };
+  }
+  const idempotencyKey = String(options.idempotencyKey || '').trim();
+  if (!idempotencyKey) {
+    return { success: false, error: new Error('An idempotency key is required for queued email delivery.') };
+  }
+  try {
+    const result = await enqueueEmail(options);
+    return {
+      success: Boolean(result?.queued || result?.alreadySent),
+      queued: Boolean(result?.queued),
+      duplicate: Boolean(result?.duplicate),
+      alreadySent: Boolean(result?.alreadySent),
+      id: result?.alreadySent ? 'already-sent' : '',
+    };
+  } catch (error) {
+    return { success: false, error };
+  }
 }

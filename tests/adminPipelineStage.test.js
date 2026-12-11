@@ -97,10 +97,8 @@ test('voice outcomes write the saved stage', () => {
   assert.deepEqual(fieldsForVoiceOutcome('plan_recommended', { pipeline_stage: 'calling' }), { pipeline_stage: 'ready' });
   assert.deepEqual(fieldsForVoiceOutcome('callback', { pipeline_stage: 'new' }), { pipeline_stage: 'calling' });
   assert.deepEqual(fieldsForVoiceOutcome('callback', { pipeline_stage: 'ready' }), {});
-  const declined = fieldsForVoiceOutcome('declined', { pipeline_stage: 'calling' });
-  assert.equal(declined.close_outcome, 'lost');
-  assert.equal(declined.status, 'resolved');
-  assert.ok(declined.closed_at instanceof Date);
+  assert.deepEqual(fieldsForVoiceOutcome('declined', { pipeline_stage: 'calling' }), { pipeline_stage: 'calling' });
+  assert.deepEqual(fieldsForVoiceOutcome('declined', { pipeline_stage: 'ready' }), {});
 });
 
 test('auto stage does not pull a ready lead backwards', () => {

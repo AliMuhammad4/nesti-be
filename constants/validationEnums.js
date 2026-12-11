@@ -67,6 +67,6 @@ export const CALENDAR_PROVIDERS = ['google', 'calendly'];
 export const CALENDLY_BOOKING_STATUSES = ['booked', 'canceled'];
 export const POST_BOOKING_RUN_STATUSES = ['completed', 'failed', 'skipped'];
 export const REFERRAL_STATUSES = ['pending', 'accepted', 'rejected', 'completed'];
-export const NURTURE_LOG_STATUSES = ['sent', 'failed'];
+export const NURTURE_LOG_STATUSES = ['sent', 'queued', 'failed'];
 export const ENTERPRISE_INQUIRY_STATUSES = ['pending', 'contacted', 'resolved'];
 export const YES_NO_EMPTY = ['yes', 'no', ''];

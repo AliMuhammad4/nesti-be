@@ -106,21 +106,47 @@ const enterpriseInquirySchema = new mongoose.Schema({
   reopen_count: { type: Number, default: 0 },
   reopened_at: { type: Date, default: null },
   follow_up_pending: { type: Boolean, default: false },
+  email_opted_out: { type: Boolean, default: false },
+  email_opted_out_at: { type: Date, default: null },
   email_draft: {
     subject: { type: String, default: '' },
     body: { type: String, default: '' },
     origin: { type: String, enum: ['', 'auto', 'manual'], default: '' },
+    source: { type: String, enum: ['', 'conversation', 'minutes'], default: '' },
+    pending: { type: Boolean, default: false },
+    pending_at: { type: Date, default: null },
+    used_template: { type: Boolean, default: false },
+    error: { type: String, default: '' },
     updated_at: { type: Date, default: null },
+    epoch: { type: Number, default: 0 },
+  },
+  nurture_sources: {
+    conversation: { type: Boolean, default: false },
+    minutes: { type: Boolean, default: false },
+    minutes_at: { type: Date, default: null },
+    checked_at: { type: Date, default: null },
   },
   guide_emails: {
     type: [{
       to_email: { type: String, default: '' },
       subject: { type: String, default: '' },
       body: { type: String, default: '' },
+      plan_cards: {
+        type: [{
+          name: { type: String, default: '' },
+          price: { type: String, default: '' },
+          description: { type: String, default: '' },
+          features: { type: [String], default: [] },
+          popular: { type: Boolean, default: false },
+        }],
+        default: undefined,
+      },
       type: { type: String, enum: ['automatic', 'manual'], default: 'manual' },
-      status: { type: String, enum: ['sending', 'sent', 'failed'], default: 'sent' },
+      status: { type: String, enum: ['queued', 'sending', 'sent', 'failed'], default: 'sent' },
+      failure_reason: { type: String, default: '' },
       idempotency_key: { type: String, default: () => crypto.randomUUID() },
-      sent_at: { type: Date, default: Date.now },
+      queued_at: { type: Date, default: null },
+      sent_at: { type: Date, default: null },
     }],
     default: [],
   },
@@ -128,5 +154,7 @@ const enterpriseInquirySchema = new mongoose.Schema({
 
 enterpriseInquirySchema.index({ source: 1, close_outcome: 1, createdAt: -1 });
 enterpriseInquirySchema.index({ source: 1, createdAt: -1 });
+enterpriseInquirySchema.index({ 'guide_emails.status': 1 });
+enterpriseInquirySchema.index({ follow_up_pending: 1 });
 
 export default mongoose.model('EnterpriseInquiry', enterpriseInquirySchema);

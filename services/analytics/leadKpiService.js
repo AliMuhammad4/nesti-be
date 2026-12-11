@@ -250,8 +250,11 @@ export async function recordLeadKpiEvent({
   appointment_status = null,
   urgency = null,
   metadata = null,
+  dedupe_key = '',
 }) {
   if (!user_id || !event_type) return null;
+  const key = String(dedupe_key || '').trim();
+  if (key && await LeadKpiEvent.exists({ user_id, event_type, 'metadata.dedupe_key': key })) return null;
   return LeadKpiEvent.create({
     user_id,
     lead_match_id,
@@ -260,8 +263,11 @@ export async function recordLeadKpiEvent({
     grade,
     appointment_status,
     urgency,
-    metadata,
+    metadata: key ? { ...(metadata || {}), dedupe_key: key } : metadata,
     occurred_at: new Date(),
+  }).catch((error) => {
+    if (key && error?.code === 11000) return null;
+    throw error;
   });
 }
 

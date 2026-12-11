@@ -34,9 +34,11 @@ function topicOf(input) {
 export async function subscribeNewsletterAddress({ email, listName = 'The Ravinna Report' }) {
   const row = await ensureNewsletterSubscriber(email, listName);
   if (!row) return null;
-  void directInquiryDeps.sendNewsletterWelcomeEmail(row).catch((error) => {
-    logger.warn('Newsletter welcome email was not sent', { error: error?.message });
-  });
+  if (!row.welcome_sent_at) {
+    void directInquiryDeps.sendNewsletterWelcomeEmail(row).catch((error) => {
+      logger.warn('Newsletter welcome email was not sent', { error: error?.message });
+    });
+  }
   row.unsubscribe_url = newsletterUnsubscribeUrl(row.unsubscribe_token);
   return row;
 }
@@ -147,19 +149,7 @@ async function saveDirectInquiry({ email, phone, fullName, topic, note, input })
       email,
       name: fullName,
       idempotencyKey: `direct_inquiry_thanks:${String(inquiry._id)}`,
-    }).then(async (sent) => {
-      if (!sent?.sent) return;
-      inquiry.guide_emails = inquiry.guide_emails || [];
-      inquiry.guide_emails.push({
-        to_email: sent.to || email,
-        subject: sent.subject || '',
-        body: sent.message || '',
-        type: 'automatic',
-        status: 'sent',
-        idempotency_key: `direct_inquiry_thanks:${String(inquiry._id)}`,
-        sent_at: new Date(),
-      });
-      await inquiry.save();
+      inquiryId: String(inquiry._id),
     }).catch((error) => {
       logger.warn('Direct inquiry thank-you email was not sent', { error: error?.message, inquiry_id: String(inquiry._id) });
     });

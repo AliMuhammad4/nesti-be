@@ -13,8 +13,9 @@ export const HEARING_MODEL = 'gpt-4o-mini-transcribe';
 const ENDPOINTING_MIN_DELAY = { low: 450, medium: 350, high: 300, auto: 300 };
 const ENDPOINTING_MAX_DELAY = 550;
 
-export const HEARING_HINT = 'The company is Nesti, spelled N E S T I, not Nasty. How is Nesti different from other platforms? Speakers say Nesti, Ravi, realtor, mortgage broker, and lawyer.';
-const HEARING_AUTO_HINT = `${HEARING_HINT} The caller may speak English, Urdu, or Punjabi. Write Urdu in Urdu script and Punjabi in the script that was spoken.`;
+// Example words only. Instructions get spoken back as the caller's line, which is what happened on the Urdu turn.
+export const HEARING_HINT = 'Nesti, not Nasty. Ravi, realtor, mortgage broker, lawyer.';
+const HEARING_AUTO_HINT = `${HEARING_HINT} میں رئیلٹر ہوں۔ میں وکیل آں۔`;
 
 export function hearingPrompt(mode) {
   return languageMode(mode) === 'english' ? HEARING_HINT : HEARING_AUTO_HINT;

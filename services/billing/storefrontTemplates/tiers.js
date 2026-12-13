@@ -197,6 +197,24 @@ export const STOREFRONT_TEMPLATE_TIERS = {
     interval: 'month',
     professional_type: 'agent',
   },
+  'agent-solara': {
+    template_id: 'agent-solara',
+    name: 'Solara',
+    tier: 'premium',
+    amount: 9900,
+    currency: 'usd',
+    interval: 'month',
+    professional_type: 'agent',
+  },
+  'agent-fresh-start': {
+    template_id: 'agent-fresh-start',
+    name: 'Fresh Start',
+    tier: 'premium',
+    amount: 9900,
+    currency: 'usd',
+    interval: 'month',
+    professional_type: 'agent',
+  },
   'mortgage_broker-renewal': {
     template_id: 'mortgage_broker-renewal',
     name: 'Renewal and Refinance',
@@ -299,7 +317,7 @@ export const STOREFRONT_TEMPLATE_TIERS = {
   },
   'mortgage_broker-kinetic': {
     template_id: 'mortgage_broker-kinetic',
-    name: 'Kinetic',
+    name: 'Pulse',
     tier: 'premium',
     amount: 9900,
     currency: 'usd',

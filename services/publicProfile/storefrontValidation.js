@@ -334,6 +334,32 @@ const AGENT_SUNLIT_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const AGENT_SOLARA_TEMPLATE_ID = 'agent-solara';
+const AGENT_SOLARA_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_FRESH_START_TEMPLATE_ID = 'agent-fresh-start';
+const AGENT_FRESH_START_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'expertise',
+  'role-details',
+  'testimonials',
+  'about',
+  'guidance',
+  'faq',
+  'cta',
+  'footer',
+]);
 const AGENT_ASHFORD_TEMPLATE_ID = 'agent-ashford';
 const AGENT_ASHFORD_BLOCK_TYPES = Object.freeze([
   'hero',
@@ -1020,6 +1046,18 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === AGENT_SUNLIT_TEMPLATE_ID
   ) {
     return [...AGENT_SUNLIT_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_SOLARA_TEMPLATE_ID
+  ) {
+    return [...AGENT_SOLARA_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_FRESH_START_TEMPLATE_ID
+  ) {
+    return [...AGENT_FRESH_START_BLOCK_TYPES];
   }
   if (
     role === PROFESSIONAL_TYPE.AGENT

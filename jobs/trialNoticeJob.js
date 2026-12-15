@@ -1,5 +1,4 @@
 import User from '../models/User.js';
-import Subscription from '../models/Subscription.js';
 import ClientSubscription from '../models/ClientSubscription.js';
 import logger from '../utils/logger.js';
 import { PROFESSIONAL_TYPE_VALUES } from '../constants/roles.js';
@@ -8,6 +7,8 @@ import { BILLING_PLANS } from '../services/billing/plans.js';
 import { CLIENT_PLANS } from '../services/client/plans.js';
 import { queueDirectEmail } from '../services/email/emailDeliveryService.js';
 import { appBaseUrl, renderTrialNoticeEmail } from '../services/email/userLifecycleEmails.js';
+import EmailDelivery from '../models/EmailDelivery.js';
+import { MARKETING_SOURCES } from '../services/campaign/campaignCore.js';
 
 export const trialNoticeDeps = { queueDirectEmail };
 
@@ -32,6 +33,15 @@ async function sendNotice({ user, role, endsAt, kind }) {
   const sentFlag = kind === 'ending' ? 'trial_notices.ending_sent_at' : 'trial_notices.ended_sent_at';
   const queuedFlag = kind === 'ending' ? 'trial_notices.ending_queued_at' : 'trial_notices.ended_queued_at';
   const isPro = PROFESSIONAL_TYPE_VALUES.includes(role);
+  if (!isPro && EmailDelivery.db?.readyState === 1) {
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const recent = await EmailDelivery.countDocuments({
+      recipient: String(user.email || '').toLowerCase(),
+      source: { $in: MARKETING_SOURCES },
+      createdAt: { $gte: since },
+    });
+    if (recent >= 2) return false;
+  }
   const { subject, html, text } = renderTrialNoticeEmail({
     firstName: user.first_name,
     role,
@@ -72,27 +82,6 @@ function eligible(user, kind) {
   return !sentAt && !queuedAt;
 }
 
-/** Professionals on the app-only free trial (no Stripe subscription, not paid). */
-async function professionalNotices(now) {
-  const subs = await Subscription.find({
-    status: { $in: ['free_trial', 'expired'] },
-    $or: [{ stripe_subscription_id: { $exists: false } }, { stripe_subscription_id: null }, { stripe_subscription_id: '' }],
-    trial_end: { $gt: new Date(now - ENDED_LOOKBACK_MS), $lte: new Date(now + DAY_MS) },
-  }).select('user_id trial_end status').lean();
-  const userIds = subs.filter((sub) => noticeKind(sub.trial_end, now)).map((sub) => sub.user_id);
-  const users = userIds.length ? await User.find({ _id: { $in: userIds } }).select(USER_FIELDS).lean() : [];
-  const usersById = new Map(users.map((user) => [String(user._id), user]));
-  let sent = 0;
-  for (const sub of subs) {
-    const kind = noticeKind(sub.trial_end, now);
-    if (!kind) continue;
-    const user = usersById.get(String(sub.user_id));
-    if (!user || !PROFESSIONAL_TYPE_VALUES.includes(user.role) || !eligible(user, kind)) continue;
-    if (await sendNotice({ user, role: user.role, endsAt: sub.trial_end, kind })) sent += 1;
-  }
-  return sent;
-}
-
 /** Clients on the app-only signup trial with no client plan. */
 async function clientNotices(now) {
   const users = await User.find({
@@ -115,10 +104,9 @@ async function clientNotices(now) {
 }
 
 export async function runTrialNoticeJob(now = Date.now()) {
-  const professionals = await professionalNotices(now);
   const clients = await clientNotices(now);
-  if (professionals || clients) logger.info('Trial notice emails sent', { professionals, clients });
-  return { professionals, clients };
+  if (clients) logger.info('Trial notice emails sent', { clients });
+  return { professionals: 0, clients };
 }
 
 let scheduled = false;

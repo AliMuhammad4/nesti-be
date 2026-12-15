@@ -68,6 +68,9 @@ export async function resolveUserLoginPresentation(user) {
     role: user.role,
     accountStatus: subscription?.accountStatus || 'free_trial',
     trialEndsAt: subscription?.trialEndsAt || null,
+    acquisition: user.acquisition?.tier
+      ? { tier: user.acquisition.tier, billing_period: user.acquisition.billing_period || 'month' }
+      : null,
     ...adminPermissionsPayload(user),
   };
 }

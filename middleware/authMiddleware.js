@@ -57,6 +57,10 @@ const protect = async (req, res, next) => {
     if (!req.user) {
       return res.status(401).json({ success: false, code: SESSION_INVALID_CODE, message: 'Not authorized, user not found' });
     }
+    const seen = doc.last_login_at ? new Date(doc.last_login_at).getTime() : 0;
+    if (Date.now() - seen > 12 * 60 * 60 * 1000) {
+      User.updateOne({ _id: doc._id }, { $set: { last_login_at: new Date() } }).catch(() => {});
+    }
   } catch (error) {
     if (error?.name === 'TokenExpiredError') {
       return res.status(401).json({

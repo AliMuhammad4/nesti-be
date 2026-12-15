@@ -17,6 +17,8 @@ export const ADMIN_PERMISSION = Object.freeze({
   VERIFICATIONS_APPROVE: 'verifications.approve',
   DOCUMENTS_READ: 'documents.read',
   ANALYTICS_READ: 'analytics.read',
+  CAMPAIGNS_READ: 'campaigns.read',
+  CAMPAIGNS_WRITE: 'campaigns.write',
 });
 
 export const ADMIN_PERMISSION_VALUES = Object.freeze(Object.values(ADMIN_PERMISSION));

@@ -189,6 +189,10 @@ function plansHtml(plans, hint) {
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${cards}</tr></table>`;
 }
 
+export function salesBodyHtml(body) {
+  return bodyHtml(body);
+}
+
 function bodyHtml(body) {
   const parts = [];
   let items = [];

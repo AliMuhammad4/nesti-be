@@ -49,7 +49,9 @@ export const loginService = async ({ email, password, invite_token }) => {
     return { status: 401, body: { success: false, message: 'Invalid email or password' } };
   }
   if (Number(user.failed_login_count || 0) > 0 || user.login_locked_until) {
-    await User.updateOne({ _id: user._id }, { $set: { failed_login_count: 0, login_locked_until: null } });
+    await User.updateOne({ _id: user._id }, { $set: { failed_login_count: 0, login_locked_until: null, last_login_at: new Date() } });
+  } else {
+    await User.updateOne({ _id: user._id }, { $set: { last_login_at: new Date() } }).catch(() => {});
   }
 
   if (user.is_active === false) {

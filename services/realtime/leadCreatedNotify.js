@@ -199,6 +199,12 @@ export async function emitNewLeadCreatedNotification(ownerUserId, ctx) {
   } catch (e) {
     logger.warn('Lead KPI event write failed (lead_created)', { error: e.message });
   }
+
+  if (newLeadMatch?._id) {
+    import('../campaign/campaignLifecycle.js')
+      .then((mod) => mod.notifyMatchAllowance(ownerUserId))
+      .catch((error) => logger.warn('Match allowance email skipped', { message: error?.message }));
+  }
 }
 
 export async function emitLeadLifecycleNotification(ownerUserId, payload) {

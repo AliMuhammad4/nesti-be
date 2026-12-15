@@ -393,4 +393,35 @@ router.get('/voice/calls/:id/transcript', adminCallTranscript);
 router.get('/voice/calls/:id/suggestions', adminListVoiceSuggestions);
 router.post('/voice/suggestions/:id/decision', adminDecideVoiceSuggestion);
 
+import {
+  adminCampaignOverview,
+  adminCampaignPreview,
+  adminCampaignPause,
+  adminCampaignAnalytics,
+  adminCampaignContacts,
+  adminGetPromotion,
+  adminSavePromotion,
+  adminImportProspects,
+  adminCampaignLaunch,
+  adminCampaignAudiences,
+  adminCampaignTemplate,
+  adminSaveCampaignTemplate,
+  adminPublishCampaignTemplate,
+} from '../controllers/adminCampaignController.js';
+
+router.get('/campaigns/overview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignOverview);
+router.get('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
+router.post('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
+router.get('/campaigns/:key/template', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignTemplate);
+router.put('/campaigns/:key/template', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSaveCampaignTemplate);
+router.post('/campaigns/:key/template/publish', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminPublishCampaignTemplate);
+router.post('/campaigns/:key/pause', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignPause);
+router.post('/campaigns/:key/launch', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignLaunch);
+router.get('/campaigns/:key/analytics', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignAnalytics);
+router.get('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContacts);
+router.get('/campaigns/promotion', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGetPromotion);
+router.put('/campaigns/promotion', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSavePromotion);
+router.get('/campaigns/audiences', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignAudiences);
+router.post('/campaigns/prospects/import', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminImportProspects);
+
 export default router;

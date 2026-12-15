@@ -40,6 +40,12 @@ export const signupSchema = Joi.object({
   phone: mobilePhone.required(),
   role: Joi.string().valid(...SIGNUP_ROLE_VALUES).required(),
   invite_token: Joi.string().min(12).optional(),
+  tier: Joi.string().trim().max(40).allow('').optional(),
+  billing_period: Joi.string().trim().max(20).allow('').optional(),
+  campaign_id: Joi.string().trim().max(80).allow('').optional(),
+  step_id: Joi.string().trim().max(80).allow('').optional(),
+  variant: Joi.string().trim().max(40).allow('').optional(),
+  campaign_token: Joi.string().trim().max(800).allow('').optional(),
 });
 
 export const loginSchema = Joi.object({
@@ -85,6 +91,12 @@ export const googleSignupSchema = Joi.object({
     .required(),
   phone: mobilePhone.required(),
   invite_token: Joi.string().min(12).optional(),
+  tier: Joi.string().max(40).optional(),
+  billing_period: Joi.string().valid('month', 'year').optional(),
+  campaign_id: Joi.string().max(80).optional(),
+  step_id: Joi.string().max(40).optional(),
+  variant: Joi.string().valid('a', 'b').optional(),
+  campaign_token: Joi.string().max(800).optional(),
 });
 
 export const resendVerificationSchema = Joi.object({

@@ -19,6 +19,22 @@ export function chargeForPlan(plan, billingPeriod) {
   };
 }
 
+export async function chargeForPlanWithPromotion(plan, billingPeriod) {
+  const charge = chargeForPlan(plan, billingPeriod);
+  if (charge.billingPeriod !== 'year') return charge;
+  const { default: CampaignPromotion } = await import('../../models/CampaignPromotion.js');
+  if (CampaignPromotion.db?.readyState !== 1) return charge;
+  const row = await CampaignPromotion.findOne({ key: 'annual', active: true }).lean();
+  const percent = Number(row?.annual_percent_off);
+  if (!row || !Number.isFinite(percent) || percent === 20) return charge;
+  const now = Date.now();
+  if (row.starts_at && new Date(row.starts_at).getTime() > now) return charge;
+  if (row.ends_at && new Date(row.ends_at).getTime() < now) return charge;
+  const monthly = Number(plan?.amount);
+  if (!Number.isFinite(monthly)) return charge;
+  return { ...charge, amount: Math.round(monthly * 12 * (100 - percent) / 100) };
+}
+
 export function recurringPriceData({ name, amount, currency, interval, description }) {
   return {
     currency: currency || 'usd',

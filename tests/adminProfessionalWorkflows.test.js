@@ -752,6 +752,7 @@ test('admin sales lead can only be marked joined with a linked subscription', as
   const User = (await import('../models/User.js')).default;
   const Subscription = (await import('../models/Subscription.js')).default;
   const ClientSubscription = (await import('../models/ClientSubscription.js')).default;
+  const EmailCampaignEnrollment = (await import('../models/EmailCampaignEnrollment.js')).default;
   const { closeAdminLeadService } = await import('../services/admin/adminLeadGuideEmailService.js');
   const id = '507f1f77bcf86cd799439052';
   const userId = '507f1f77bcf86cd799439053';
@@ -769,6 +770,7 @@ test('admin sales lead can only be marked joined with a linked subscription', as
     bag.stub(User, 'findById', () => ({ select() { return { lean: async () => ({ _id: userId }) }; } }));
     bag.stub(Subscription, 'exists', async () => null);
     bag.stub(ClientSubscription, 'exists', async () => null);
+    bag.stub(EmailCampaignEnrollment, 'updateMany', async () => ({ matchedCount: 0, modifiedCount: 0 }));
 
     const rejected = await closeAdminLeadService(id, { outcome: 'won', note: 'Looks ready' });
     assert.equal(rejected.status, 409);

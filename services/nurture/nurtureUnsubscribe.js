@@ -141,6 +141,10 @@ export async function optOutOfSalesLeadByToken(token) {
     { $set: { email_opted_out: true, email_opted_out_at: new Date() } },
   );
   logger.info('sales lead email opt-out', { inquiry_id: String(row._id) });
+  if (email) {
+    const { suppressEmail } = await import('../campaign/campaignLedger.js');
+    await suppressEmail(email, 'unsubscribe', 'inquiry');
+  }
   return true;
 }
 
@@ -192,6 +196,14 @@ export async function optOutOfNurtureByToken(token) {
     );
   }
   logger.info('nurture follow-up opt-out', { lead_match_id: String(lead._id) });
+  const profile = lead.lead_profile_id
+    ? await nurtureSuppressionDeps.LeadProfile.findById(lead.lead_profile_id).select('identity.email identity.canonical_email').lean()
+    : null;
+  const address = profile?.identity?.canonical_email || profile?.identity?.email;
+  if (address) {
+    const { suppressEmail } = await import('../campaign/campaignLedger.js');
+    await suppressEmail(address, 'unsubscribe', 'nurture');
+  }
   return true;
 }
 
@@ -212,5 +224,11 @@ export async function optOutOfNurtureProfileByToken(token) {
     );
   }
   logger.info('nurture client opt-out', { lead_profile_id: String(profile._id) });
+  const full = await nurtureSuppressionDeps.LeadProfile.findById(profile._id).select('identity.email identity.canonical_email').lean();
+  const address = full?.identity?.canonical_email || full?.identity?.email;
+  if (address) {
+    const { suppressEmail } = await import('../campaign/campaignLedger.js');
+    await suppressEmail(address, 'unsubscribe', 'nurture');
+  }
   return true;
 }

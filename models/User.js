@@ -131,6 +131,20 @@ const userSchema = new mongoose.Schema({
     type: Date,
     default: null,
   },
+  last_login_at: {
+    type: Date,
+    default: null,
+    index: true,
+  },
+  acquisition: {
+    campaign_id: { type: String, default: '' },
+    step_id: { type: String, default: '' },
+    variant: { type: String, default: '' },
+    tier: { type: String, default: '' },
+    billing_period: { type: String, default: '' },
+    token: { type: String, default: '' },
+    first_touch_at: { type: Date, default: null },
+  },
   /** Trial reminder emails already sent (the daily trial job skips these). */
   trial_notices: {
     ending_queued_at: { type: Date, default: null },

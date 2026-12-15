@@ -51,6 +51,8 @@ export async function unsubscribeNewsletterAddress(token) {
   row.unsubscribed_at = new Date();
   row.consent = false;
   await row.save();
+  const { suppressEmail } = await import('../campaign/campaignLedger.js');
+  await suppressEmail(row.email, 'unsubscribe', 'newsletter');
   return row;
 }
 

@@ -926,6 +926,8 @@ export async function closeAdminLeadService(id, body) {
   row.status = 'resolved';
   if (outcome === 'won') row.pipeline_stage = 'ready';
   await row.save();
+  const { stopJourneys } = await import('../campaign/campaignJourney.js');
+  if (row.email) await stopJourneys(row.email, { paid: true });
   const { emitAdminPlatformLead } = await import('../realtime/workspaceSocket.js');
   emitAdminPlatformLead({
     schema: 1,

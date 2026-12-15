@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import { sendWelcomeEmail } from '../email/userLifecycleEmails.js';
 import bcrypt from 'bcryptjs';
 import User from '../../models/User.js';
 import PendingSignup from '../../models/PendingSignup.js';
@@ -98,8 +97,21 @@ function resendCooldownResponse(pending, now) {
   };
 }
 
+export function acquisitionFromPayload(payload = {}) {
+  return {
+    campaign_id: String(payload.campaign_id || '').trim(),
+    step_id: String(payload.step_id || '').trim(),
+    variant: String(payload.variant || '').trim(),
+    tier: String(payload.tier || '').trim(),
+    billing_period: String(payload.billing_period || '').trim(),
+    token: String(payload.campaign_token || '').trim(),
+    first_touch_at: payload.campaign_id ? new Date() : null,
+  };
+}
+
 export const signupService = async (payload) => {
   const { email, password, first_name, last_name, role, phone, invite_token } = payload;
+  const acquisition = acquisitionFromPayload(payload);
   const normalizedEmail = String(email || '').toLowerCase().trim();
   const firstName = String(first_name || '').trim();
   const lastName = String(last_name || '').trim();
@@ -189,6 +201,7 @@ export const signupService = async (payload) => {
     phone: normalizedPhone,
     role,
     invite_token: String(invite_token || '').trim(),
+    acquisition,
     session_nonce: crypto.randomBytes(16).toString('hex'),
     otp_hash: hashCode(signupCodeScope(normalizedEmail), otp),
     otp_expires_at: new Date(now.getTime() + OTP_TTL_MS),
@@ -436,6 +449,7 @@ export const verifyEmailService = async ({ verificationToken, otp, invite_token 
       user.is_verified = true;
       user.auth_provider = 'local';
       user.token_version = Number(user.token_version || 0) + 1;
+      if (consumed.acquisition?.campaign_id) user.acquisition = consumed.acquisition;
       if (user.role === USER_ROLE.CLIENT && !clientTrialEndsAt(user)) {
         Object.assign(user, newClientTrialFields());
       }
@@ -451,6 +465,7 @@ export const verifyEmailService = async ({ verificationToken, otp, invite_token 
         role: consumed.role,
         is_verified: true,
         auth_provider: 'local',
+        acquisition: consumed.acquisition || undefined,
         ...(consumed.role === USER_ROLE.CLIENT ? newClientTrialFields() : {}),
       });
       user.$locals.passwordAlreadyHashed = true;
@@ -472,8 +487,12 @@ export const verifyEmailService = async ({ verificationToken, otp, invite_token 
     throw error;
   }
 
+  const { stopJourneys } = await import('../campaign/campaignJourney.js');
+  await stopJourneys(user.email, { paid: false });
+
   // Sent in the background; a failed send never blocks sign-up or verification.
-  void sendWelcomeEmail(user);
+  const { sendFreeOnboarding } = await import('../campaign/campaignLifecycle.js');
+  void sendFreeOnboarding(user);
 
   if (isProfessionalRole(user.role)) {
     const existingProfile = await ProfessionalProfile.findOne({ user_id: user._id });

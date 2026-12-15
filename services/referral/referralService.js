@@ -925,6 +925,9 @@ export async function createReferralForUser(referrerUserId, body) {
       status: nextStatus,
       notes: notes != null ? String(notes) : '',
     });
+    import('../campaign/campaignLifecycle.js')
+      .then((mod) => mod.recordPeerRequest(userId, targetOid))
+      .catch(() => {});
     const created = await Referral.findById(referral._id)
       .populate('user_id', 'first_name last_name full_name email role profile_image')
       .populate('target_user_id', 'first_name last_name full_name email role profile_image');

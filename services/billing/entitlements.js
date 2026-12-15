@@ -186,3 +186,10 @@ export function getPlanLimitsForSubscription(subscription) {
     ...FREE_TRIAL_LIMIT_OVERRIDES,
   });
 }
+
+export const MATCHING_ALLOWANCES = Object.freeze({
+  free_peer_requests: 5,
+  basic_client_opportunities: 25,
+  standard_client_opportunities: 50,
+  enterprise_client_opportunities: null,
+});

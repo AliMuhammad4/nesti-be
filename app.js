@@ -28,6 +28,7 @@ import calendarRoutes from './routes/calendarRoutes.js';
 import webhookRoutes from './routes/webhookRoutes.js';
 import stripeWebhookRoutes from './routes/stripeWebhookRoutes.js';
 import calendlyWebhookRoutes from './routes/calendlyWebhookRoutes.js';
+import resendWebhookRoutes from './routes/resendWebhookRoutes.js';
 import propertyMatchScoringRoutes from './routes/agent/propertyMatchScoringRoutes.js';
 import propertyRoutes from './routes/propertyRoutes.js';
 import proChatRoutes from './routes/proChatRoutes.js';
@@ -65,6 +66,12 @@ app.use(
   '/api/webhooks/calendly',
   express.raw({ type: 'application/json' }),
   calendlyWebhookRoutes
+);
+
+app.use(
+  '/api/webhooks/resend',
+  express.raw({ type: 'application/json' }),
+  resendWebhookRoutes
 );
 
 app.use(

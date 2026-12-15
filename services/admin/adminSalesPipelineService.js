@@ -128,6 +128,13 @@ async function presentInquiries(inquiries, { fullTranscript = false } = {}) {
       voice_outcome_plan: row.voice_outcome_plan || '',
       user_id: user?._id ? String(user._id) : '',
       close_outcome: row.close_outcome || '',
+      campaign: row.campaign_id ? {
+        key: row.campaign_id,
+        step: row.campaign_step || '',
+        variant: row.campaign_variant || '',
+        status: row.campaign_status || '',
+        sales_ready: Boolean(row.campaign_sales_ready),
+      } : null,
       close_note: text(row.close_note),
       closed_at: row.closed_at || null,
       insights: {

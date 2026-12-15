@@ -11,6 +11,8 @@ import NewsletterSubscriber from '../models/NewsletterSubscriber.js';
 import ProfessionalSupportRequest from '../models/ProfessionalSupportRequest.js';
 import sendEmail from '../utils/sendEmail.js';
 import logger from '../utils/logger.js';
+import { CAMPAIGN_LANE_SOURCES, MARKETING_SOURCES } from '../services/campaign/campaignCore.js';
+import { isSuppressed } from '../services/campaign/campaignLedger.js';
 import { isNurtureSuppressed, salesLeadUnsubscribeUrl } from '../services/nurture/nurtureUnsubscribe.js';
 import { auditCollapsedNurtureKeys } from '../services/nurture/nurtureSendLog.js';
 import { recordLeadKpiEvent } from '../services/analytics/leadKpiService.js';
@@ -393,9 +395,21 @@ async function claimReadyEmails(limit, now = new Date()) {
   const claimToken = crypto.randomUUID();
   const reserved = Math.min(1, limit);
   const resets = await readyEmails({ source: RESET_SOURCE }, reserved, now);
-  const resetIds = new Set(resets.map((row) => String(row._id)));
-  const rest = await readyEmails({ source: { $ne: RESET_SOURCE } }, Math.max(0, limit - resets.length), now);
-  const ready = [...resets, ...rest.filter((row) => !resetIds.has(String(row._id)))].slice(0, limit);
+  const room = Math.max(0, limit - resets.length);
+  const priority = await readyEmails({ source: { $nin: [RESET_SOURCE, ...CAMPAIGN_LANE_SOURCES] } }, room, now);
+  const laneRoom = Math.max(0, room - priority.length);
+  const lane = laneRoom
+    ? await readyEmails({ source: { $in: CAMPAIGN_LANE_SOURCES } }, laneRoom, now)
+    : [];
+  const seen = new Set();
+  const ready = [];
+  for (const row of [...resets, ...priority, ...lane]) {
+    const id = String(row._id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ready.push(row);
+    if (ready.length >= limit) break;
+  }
   if (!ready?.length) return [];
   await emailOutboxDeps.EmailDelivery.updateMany(
     { _id: { $in: ready.map((row) => row._id) }, status: 'queued' },
@@ -446,6 +460,9 @@ async function holdLease(delivery) {
 }
 
 async function recipientOptedOut(delivery) {
+  const address = String(delivery.recipient || '').trim().toLowerCase();
+  const marketing = MARKETING_SOURCES.includes(delivery.source) || NURTURE_SOURCES.includes(delivery.source);
+  if (address && marketing && await isSuppressed(address)) return true;
   if (delivery.inquiry_id) {
     return Boolean(await emailOutboxDeps.EnterpriseInquiry.exists({ _id: delivery.inquiry_id, email_opted_out: true }));
   }
@@ -464,7 +481,25 @@ async function recipientOptedOut(delivery) {
   }, emailOutboxDeps);
 }
 
+async function campaignReleasePaused(delivery) {
+  if (delivery.source !== 'campaign') return false;
+  const key = String(delivery.idempotency_key || '').split(':')[1] || '';
+  if (!key) return false;
+  const { default: CampaignRelease } = await import('../models/CampaignRelease.js');
+  const release = await CampaignRelease.findOne({ key }).select('status paused').lean();
+  return !release || release.status !== 'live' || release.paused === true;
+}
+
 export async function deliverOutboxEmail(delivery) {
+  if (await campaignReleasePaused(delivery)) {
+    const saved = await applyOutcome(delivery, {
+      status: 'queued',
+      next_attempt_at: new Date(Date.now() + 15 * 60 * 1000),
+      lease_until: null,
+    }, null);
+    if (saved) logger.info(`Email outbox held a campaign email. The campaign is paused. ${outboxLabel(delivery)}`);
+    return saved ? 'retry' : 'lost';
+  }
   if (await recipientOptedOut(delivery)) {
     const saved = await applyOutcome(delivery, { status: 'failed', last_error: 'The recipient unsubscribed.', lease_until: null }, 'failed');
     if (saved) logger.info(`Email outbox did not send this email. The lead unsubscribed. ${outboxLabel(delivery)}`);
@@ -509,6 +544,16 @@ export async function deliverOutboxEmail(delivery) {
   }
   const attempts = Number(delivery.attempt_count || 1);
   const reason = errorText(result, 'Email provider rejected the message');
+  if (/429|rate limit/i.test(reason) && CAMPAIGN_LANE_SOURCES.includes(delivery.source)) {
+    const saved = await applyOutcome(delivery, {
+      status: 'queued',
+      next_attempt_at: new Date(Date.now() + 60 * 1000),
+      last_error: reason,
+      lease_until: null,
+    }, null);
+    if (saved) logger.warn(`Email outbox delayed a campaign email for one minute. ${outboxLabel(delivery)}`);
+    return saved ? 'retry' : 'lost';
+  }
   if (!result?.uncertain && !retryUntilExpired) {
     const saved = await applyOutcome(delivery, { status: 'failed', last_error: reason, lease_until: null }, 'failed');
     if (saved) logger.warn(`Email outbox stopped this email. The provider rejected it. ${outboxLabel(delivery)} Reason: ${reason}.`);

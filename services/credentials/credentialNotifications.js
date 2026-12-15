@@ -210,8 +210,14 @@ export async function notifyProfessionalCredentialApproved({ user, subscription 
         voice: hasFeature(subscription, FEATURES.VOICE_AGENT),
       },
       plans: Object.values(BILLING_PLANS),
+      checkoutHref: user.acquisition?.tier
+        ? absoluteAppUrl(`/checkout?plan=${encodeURIComponent(user.acquisition.tier)}&billing_period=${encodeURIComponent(user.acquisition.billing_period || 'month')}`)
+        : '',
     });
     emailMeta = await safeEmail({ to: user.email, subject: email.subject, html: email.html, text: email.text, replyTo: supportEmail() });
+    import('../campaign/campaignLifecycle.js')
+      .then((mod) => mod.sendProfessionalTrialSequence())
+      .catch(() => {});
   }
   return { email_meta: emailMeta };
 }

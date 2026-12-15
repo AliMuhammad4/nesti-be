@@ -14,6 +14,7 @@ import { assertJwtSecretConfigured } from './utils/jwtSecret.js';
 import { dedupeCredentialDocuments, grandfatherExistingCredentials } from './services/credentials/credentialMigration.js';
 import { resumePendingAdminLeadFollowUps } from './services/admin/adminLeadGuideEmailService.js';
 import { startEmailOutbox } from './jobs/emailOutboxJob.js';
+import { scheduleCampaignJob } from './services/campaign/campaignRunner.js';
 import { prepareBulkNurtureIndexes } from './controllers/nurtureBulkController.js';
 import { releaseProcessSendLocks } from './services/nurture/nurtureSendLog.js';
 import { confirmTwilioTrunk } from './services/proChat/twilioVoiceService.js';
@@ -59,6 +60,7 @@ async function startServer() {
     void prepareBulkNurtureIndexes();
     void releaseProcessSendLocks();
     startEmailOutbox();
+    scheduleCampaignJob();
     scheduleTrialNoticeJob();
     scheduleCalendlyWebhookRetryJob();
     void resumePendingAdminLeadFollowUps().catch((error) => {

@@ -260,6 +260,7 @@ export function renderCredentialsApprovedEmail({
   plans = [],
   role = '',
   templates = null,
+  checkoutHref = '',
 } = {}) {
   const base = appBaseUrl();
   const copy = roleCopy(role);
@@ -389,9 +390,10 @@ export function renderCredentialsApprovedEmail({
       ? 'Your plan has an unpaid invoice: pay it to unlock your workspace tools.'
       : 'Your free trial was already used: choose a plan to unlock your workspace tools.'}`
     : `Your license and credentials have been approved, and your ${copy.label} workspace is unlocked. ${copy.intro} ${trialSentence}`;
+  const savedCheckout = String(checkoutHref || '').startsWith('http') ? checkoutHref : '';
   const cta = lapsed
-    ? (paymentDue ? { href: subscriptionHref, label: 'Pay your invoice' } : { href: `${base}/checkout`, label: 'Choose a plan' })
-    : { href: `${base}/dashboard`, label: 'Open your dashboard' };
+    ? (paymentDue ? { href: subscriptionHref, label: 'Pay your invoice' } : { href: savedCheckout || `${base}/checkout`, label: 'Choose a plan' })
+    : { href: savedCheckout || `${base}/dashboard`, label: savedCheckout ? 'Continue to your plan' : 'Open your dashboard' };
   const innerHtml = `${greeting(firstName)}
     <p style="${P}">${escapeHtml(intro)}</p>
     ${detailsPanel('Your subscription', detailRows)}

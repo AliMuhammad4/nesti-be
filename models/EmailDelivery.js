@@ -31,6 +31,7 @@ emailDeliverySchema.index({ status: 1, next_attempt_at: 1 });
 emailDeliverySchema.index({ status: 1, lease_until: 1 });
 emailDeliverySchema.index({ status: 1, createdAt: 1 });
 emailDeliverySchema.index({ claim_token: 1 });
+emailDeliverySchema.index({ recipient: 1, createdAt: -1 });
 emailDeliverySchema.index({ settled_at: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 
 export default mongoose.model('EmailDelivery', emailDeliverySchema);

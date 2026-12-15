@@ -1,5 +1,4 @@
 import User from '../../models/User.js';
-import { sendWelcomeEmail } from '../email/userLifecycleEmails.js';
 import PendingSignup from '../../models/PendingSignup.js';
 import { USER_ROLE, isSignupRole } from '../../constants/roles.js';
 import {
@@ -34,7 +33,7 @@ async function googleSignupSuccessResponse(user) {
   };
 }
 
-export const googleSignupService = async ({ token, token_type, role, phone, invite_token }) => {
+export const googleSignupService = async ({ token, token_type, role, phone, invite_token, ...payload }) => {
   if (!isSignupRole(role)) {
     return { status: 400, body: { success: false, code: 'ROLE_INVALID', message: 'Please select a valid account type' } };
   }
@@ -99,6 +98,7 @@ export const googleSignupService = async ({ token, token_type, role, phone, invi
       is_verified: true,
       auth_provider: 'google',
       google_id: googleProfile.google_id,
+      acquisition: (await import('./signupService.js')).acquisitionFromPayload({ ...payload, email: googleProfile.email }) || undefined,
       ...(role === USER_ROLE.CLIENT ? newClientTrialFields() : {}),
     });
   } catch (error) {
@@ -123,11 +123,14 @@ export const googleSignupService = async ({ token, token_type, role, phone, invi
   }
 
   // Sent in the background; a failed send never blocks sign-up or verification.
-  void sendWelcomeEmail(user);
+  const { sendFreeOnboarding } = await import('../campaign/campaignLifecycle.js');
+  void sendFreeOnboarding(user);
 
   // Google has proven the inbox is theirs, so an unfinished email signup for it (possibly
   // started by someone else) is dropped instead of blocking them.
   await PendingSignup.deleteOne({ email: user.email });
+  const { stopJourneys } = await import('../campaign/campaignJourney.js');
+  await stopJourneys(user.email, { paid: false });
   await bootstrapProfessionalProfile(user);
   finalizeInviteForUser({
     invite_token,
@@ -189,7 +192,8 @@ export const googleLoginService = async ({ token, token_type, invite_token }) =>
   if (googleProfile.google_id && !user.google_id) {
     user.google_id = googleProfile.google_id;
   }
-  if (user.isModified('is_verified') || user.isModified('google_id')) {
+  user.last_login_at = new Date();
+  if (user.isModified()) {
     await user.save();
   }
 

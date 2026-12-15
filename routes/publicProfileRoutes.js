@@ -151,4 +151,66 @@ router.post('/professionals/:slug/feedback', validateBody(submitPublicFeedbackSc
 router.post('/professionals/:slug/analytics', optionalAuth, trackProfileView);
 router.post('/slug/check', optionalAuth, checkSlugAvailability);
 
+router.get('/email/click', async (req, res) => {
+  const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
+  const { recordCampaignEvent } = await import('../services/campaign/campaignLedger.js');
+  const EmailCampaignEnrollment = (await import('../models/EmailCampaignEnrollment.js')).default;
+  const data = readCampaignToken(req.query.token);
+  if (!data?.path || !String(data.path).startsWith('/')) return res.status(400).json({ success: false, message: 'That link is not valid' });
+  await recordCampaignEvent({
+    campaign_id: data.campaign_id,
+    step_id: data.step_id,
+    variant: data.variant,
+    email: data.email,
+    kind: 'clicked',
+  }).catch(() => {});
+  const hot = /checkout|pricing|billing|demo/.test(String(data.path || ''));
+  if (hot && data.email) {
+    const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
+    await EnterpriseInquiry.updateMany({ email: String(data.email).toLowerCase() }, { $set: {
+      campaign_sales_ready: true,
+      campaign_id: data.campaign_id || '',
+      campaign_step: data.step_id || '',
+      campaign_variant: data.variant || '',
+    } }).catch(() => {});
+  }
+  if (data.email && data.campaign_id) {
+    await EmailCampaignEnrollment.updateOne(
+      { campaign_key: data.campaign_id, email: String(data.email).toLowerCase() },
+      { $set: { clicked: true } },
+    ).catch(() => {});
+  }
+  const target = new URL(data.path, 'http://nesti.local');
+  if (data.campaign_id) target.searchParams.set('campaign_id', data.campaign_id);
+  if (data.step_id) target.searchParams.set('step_id', data.step_id);
+  if (data.variant) target.searchParams.set('variant', data.variant);
+  if (req.query.token) target.searchParams.set('ct', String(req.query.token));
+  const { absoluteAppUrl } = await import('../services/email/publicAppOrigin.js');
+  return res.redirect(absoluteAppUrl(`${target.pathname}${target.search}`));
+});
+
+router.get('/email/unsubscribe', async (req, res) => {
+  const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
+  const { optOutMarketingEmail, recordCampaignEvent } = await import('../services/campaign/campaignLedger.js');
+  if (req.accepts(['json', 'html']) === 'html') {
+    const { absoluteAppUrl } = await import('../services/email/publicAppOrigin.js');
+    const page = absoluteAppUrl(`/unsubscribe?token=${encodeURIComponent(String(req.query.token || ''))}`);
+    if (page) return res.redirect(page);
+  }
+  const data = readCampaignToken(req.query.token);
+  if (!data?.email || data.kind !== 'unsub') return res.status(404).json({ success: false, message: 'That unsubscribe link is not valid' });
+  await optOutMarketingEmail(data.email, 'campaign');
+  await recordCampaignEvent({ email: data.email, kind: 'unsubscribed', campaign_id: data.campaign_id || '' }).catch(() => {});
+  res.json({ success: true, message: 'You will not receive more marketing emails from Nesti.' });
+});
+
+router.get('/email/contact', async (req, res) => {
+  const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
+  const ProspectContact = (await import('../models/ProspectContact.js')).default;
+  const data = readCampaignToken(req.query.token);
+  if (!data?.email) return res.json({ success: true, data: null });
+  const contact = await ProspectContact.findOne({ email: String(data.email).toLowerCase() }).select('first_name email').lean();
+  return res.json({ success: true, data: { email: String(data.email).toLowerCase(), first_name: contact?.first_name || '' } });
+});
+
 export default router;

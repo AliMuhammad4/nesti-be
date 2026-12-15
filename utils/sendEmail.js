@@ -60,6 +60,19 @@ function isTransientEmailError(error) {
   );
 }
 
+const recentSends = [];
+
+async function waitForSendSlot() {
+  const max = asInt(process.env.RESEND_MAX_PER_SECOND, 8, { min: 1, max: 50 });
+  while (recentSends.length && Date.now() - recentSends[0] >= 1000) recentSends.shift();
+  if (recentSends.length >= max) {
+    await sleep(Math.max(50, 1000 - (Date.now() - recentSends[0])));
+    return waitForSendSlot();
+  }
+  recentSends.push(Date.now());
+  return true;
+}
+
 const sendEmail = async (options) => {
   const idempotencyKey = String(options?.idempotencyKey || '').trim();
   try {
@@ -85,6 +98,7 @@ const sendEmail = async (options) => {
     // The sending inbox is not monitored: replies go to support unless the caller sets a
     // Reply-To, or passes null/false to send none.
     const replyTo = options.replyTo === undefined ? supportEmail() : options.replyTo;
+    await waitForSendSlot();
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {

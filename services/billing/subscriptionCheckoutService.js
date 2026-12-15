@@ -1,6 +1,6 @@
 import Subscription from '../../models/Subscription.js';
 import { getPlan } from './plans.js';
-import { chargeForPlan, recurringPriceData } from './planPrices.js';
+import { chargeForPlanWithPromotion, recurringPriceData } from './planPrices.js';
 import { getStripeClient } from './stripeClient.js';
 import { ensureStripeCustomerForUser } from './subscriptionCustomerService.js';
 import { expireTrialIfNeeded } from './subscriptionLocalService.js';
@@ -74,7 +74,7 @@ export async function createCheckoutSessionForUser(user, planKey, billingPeriod)
   if (!plan) {
     return { ok: false, code: 400, message: 'Invalid subscription plan.' };
   }
-  const charge = chargeForPlan(plan, billingPeriod);
+  const charge = await chargeForPlanWithPromotion(plan, billingPeriod);
 
   const subscription = await getFreshSubscriptionForUser(user);
   await ensureStripeCustomerForUser(user, subscription, { planKey: plan.plan_key });
@@ -91,6 +91,18 @@ export async function createCheckoutSessionForUser(user, planKey, billingPeriod)
     billing_period: charge.billingPeriod,
     amount: String(charge.amount),
     subscription_type: 'professional',
+    campaign_id: String(user.acquisition?.campaign_id || ''),
+    step_id: String(user.acquisition?.step_id || ''),
+    variant: String(user.acquisition?.variant || ''),
+  };
+  const remember = async (session) => {
+    const { openCheckoutIntent } = await import('../campaign/campaignJourney.js');
+    await openCheckoutIntent(user, {
+      planKey: plan.plan_key,
+      billingPeriod: charge.billingPeriod,
+      audience: 'professional',
+    }).catch(() => {});
+    return { ok: true, session };
   };
   const stripe = getStripeClient();
   const reusableSession = await expireLeftoverOpenCheckoutSessions(stripe, customerId, {
@@ -100,7 +112,7 @@ export async function createCheckoutSessionForUser(user, planKey, billingPeriod)
     billingPeriod: charge.billingPeriod,
   });
   if (reusableSession?.url) {
-    return { ok: true, session: reusableSession };
+    return remember(reusableSession);
   }
 
   const purchaseEligibility = await assertUserCanPurchasePlan(user, freshSubscription);
@@ -114,7 +126,7 @@ export async function createCheckoutSessionForUser(user, planKey, billingPeriod)
   };
   const openedWhileCancelling = await expireLeftoverOpenCheckoutSessions(stripe, customerId, checkoutOptions);
   if (openedWhileCancelling?.url) {
-    return { ok: true, session: openedWhileCancelling };
+    return remember(openedWhileCancelling);
   }
 
   const session = await stripe.checkout.sessions.create({
@@ -148,5 +160,5 @@ export async function createCheckoutSessionForUser(user, planKey, billingPeriod)
     }),
   });
   const deduped = await deduplicateNewCheckoutSession(stripe, customerId, session, checkoutOptions);
-  return { ok: true, session: deduped };
+  return remember(deduped);
 }

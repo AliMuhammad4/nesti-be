@@ -182,6 +182,12 @@ async function processStripeEvent(event) {
       break;
     case 'invoice.paid':
       result = await updateInvoicePaymentState(event.data.object, 'paid', event.id, event.created);
+      try {
+        const { recordPaidInvoice } = await import('../services/campaign/campaignJourney.js');
+        await recordPaidInvoice(event.data.object);
+      } catch (error) {
+        logger.warn('Campaign payment record skipped', { error: error?.message });
+      }
       break;
     case 'invoice.payment_failed':
       result = await updateInvoicePaymentState(event.data.object, 'failed', event.id, event.created);

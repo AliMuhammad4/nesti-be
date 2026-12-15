@@ -13,7 +13,7 @@ import {
   expireLeftoverOpenCheckoutSessions,
 } from '../billing/subscriptionShared.js';
 import { getOpenPayableInvoiceForCustomer } from '../billing/subscriptionInvoiceService.js';
-import { chargeForPlan, createRecurringPrice, normalizeBillingPeriod, recurringPriceData } from '../billing/planPrices.js';
+import { chargeForPlanWithPromotion, createRecurringPrice, normalizeBillingPeriod, recurringPriceData } from '../billing/planPrices.js';
 import {
   BLOCKING_CLIENT_CHECKOUT_STATUSES,
   CLEANABLE_CLIENT_STRIPE_STATUSES,
@@ -113,7 +113,7 @@ async function getOrCreateClientSubscriptionSchedule(stripe, stripeSubscription,
 }
 
 async function priceForClientPlan(stripe, plan, billingPeriod) {
-  const charge = chargeForPlan(plan, billingPeriod);
+  const charge = await chargeForPlanWithPromotion(plan, billingPeriod);
   const price = await createRecurringPrice(stripe, {
     name: `Nesti ${plan.name}`,
     amount: charge.amount,
@@ -183,7 +183,7 @@ export async function createClientCheckoutSession(userId, tier, billingPeriod) {
   const existingSubscription = await ClientSubscription.findOne({ user_id: userId });
 
   const stripe = getStripeClient();
-  const charge = chargeForPlan(plan, period);
+  const charge = await chargeForPlanWithPromotion(plan, period);
 
   let customerId = existingSubscription?.stripe_customer_id;
 
@@ -200,7 +200,12 @@ export async function createClientCheckoutSession(userId, tier, billingPeriod) {
   }
 
   const frontendOrigin = getClientFrontendOrigin();
-  const metadata = buildClientCheckoutMetadata(userId, plan, charge);
+  const metadata = {
+    ...buildClientCheckoutMetadata(userId, plan, charge),
+    campaign_id: user.acquisition?.campaign_id || '',
+    step_id: user.acquisition?.step_id || '',
+    variant: user.acquisition?.variant || '',
+  };
   const checkoutOptions = {
     userId: String(userId),
     subscriptionType: 'client',
@@ -262,6 +267,13 @@ export async function createClientCheckoutSession(userId, tier, billingPeriod) {
   });
 
   const deduped = await deduplicateNewCheckoutSession(stripe, customerId, session, checkoutOptions);
+  const { openCheckoutIntent } = await import('../campaign/campaignJourney.js');
+  await openCheckoutIntent({
+    user,
+    planKey: plan.tier,
+    billingPeriod: charge.billingPeriod,
+    audience: 'client',
+  });
   return {
     sessionId: deduped.id,
     sessionUrl: deduped.url,

@@ -189,7 +189,7 @@ router.get('/email/click', async (req, res) => {
   return res.redirect(absoluteAppUrl(`${target.pathname}${target.search}`));
 });
 
-router.get('/email/unsubscribe', async (req, res) => {
+async function handleEmailUnsubscribe(req, res) {
   const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
   const { optOutMarketingEmail, recordCampaignEvent } = await import('../services/campaign/campaignLedger.js');
   if (req.accepts(['json', 'html']) === 'html') {
@@ -200,9 +200,17 @@ router.get('/email/unsubscribe', async (req, res) => {
   const data = readCampaignToken(req.query.token);
   if (!data?.email || data.kind !== 'unsub') return res.status(404).json({ success: false, message: 'That unsubscribe link is not valid' });
   await optOutMarketingEmail(data.email, 'campaign');
-  await recordCampaignEvent({ email: data.email, kind: 'unsubscribed', campaign_id: data.campaign_id || '' }).catch(() => {});
+  const EmailCampaignEnrollment = (await import('../models/EmailCampaignEnrollment.js')).default;
+  const keys = await EmailCampaignEnrollment.distinct('campaign_key', { email: String(data.email).toLowerCase() }).catch(() => []);
+  for (const campaignId of keys.length ? keys : [data.campaign_id || '']) {
+    await recordCampaignEvent({ email: data.email, kind: 'unsubscribed', campaign_id: campaignId || '' }).catch(() => {});
+  }
   res.json({ success: true, message: 'You will not receive more marketing emails from Nesti.' });
-});
+}
+
+router.get('/email/unsubscribe', handleEmailUnsubscribe);
+
+router.post('/email/unsubscribe', handleEmailUnsubscribe);
 
 router.get('/email/contact', async (req, res) => {
   const { readCampaignToken } = await import('../services/campaign/campaignCore.js');

@@ -7,7 +7,7 @@ const campaignEventSchema = new mongoose.Schema({
   email: { type: String, default: '', lowercase: true },
   kind: {
     type: String,
-    enum: ['queued', 'sent', 'failed', 'delivered', 'opened', 'clicked', 'unsubscribed', 'bounced', 'complained'],
+    enum: ['queued', 'sent', 'failed', 'delivered', 'opened', 'clicked', 'unsubscribed', 'bounced', 'complained', 'stopped', 'restarted'],
     required: true,
   },
   message_id: { type: String, default: '' },

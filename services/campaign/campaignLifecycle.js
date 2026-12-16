@@ -12,6 +12,7 @@ import ProfessionalProfile from '../../models/ProfessionalProfile.js';
 import SubscriptionPayment from '../../models/SubscriptionPayment.js';
 import LeadMatch from '../../models/LeadMatch.js';
 import ConnectionRequest from '../../models/ConnectionRequest.js';
+import ClientProfile from '../../models/ClientProfile.js';
 import ChatConversation from '../../models/ChatConversation.js';
 import ProfessionalCall from '../../models/ProfessionalCall.js';
 import WorkspaceAppointment from '../../models/WorkspaceAppointment.js';
@@ -76,7 +77,7 @@ function safeName(value) {
 }
 
 async function liveCampaigns() {
-  const rows = await CampaignRelease.find({ status: 'live' }).select('key paused').lean();
+  const rows = await CampaignRelease.find({ status: 'live', ended: { $ne: true } }).select('key paused').lean();
   return new Map(rows.map((row) => [row.key, row]));
 }
 
@@ -93,12 +94,19 @@ async function enrollOne({ email, role, firstName, userId, region, inquiryId }, 
     const patch = {};
     if (!existing.first_name && storedName) patch.first_name = storedName;
     if (!existing.inquiry_id && inquiryId) patch.inquiry_id = inquiryId;
-    if (!existing.user_id && userId) patch.user_id = userId;
+    if (!existing.user_id && userId) {
+      patch.user_id = userId;
+      if (existing.stopped_by_admin) {
+        patch.status = 'stopped';
+        patch.stopped_by_admin = false;
+      }
+    }
     if (Object.keys(patch).length) await existing.updateOne({ $set: patch });
     return false;
   }
   if (await isSuppressed(address)) return false;
   if (await isPaidEmail(address)) return false;
+  if (!userId && await User.exists({ email: address })) return false;
   try {
     await EmailCampaignEnrollment.create({
       campaign_key: campaign.key,
@@ -536,7 +544,6 @@ export async function recordPeerRequest(fromUserId, toUserId) {
 
 async function profileStillOpen(user) {
   if (user.role === 'client') {
-    const ClientProfile = (await import('../../models/ClientProfile.js')).default;
     const profile = await ClientProfile.findOne({ user_id: user._id }).lean();
     return getClientProfileCompleteness(profile || {}).percentage < 100;
   }

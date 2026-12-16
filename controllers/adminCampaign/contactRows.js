@@ -1,0 +1,101 @@
+import { CAMPAIGNS, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
+import ProspectContact from '../../models/ProspectContact.js';
+import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
+import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
+import { normalEmail, releaseRows, releaseMap, releaseState } from './helpers.js';
+
+export const GLOBAL_CONTACT_STATUSES = ['new', 'active', 'paused', 'completed', 'stopped'];
+
+export const ROLE_CAMPAIGN_KEY = Object.fromEntries(CAMPAIGNS.map((c) => [c.role, c.key]));
+
+export async function globalContactRows() {
+  const [prospects, enrollments, releases] = await Promise.all([
+    ProspectContact.find({}).sort({ createdAt: -1 }).lean(),
+    EmailCampaignEnrollment.find({ journey: 'acquisition' }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
+    releaseRows(),
+  ]);
+  const enrolled = new Map(enrollments.map((row) => [`${row.campaign_key}|${row.email}`, row]));
+  const releaseByKey = releaseMap(releases);
+  const now = Date.now();
+  return prospects.map((row) => {
+    const email = normalEmail(row.email);
+    const campaignKey = ROLE_CAMPAIGN_KEY[row.role] || '';
+    const campaign = CAMPAIGNS.find((item) => item.key === campaignKey) || null;
+    const enrollment = campaignKey ? enrolled.get(`${campaignKey}|${email}`) : null;
+    const release = releaseByKey.get(campaignKey);
+    const consented = Boolean(row.consent_basis) && consentIsCurrent(row, now);
+    const steps = campaign ? stepsFor(campaign) : [];
+    const step = enrollment ? steps[enrollment.step_index] : null;
+    return {
+      email,
+      name: [row.first_name, row.last_name].filter(Boolean).join(' '),
+      phone: row.phone || '',
+      role: row.role || '',
+      campaign_key: campaignKey,
+      campaign_status: releaseState(release),
+      status: enrollment ? enrollment.status : 'new',
+      held: Boolean(enrollment?.held),
+      enrolled: Boolean(enrollment),
+      consented,
+      consent_basis: row.consent_basis || '',
+      step_day: step ? step.day + 1 : null,
+      step_number: enrollment && step ? enrollment.step_index + 1 : null,
+      steps_total: steps.length,
+      added_at: row.createdAt,
+      joined_at: enrollment?.createdAt || null,
+    };
+  });
+}
+
+const CAMPAIGN_CONTACT_ROLE = Object.fromEntries(CAMPAIGNS.map((c) => [c.key, c.role]));
+
+export async function enrolledOnlyRows(prospectRows) {
+  const seen = new Set(prospectRows.map((row) => `${row.campaign_key}|${row.email}`));
+  const [enrollments, releases] = await Promise.all([
+    EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
+    releaseRows(),
+  ]);
+  const releaseByKey = releaseMap(releases);
+  const extra = enrollments.filter((row) => CAMPAIGN_CONTACT_ROLE[row.campaign_key] && !seen.has(`${row.campaign_key}|${normalEmail(row.email)}`));
+  const emails = [...new Set(extra.map((row) => normalEmail(row.email)))];
+  const [prospects, inquiries] = emails.length ? await Promise.all([
+    ProspectContact.find({ email: { $in: emails } }).select('email first_name last_name phone').lean(),
+    EnterpriseInquiry.find({ email: { $in: emails } }).select('email full_name phone').lean(),
+  ]) : [[], []];
+  const prospectBy = new Map(prospects.map((row) => [String(row.email || '').toLowerCase(), row]));
+  const inquiryBy = new Map(inquiries.map((row) => [String(row.email || '').toLowerCase(), row]));
+  return extra.map((row) => {
+    const email = normalEmail(row.email);
+    const campaign = CAMPAIGNS.find((item) => item.key === row.campaign_key) || null;
+    const release = releaseByKey.get(row.campaign_key);
+    const prospect = prospectBy.get(email);
+    const inquiry = inquiryBy.get(email);
+    const steps = campaign ? stepsFor(campaign) : [];
+    const step = steps[row.step_index];
+    return {
+      email,
+      name: (prospect ? [prospect.first_name, prospect.last_name].filter(Boolean).join(' ') : '') || inquiry?.full_name || row.first_name || '',
+      phone: prospect?.phone || inquiry?.phone || '',
+      role: CAMPAIGN_CONTACT_ROLE[row.campaign_key],
+      campaign_key: row.campaign_key,
+      campaign_status: releaseState(release),
+      status: row.status,
+      held: Boolean(row.held),
+      enrolled: true,
+      consented: true,
+      consent_basis: '',
+      step_day: step ? step.day + 1 : null,
+      step_number: step ? row.step_index + 1 : null,
+      steps_total: steps.length,
+      added_at: row.createdAt,
+      joined_at: row.createdAt,
+    };
+  });
+}
+
+export function newContactCounts(rows) {
+  const counts = { realtors: 0, mortgage_brokers: 0, lawyers: 0, clients: 0 };
+  for (const row of rows) if (!row.enrolled && row.consented && row.campaign_key) counts[row.campaign_key] += 1;
+  return counts;
+}

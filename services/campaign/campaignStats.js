@@ -178,6 +178,7 @@ export async function campaignStats(keys, { historyLimit = 0, days = 30, now = n
         failed: rows.filter((send) => send.status === 'failed' || send.status === 'bounced').length,
         queued: rows.filter((send) => send.status === 'queued').length,
         opened: rows.filter((send) => send.opened_at).length,
+        delivered: rows.filter((send) => send.delivered_at).length,
         clicks: rows.reduce((sum, send) => sum + (send.clicks || 0), 0),
         clickers: clickers.size,
         click_rate: rate(clickers.size, sentRows.length),

@@ -10,10 +10,11 @@ import { campaignByKey, nextStepDelayMs, stepsFor } from './campaignCatalog.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import { dailyCapForRates, nextWeekdayWindow, zoneForRegion } from './campaignSchedule.js';
-import { publishedContent, renderCampaignEmail } from './campaignMail.js';
+import { activeAnnualPercent, publishedContent, renderCampaignEmail } from './campaignMail.js';
 import { greetingName } from './contactName.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
+import { runCampaignLifecycle } from './campaignLifecycle.js';
 
 const DAILY_CAP = Number(process.env.CAMPAIGN_DAILY_CAP || 50);
 const FREQUENCY_PER_DAY = 2;
@@ -86,7 +87,7 @@ async function salesBlock(row, now) {
 }
 
 export async function sendDueCampaignBatch(now = new Date()) {
-  const releases = await CampaignRelease.find({ status: 'live', paused: { $ne: true } }).select('key').lean();
+  const releases = await CampaignRelease.find({ status: 'live', paused: { $ne: true }, ended: { $ne: true } }).select('key').lean();
   const usage = new Map();
   for (const release of releases) {
     if (!campaignByKey(release.key)) continue;
@@ -111,6 +112,11 @@ export async function sendDueCampaignBatch(now = new Date()) {
       continue;
     }
     if (await isSuppressed(row.email)) {
+      row.status = 'stopped';
+      await row.save();
+      continue;
+    }
+    if (!row.user_id && await User.exists({ email: row.email })) {
       row.status = 'stopped';
       await row.save();
       continue;
@@ -173,7 +179,7 @@ export async function sendDueCampaignBatch(now = new Date()) {
     }
     const person = { ...row.toObject(), first_name: await currentFirstName(row) };
     const content = await publishedContent(campaign, step, row.variant);
-    const rendered = renderCampaignEmail(campaign, step, person, row.variant, { content });
+    const rendered = renderCampaignEmail(campaign, step, person, row.variant, { content, annualPercent: await activeAnnualPercent() });
     let result = null;
     try {
       result = await enqueueEmail({
@@ -244,7 +250,6 @@ export function scheduleCampaignJob() {
       const now = new Date();
       await sendDueCampaignBatch(now);
       if (now.getUTCMinutes() % 10 !== 0) return;
-      const { runCampaignLifecycle } = await import('./campaignLifecycle.js');
       await runCampaignLifecycle(now);
       if (now.getUTCMinutes() === 0) {
         await mongoose.connection.collection('job_locks').deleteMany({

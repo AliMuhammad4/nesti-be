@@ -5,6 +5,7 @@ import { clickUrl, unsubscribeUrlFor } from './campaignCore.js';
 import { campaignLabel, campaignPreheader, defaultCampaignContent } from './campaignCopy.js';
 import { greetingName } from './contactName.js';
 import CampaignTemplate from '../../models/CampaignTemplate.js';
+import CampaignPromotion from '../../models/CampaignPromotion.js';
 
 const KICKERS = {
   agent: 'Nesti for realtors',
@@ -128,6 +129,17 @@ function bodyHtml(body, label, numbered) {
   return parts.join('');
 }
 
+export async function activeAnnualPercent() {
+  if (CampaignPromotion.db?.readyState !== 1) return 20;
+  const row = await CampaignPromotion.findOne({ key: 'annual', active: true }).lean();
+  const percent = Number(row?.annual_percent_off);
+  if (!row || !Number.isFinite(percent) || percent === 20) return 20;
+  const now = Date.now();
+  if (row.starts_at && new Date(row.starts_at).getTime() > now) return 20;
+  if (row.ends_at && new Date(row.ends_at).getTime() < now) return 20;
+  return percent;
+}
+
 function planCards(campaign, percent = 20) {
   const plans = campaign.audience === 'client' ? Object.values(CLIENT_PLANS) : Object.values(BILLING_PLANS);
   const width = Math.floor(100 / Math.max(plans.length, 1));
@@ -144,7 +156,7 @@ function planCards(campaign, percent = 20) {
           <div style="font-size:15px;font-weight:700;color:${C.ink};">${escapeHtml(plan.name)}</div>
           <div style="margin-top:8px;font-size:22px;font-weight:700;color:${C.forest};line-height:1.1;">${plan.display_amount || money(plan.amount)}</div>
           <div style="margin-top:2px;font-size:11px;color:${C.muted};">USD per month</div>
-          <div style="margin-top:8px;font-size:12px;color:${C.body};"><strong>${plan.annual_display_amount || money(plan.annual_amount)}</strong> USD billed yearly</div>
+          <div style="margin-top:8px;font-size:12px;color:${C.body};"><strong>${percent === 20 || !Number.isFinite(Number(plan.amount)) ? plan.annual_display_amount || money(plan.annual_amount) : money(Math.round(Number(plan.amount) * 12 * (100 - percent) / 100))}</strong> USD billed yearly</div>
           ${features ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px;border-top:1px solid ${C.border};padding-top:6px;">${features}</table>` : ''}
         </td></tr>
       </table>

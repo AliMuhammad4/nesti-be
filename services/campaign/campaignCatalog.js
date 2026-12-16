@@ -1,5 +1,3 @@
-import { BILLING_PLANS } from '../billing/plans.js';
-import { MATCHING_ALLOWANCES } from '../billing/entitlements.js';
 import { defaultCampaignContent } from './campaignCopy.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -25,13 +23,6 @@ export const CAMPAIGNS = [
   { key: 'clients', role: 'client', audience: 'client', recommended: 'plus', page: '/clients' },
 ];
 
-const ROLE_LINE = {
-  agent: 'You are competing for the next client every day.',
-  mortgage_broker: 'Borrowers compare you in minutes.',
-  lawyer: 'Clients need a lawyer they can find and trust.',
-  client: 'The right professional is closer than a cold search.',
-};
-
 export function campaignByKey(key) {
   return CAMPAIGNS.find((row) => row.key === key) || null;
 }
@@ -54,8 +45,3 @@ export function nextStepDelayMs(fromIndex, toIndex) {
 export function reducedIndexes() {
   return STEPS.map((step, index) => ({ id: step.id, index })).filter((row) => ['d7', 'd15', 'd21'].includes(row.id)).map((row) => row.index);
 }
-
-export const SUBJECT_VARIANTS = {
-  a: 'The industry has changed. Have you?',
-  b: 'Your next client starts with Nesti.',
-};

@@ -3,6 +3,7 @@ import CampaignEvent from '../../models/CampaignEvent.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import NewsletterSubscriber from '../../models/NewsletterSubscriber.js';
 import LeadProfile from '../../models/LeadProfile.js';
+import { stopJourneys } from './campaignJourney.js';
 
 export async function isSuppressed(email) {
   const address = String(email || '').trim().toLowerCase();
@@ -53,7 +54,6 @@ export async function optOutMarketingEmail(email, source = 'campaign') {
   if (!address) return false;
   await suppressEmail(address, 'unsubscribe', source);
   await EnterpriseInquiry.updateMany({ email: address }, { $set: { email_opted_out: true } });
-  const { stopJourneys } = await import('./campaignJourney.js');
   await stopJourneys(address, { paid: true });
   return true;
 }

@@ -14,6 +14,8 @@ const emailCampaignEnrollmentSchema = new mongoose.Schema({
   journey: { type: String, default: 'acquisition' },
   clicked: { type: Boolean, default: false },
   next_send_at: { type: Date, default: null, index: true },
+  held: { type: Boolean, default: false },
+  stopped_by_admin: { type: Boolean, default: false },
 }, { timestamps: true });
 
 emailCampaignEnrollmentSchema.index({ campaign_key: 1, email: 1 }, { unique: true });

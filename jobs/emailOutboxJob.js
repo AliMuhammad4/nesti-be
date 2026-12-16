@@ -9,9 +9,12 @@ import LeadProfile from '../models/LeadProfile.js';
 import BulkNurtureJob from '../models/BulkNurtureJob.js';
 import NewsletterSubscriber from '../models/NewsletterSubscriber.js';
 import ProfessionalSupportRequest from '../models/ProfessionalSupportRequest.js';
+import CampaignRelease from '../models/CampaignRelease.js';
+import EmailCampaignEnrollment from '../models/EmailCampaignEnrollment.js';
 import sendEmail from '../utils/sendEmail.js';
 import logger from '../utils/logger.js';
-import { CAMPAIGN_LANE_SOURCES, MARKETING_SOURCES } from '../services/campaign/campaignCore.js';
+import { CAMPAIGN_LANE_SOURCES, MARKETING_SOURCES, unsubscribeToken } from '../services/campaign/campaignCore.js';
+import { absoluteAppUrl } from '../services/email/publicAppOrigin.js';
 import { isSuppressed } from '../services/campaign/campaignLedger.js';
 import { isNurtureSuppressed, salesLeadUnsubscribeUrl } from '../services/nurture/nurtureUnsubscribe.js';
 import { auditCollapsedNurtureKeys } from '../services/nurture/nurtureSendLog.js';
@@ -34,6 +37,10 @@ const RESET_SOURCE = 'auth_reset';
 const RESET_LIFE_MS = 10 * 60 * 1000;
 
 function listUnsubscribe(delivery) {
+  if (delivery?.source === 'campaign' && delivery.recipient) {
+    const url = absoluteAppUrl(`/api/public/email/unsubscribe?token=${encodeURIComponent(unsubscribeToken(delivery.recipient))}`);
+    return url ? { 'List-Unsubscribe': `<${url}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } : undefined;
+  }
   if (!delivery?.inquiry_id || !SALES_LEAD_SOURCES.includes(delivery.source)) return undefined;
   const url = salesLeadUnsubscribeUrl(delivery.inquiry_id);
   return url ? { 'List-Unsubscribe': `<${url}>` } : undefined;
@@ -485,9 +492,17 @@ async function campaignReleasePaused(delivery) {
   if (delivery.source !== 'campaign') return false;
   const key = String(delivery.idempotency_key || '').split(':')[1] || '';
   if (!key) return false;
-  const { default: CampaignRelease } = await import('../models/CampaignRelease.js');
   const release = await CampaignRelease.findOne({ key }).select('status paused').lean();
-  return !release || release.status !== 'live' || release.paused === true;
+  if (!release || release.status !== 'live' || release.paused === true || release.ended === true) return true;
+  return false;
+}
+
+async function campaignContactHeld(delivery) {
+  if (delivery.source !== 'campaign') return false;
+  const key = String(delivery.idempotency_key || '').split(':')[1] || '';
+  if (!key || !delivery.recipient) return false;
+  const row = await EmailCampaignEnrollment.findOne({ campaign_key: key, email: String(delivery.recipient).trim().toLowerCase() }).select('status').lean();
+  return Boolean(row && ['paused', 'stopped'].includes(row.status));
 }
 
 export async function deliverOutboxEmail(delivery) {
@@ -498,6 +513,11 @@ export async function deliverOutboxEmail(delivery) {
       lease_until: null,
     }, null);
     if (saved) logger.info(`Email outbox held a campaign email. The campaign is paused. ${outboxLabel(delivery)}`);
+    return saved ? 'retry' : 'lost';
+  }
+  if (await campaignContactHeld(delivery)) {
+    const saved = await applyOutcome(delivery, { status: 'queued', next_attempt_at: new Date(Date.now() + 15 * 60 * 1000), lease_until: null }, null);
+    if (saved) logger.info(`Email outbox held a campaign email. The contact is paused or stopped. ${outboxLabel(delivery)}`);
     return saved ? 'retry' : 'lost';
   }
   if (await recipientOptedOut(delivery)) {

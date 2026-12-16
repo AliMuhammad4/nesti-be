@@ -360,6 +360,22 @@ const AGENT_FRESH_START_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const AGENT_BRICKLINE_TEMPLATE_ID = 'agent-brickline';
+const AGENT_BRICKLINE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'role-details',
+  'services',
+  'about',
+  'expertise',
+  'guidance',
+  'mortgage-calculator',
+  'credentials',
+  'faq',
+  'testimonials',
+  'cta',
+  'footer',
+]);
 const AGENT_ASHFORD_TEMPLATE_ID = 'agent-ashford';
 const AGENT_ASHFORD_BLOCK_TYPES = Object.freeze([
   'hero',
@@ -396,6 +412,19 @@ const BROKER_SOLENNE_BLOCK_TYPES = Object.freeze([
   'guidance',
   'testimonials',
   'credentials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_HARBORLINE_TEMPLATE_ID = 'mortgage_broker-harborline';
+const BROKER_HARBORLINE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'practice-snapshot',
+  'mortgage-programs',
+  'services',
+  'about',
+  'guidance',
+  'testimonials',
   'faq',
   'cta',
   'footer',
@@ -976,6 +1005,12 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     return [...BROKER_SOLENNE_BLOCK_TYPES];
   }
   if (
+    role === PROFESSIONAL_TYPE.MORTGAGE_BROKER
+    && templateId === BROKER_HARBORLINE_TEMPLATE_ID
+  ) {
+    return [...BROKER_HARBORLINE_BLOCK_TYPES];
+  }
+  if (
     role === PROFESSIONAL_TYPE.AGENT
     && templateId === AGENT_REALEST_PRIME_TEMPLATE_ID
   ) {
@@ -1058,6 +1093,12 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === AGENT_FRESH_START_TEMPLATE_ID
   ) {
     return [...AGENT_FRESH_START_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_BRICKLINE_TEMPLATE_ID
+  ) {
+    return [...AGENT_BRICKLINE_BLOCK_TYPES];
   }
   if (
     role === PROFESSIONAL_TYPE.AGENT

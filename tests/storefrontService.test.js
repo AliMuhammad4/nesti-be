@@ -654,6 +654,25 @@ test('storefront block types are constrained by professional role', () => {
   assert.equal(brokerDraft.error, undefined);
 
   assert.deepEqual(
+    allowedStorefrontBlockTypes('agent', 'agent-brickline'),
+    [
+      'hero', 'featured-listings', 'role-details', 'services', 'about', 'expertise',
+      'guidance', 'mortgage-calculator', 'credentials', 'faq',
+      'testimonials', 'cta', 'footer',
+    ],
+  );
+  const bricklineDraft = validateStorefrontDraftForRole({
+    template: { id: 'agent-brickline' },
+    blocks: [
+      { id: 'calculator', type: 'mortgage-calculator', data: { content: {} } },
+      { id: 'advisors', type: 'credentials', data: { content: { items: [] } } },
+      { id: 'journal', type: 'ui-element', data: { content: { items: [] } } },
+      { id: 'faq', type: 'faq', data: { content: { faqs: [] } } },
+    ],
+  }, 'agent');
+  assert.equal(bricklineDraft.error, undefined);
+
+  assert.deepEqual(
     allowedStorefrontBlockTypes('mortgage_broker', 'mortgage_broker-classic'),
     [
       'hero', 'about', 'practice-snapshot', 'mortgage-programs', 'services', 'guidance',

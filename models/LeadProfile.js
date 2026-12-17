@@ -5,7 +5,7 @@ const leadProfileSchema = new mongoose.Schema(
   {
     intent: { type: String, enum: CHAT_INTENTS, required: true, index: true },
     ownership: {
-      user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true },
+      user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
       professional_type: {
         type: String,
         enum: PROFESSIONAL_TYPE_VALUES,

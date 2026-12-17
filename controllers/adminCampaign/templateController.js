@@ -1,5 +1,5 @@
-import { campaignByKey, stepsFor } from '../../services/campaign/campaignCatalog.js';
-import { activeAnnualPercent, publishedContent, renderCampaignEmail } from '../../services/campaign/campaignMail.js';
+import { resolveCampaign, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import { activeAnnualPercent, normalizeEmailStyle, publishedContent, renderCampaignEmail } from '../../services/campaign/campaignMail.js';
 import User from '../../models/User.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import CampaignTemplate from '../../models/CampaignTemplate.js';
@@ -8,7 +8,7 @@ import { greetingName } from '../../services/campaign/contactName.js';
 import { campaignNotFound, normalEmail, draftOrPublished } from './helpers.js';
 
 export async function adminCampaignPreview(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   const step = stepsFor(campaign).find((item) => item.id === (req.body?.step || req.query.step)) || stepsFor(campaign)[0];
   const variant = req.body?.variant === 'b' || req.query.variant === 'b' ? 'b' : 'a';
@@ -19,6 +19,7 @@ export async function adminCampaignPreview(req, res) {
       preheader: String(req.body.preheader || '').slice(0, 180),
       body: String(req.body.body || '').slice(0, 8000),
       cta: String(req.body.cta || 'Continue').slice(0, 80),
+      style: normalizeEmailStyle(req.body.style),
     }
     : req.query.draft === '1'
       ? await draftOrPublished(campaign, step, variant)
@@ -39,7 +40,8 @@ async function previewPerson(email) {
 }
 
 function templateVariant(stepId, variant) {
-  return stepId === 'd1' && variant === 'b' ? 'b' : stepId === 'd1' ? 'a' : '';
+  if (variant === 'b') return 'b';
+  return stepId === 'd1' ? 'a' : '';
 }
 
 async function syncDay1Shared(campaign, step, variant, status, shared) {
@@ -47,18 +49,20 @@ async function syncDay1Shared(campaign, step, variant, status, shared) {
   const other = variant === 'b' ? 'a' : 'b';
   const filter = { campaign_key: campaign.key, step_id: 'd1', variant: other, status };
   const existing = await CampaignTemplate.findOne(filter).sort({ revision: -1 });
+  const style = normalizeEmailStyle(shared.style);
   if (existing) {
-    if (existing.body === shared.body && existing.cta === shared.cta) return;
-    await CampaignTemplate.updateOne({ _id: existing._id }, { $set: { body: shared.body, cta: shared.cta, revision: (existing.revision || 0) + 1 } });
+    const sameStyle = JSON.stringify(normalizeEmailStyle(existing.style)) === JSON.stringify(style);
+    if (existing.body === shared.body && existing.cta === shared.cta && sameStyle) return;
+    await CampaignTemplate.updateOne({ _id: existing._id }, { $set: { body: shared.body, cta: shared.cta, style, revision: (existing.revision || 0) + 1 } });
     return;
   }
   const source = status === 'draft' ? await CampaignTemplate.findOne({ campaign_key: campaign.key, step_id: 'd1', variant: other, status: 'published' }).sort({ revision: -1 }).lean() : null;
   const defaults = defaultCampaignContent(campaign, step, other);
-  await CampaignTemplate.create({ ...filter, subject: source?.subject || defaults.subject, preheader: source?.preheader || '', body: shared.body, cta: shared.cta, revision: 1 });
+  await CampaignTemplate.create({ ...filter, subject: source?.subject || defaults.subject, preheader: source?.preheader || '', body: shared.body, cta: shared.cta, style, revision: 1 });
 }
 
 export async function adminCampaignTemplate(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   const step = stepsFor(campaign).find((item) => item.id === req.query.step) || stepsFor(campaign)[0];
   const variant = req.query.variant === 'b' ? 'b' : 'a';
@@ -69,7 +73,7 @@ export async function adminCampaignTemplate(req, res) {
 }
 
 export async function adminSaveCampaignTemplate(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   const step = stepsFor(campaign).find((item) => item.id === req.body?.step_id);
   if (!step) return res.status(404).json({ success: false, message: 'Email not found.' });
@@ -88,15 +92,15 @@ export async function adminSaveCampaignTemplate(req, res) {
   const revision = (current?.revision || 0) + 1;
   const saved = await CampaignTemplate.findOneAndUpdate(
     { campaign_key: campaign.key, step_id: step.id, variant, status: 'draft' },
-    { $set: { subject, preheader: String(req.body?.preheader || '').slice(0, 180), body, cta, revision } },
+    { $set: { subject, preheader: String(req.body?.preheader || '').slice(0, 180), body, cta, style: normalizeEmailStyle(req.body?.style), revision } },
     { upsert: true, new: true },
   );
-  await syncDay1Shared(campaign, step, variant, 'draft', { body, cta });
+  await syncDay1Shared(campaign, step, variant, 'draft', { body, cta, style: saved.style });
   return res.json({ success: true, data: saved });
 }
 
 export async function adminPublishCampaignTemplate(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   const step = stepsFor(campaign).find((item) => item.id === req.body?.step_id);
   if (!step) return res.status(404).json({ success: false, message: 'Email not found.' });
@@ -105,10 +109,10 @@ export async function adminPublishCampaignTemplate(req, res) {
   if (!draft) return res.status(400).json({ success: false, message: 'Save a draft before publishing.' });
   const published = await CampaignTemplate.findOneAndUpdate(
     { campaign_key: campaign.key, step_id: step.id, variant, status: 'published' },
-    { $set: { subject: draft.subject, preheader: draft.preheader, body: draft.body, cta: draft.cta, revision: draft.revision } },
+    { $set: { subject: draft.subject, preheader: draft.preheader, body: draft.body, cta: draft.cta, style: normalizeEmailStyle(draft.style), revision: draft.revision } },
     { upsert: true, new: true },
   );
-  await syncDay1Shared(campaign, step, variant, 'published', { body: draft.body, cta: draft.cta });
-  await syncDay1Shared(campaign, step, variant, 'draft', { body: draft.body, cta: draft.cta });
+  await syncDay1Shared(campaign, step, variant, 'published', { body: draft.body, cta: draft.cta, style: draft.style });
+  await syncDay1Shared(campaign, step, variant, 'draft', { body: draft.body, cta: draft.cta, style: draft.style });
   return res.json({ success: true, data: published });
 }

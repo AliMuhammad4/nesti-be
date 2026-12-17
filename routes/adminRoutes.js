@@ -395,6 +395,8 @@ router.post('/voice/suggestions/:id/decision', adminDecideVoiceSuggestion);
 
 import {
   adminCampaignOverview,
+  adminCampaignList,
+  adminCampaignDetail,
   adminCampaignPreview,
   adminCampaignPause,
   adminCampaignEnd,
@@ -406,9 +408,11 @@ import {
   adminGlobalContacts,
   adminCampaignEnrollNew,
   adminCampaignContactTimeline,
+  adminCampaignContactToSalesLead,
   adminGetPromotion,
   adminSavePromotion,
   adminImportProspects,
+  adminCampaignFromContacts,
   adminCampaignLaunch,
   adminCampaignAudiences,
   adminCampaignTemplate,
@@ -417,6 +421,7 @@ import {
 } from '../controllers/adminCampaignController.js';
 
 router.get('/campaigns/overview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignOverview);
+router.get('/campaigns/list', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignList);
 router.get('/campaigns/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGlobalContacts);
 router.get('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
 router.post('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
@@ -430,6 +435,7 @@ router.post('/campaigns/:key/restart', requirePermission(ADMIN_PERMISSION.CAMPAI
 router.get('/campaigns/:key/analytics', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignAnalytics);
 router.get('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContacts);
 router.get('/campaigns/:key/contacts/timeline', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContactTimeline);
+router.post('/campaigns/:key/contacts/sales-lead', requirePermission(P.LEADS_WRITE), adminCampaignContactToSalesLead);
 router.post('/campaigns/:key/contacts/action', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignContactAction);
 router.post('/campaigns/:key/contacts/enroll-new', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignEnrollNew);
 router.post('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignAddContact);
@@ -437,5 +443,7 @@ router.get('/campaigns/promotion', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_
 router.put('/campaigns/promotion', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSavePromotion);
 router.get('/campaigns/audiences', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignAudiences);
 router.post('/campaigns/prospects/import', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminImportProspects);
+router.post('/campaigns/from-contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignFromContacts);
+router.get('/campaigns/:key', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignDetail);
 
 export default router;

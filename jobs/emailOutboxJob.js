@@ -13,7 +13,8 @@ import CampaignRelease from '../models/CampaignRelease.js';
 import EmailCampaignEnrollment from '../models/EmailCampaignEnrollment.js';
 import sendEmail from '../utils/sendEmail.js';
 import logger from '../utils/logger.js';
-import { CAMPAIGN_LANE_SOURCES, MARKETING_SOURCES, unsubscribeToken } from '../services/campaign/campaignCore.js';
+import { CAMPAIGN_LANE_SOURCES, MARKETING_SOURCES, parseCampaignDeliveryKey, unsubscribeToken } from '../services/campaign/campaignCore.js';
+import { nextWeekdayWindow, zoneForRegion } from '../services/campaign/campaignSchedule.js';
 import { absoluteAppUrl } from '../services/email/publicAppOrigin.js';
 import { isSuppressed } from '../services/campaign/campaignLedger.js';
 import { isNurtureSuppressed, salesLeadUnsubscribeUrl } from '../services/nurture/nurtureUnsubscribe.js';
@@ -339,11 +340,11 @@ async function mirrorOnLead(delivery, status, reason = '') {
       : null;
   try {
     if (filter) {
-      await emailOutboxDeps.EnterpriseInquiry.updateMany(
-        filter,
-        { $set: set },
-        { arrayFilters: [{ 'email.idempotency_key': key }] },
-      );
+    await emailOutboxDeps.EnterpriseInquiry.updateMany(
+      filter,
+      { $set: set },
+      { arrayFilters: [{ 'email.idempotency_key': key }] },
+    );
     }
     if (status === 'sent' && delivery.call_id) {
       await emailOutboxDeps.ProfessionalCall.updateOne(
@@ -488,42 +489,68 @@ async function recipientOptedOut(delivery) {
   }, emailOutboxDeps);
 }
 
-async function campaignReleasePaused(delivery) {
-  if (delivery.source !== 'campaign') return false;
-  const key = String(delivery.idempotency_key || '').split(':')[1] || '';
-  if (!key) return false;
-  const release = await CampaignRelease.findOne({ key }).select('status paused').lean();
-  if (!release || release.status !== 'live' || release.paused === true || release.ended === true) return true;
-  return false;
+function campaignKeyOf(delivery) {
+  return parseCampaignDeliveryKey(delivery.idempotency_key)?.campaign_id || String(delivery.idempotency_key || '').split(':')[1] || '';
 }
 
-async function campaignContactHeld(delivery) {
-  if (delivery.source !== 'campaign') return false;
-  const key = String(delivery.idempotency_key || '').split(':')[1] || '';
-  if (!key || !delivery.recipient) return false;
-  const row = await EmailCampaignEnrollment.findOne({ campaign_key: key, email: String(delivery.recipient).trim().toLowerCase() }).select('status').lean();
-  return Boolean(row && ['paused', 'stopped'].includes(row.status));
+async function campaignReleaseState(delivery) {
+  if (delivery.source !== 'campaign') return '';
+  const key = campaignKeyOf(delivery);
+  if (!key) return '';
+  const release = await CampaignRelease.findOne({ key }).select('status paused ended').lean();
+  if (!release) return 'missing';
+  if (release.ended === true) return 'ended';
+  if (release.status !== 'live' || release.paused === true) return 'paused';
+  return '';
+}
+
+async function campaignContactState(delivery) {
+  if (delivery.source !== 'campaign' || !delivery.recipient) return { state: '', region: '' };
+  const key = campaignKeyOf(delivery);
+  if (!key) return { state: '', region: '' };
+  const row = await EmailCampaignEnrollment.findOne({ campaign_key: key, email: String(delivery.recipient).trim().toLowerCase() }).select('status enrollment_cycle region').lean();
+  if (!row) return { state: '', region: '' };
+  const parts = parseCampaignDeliveryKey(delivery.idempotency_key);
+  if (parts && (Number(row.enrollment_cycle) || 0) !== parts.cycle) return { state: 'replaced', region: row.region || '' };
+  if (row.status === 'stopped') return { state: 'stopped', region: row.region || '' };
+  if (row.status === 'paused') return { state: 'paused', region: row.region || '' };
+  return { state: '', region: row.region || '' };
+}
+
+function heldAttempts(delivery) {
+  return Math.max(0, Number(delivery.attempt_count || 1) - 1);
+}
+
+async function holdDelivery(delivery, until, message) {
+  const saved = await applyOutcome(delivery, { status: 'queued', next_attempt_at: until, attempt_count: heldAttempts(delivery), lease_until: null }, null);
+  if (saved) logger.info(`Email outbox held a campaign email. ${message} ${outboxLabel(delivery)}`);
+  return saved ? 'retry' : 'lost';
+}
+
+async function dropDelivery(delivery, reason) {
+  const saved = await applyOutcome(delivery, { status: 'failed', last_error: reason, lease_until: null }, null);
+  if (saved) logger.info(`Email outbox did not send a campaign email. ${reason} ${outboxLabel(delivery)}`);
+  return saved ? 'failed' : 'lost';
 }
 
 export async function deliverOutboxEmail(delivery) {
-  if (await campaignReleasePaused(delivery)) {
-    const saved = await applyOutcome(delivery, {
-      status: 'queued',
-      next_attempt_at: new Date(Date.now() + 15 * 60 * 1000),
-      lease_until: null,
-    }, null);
-    if (saved) logger.info(`Email outbox held a campaign email. The campaign is paused. ${outboxLabel(delivery)}`);
-    return saved ? 'retry' : 'lost';
-  }
-  if (await campaignContactHeld(delivery)) {
-    const saved = await applyOutcome(delivery, { status: 'queued', next_attempt_at: new Date(Date.now() + 15 * 60 * 1000), lease_until: null }, null);
-    if (saved) logger.info(`Email outbox held a campaign email. The contact is paused or stopped. ${outboxLabel(delivery)}`);
-    return saved ? 'retry' : 'lost';
-  }
+  const releaseState = await campaignReleaseState(delivery);
+  if (releaseState === 'ended') return dropDelivery(delivery, 'The campaign ended.');
+  if (releaseState === 'missing') return dropDelivery(delivery, 'The campaign no longer exists.');
+  if (releaseState === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), 'The campaign is paused.');
+  const contact = await campaignContactState(delivery);
+  if (contact.state === 'replaced') return dropDelivery(delivery, 'The contact was enrolled again, so this older email was replaced.');
+  if (contact.state === 'stopped') return dropDelivery(delivery, 'The contact was stopped.');
+  if (contact.state === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), 'The contact is paused.');
   if (await recipientOptedOut(delivery)) {
     const saved = await applyOutcome(delivery, { status: 'failed', last_error: 'The recipient unsubscribed.', lease_until: null }, 'failed');
     if (saved) logger.info(`Email outbox did not send this email. The lead unsubscribed. ${outboxLabel(delivery)}`);
     return saved ? 'unsubscribed' : 'lost';
+  }
+  if (CAMPAIGN_LANE_SOURCES.includes(delivery.source)) {
+    const now = new Date();
+    const openAt = nextWeekdayWindow(now, zoneForRegion(contact.region));
+    if (openAt.getTime() - now.getTime() > 60 * 1000) return holdDelivery(delivery, openAt, 'It is outside the weekday sending window.');
   }
   if (delivery.source === RESET_SOURCE && await resetCodeSuperseded(delivery)) {
     const saved = await applyOutcome(delivery, { status: 'failed', last_error: 'A newer reset code replaced this one.', lease_until: null }, null);
@@ -613,10 +640,10 @@ export async function drainEmailOutbox(limit = BATCH) {
       const outcomes = await Promise.all(claimed.slice(index, index + SEND_AT_ONCE).map(async (delivery) => {
         try {
           return await deliverOutboxEmail(delivery);
-        } catch (error) {
+      } catch (error) {
           logger.warn(`Email outbox could not finish this email. ${outboxLabel(delivery)} Reason: ${error?.message || 'unknown error'}.`);
           return 'error';
-        }
+      }
       }));
       outcomes.forEach((outcome) => {
         if (Object.prototype.hasOwnProperty.call(tally, outcome)) tally[outcome] += 1;
@@ -816,7 +843,10 @@ export async function sweepEmailOutbox(now = new Date()) {
     { $set: { status: 'queued', next_attempt_at: now, lease_until: null } },
   );
   const stale = await emailOutboxDeps.EmailDelivery.find({
-    status: { $in: ['queued', 'sending'] },
+    $or: [
+      { status: 'sending' },
+      { status: 'queued', source: { $nin: CAMPAIGN_LANE_SOURCES } },
+    ],
     createdAt: { $lt: staleBefore },
     ...(staleSweepAfter ? { _id: { $gt: staleSweepAfter } } : {}),
   }).sort({ _id: 1 }).limit(100).lean();

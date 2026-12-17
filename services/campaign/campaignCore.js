@@ -28,6 +28,21 @@ export function readCampaignToken(token) {
   }
 }
 
+export function campaignDeliveryKey(campaignKey, stepId, email, variant, cycle = 0) {
+  const base = `campaign:${campaignKey}:${stepId}:${email}:${variant}`;
+  const round = Number(cycle) || 0;
+  return round > 0 ? `${base}:c${round}` : base;
+}
+
+export function parseCampaignDeliveryKey(key) {
+  const raw = String(key || '');
+  const suffix = /^(.*):c(\d+)$/.exec(raw);
+  const base = suffix ? suffix[1] : raw;
+  const match = /^campaign:([^:]+):([^:]+):(.+):([^:]+)$/.exec(base);
+  if (!match) return null;
+  return { campaign_id: match[1], step_id: match[2], email: match[3].toLowerCase(), variant: match[4], cycle: suffix ? Number(suffix[2]) : 0 };
+}
+
 export function unsubscribeToken(email) {
   return campaignToken({ kind: 'unsub', email: String(email || '').toLowerCase(), exp: Date.now() + 180 * 24 * 60 * 60 * 1000 });
 }

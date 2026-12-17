@@ -13,6 +13,7 @@ import {
 } from '../../utils/phone.js';
 import { disposableEmailErrorResponse, isDisposableEmail } from './disposableEmailGuard.js';
 import { presentableNames } from '../../utils/placeholderName.js';
+import { readCampaignToken } from '../campaign/campaignCore.js';
 
 import {
   OTP_TTL_MS,
@@ -98,14 +99,18 @@ function resendCooldownResponse(pending, now) {
 }
 
 export function acquisitionFromPayload(payload = {}) {
+  const token = String(payload.campaign_token || '').trim();
+  const touch = token ? readCampaignToken(token) : null;
+  const campaignId = touch?.campaign_id ? String(touch.campaign_id) : '';
   return {
-    campaign_id: String(payload.campaign_id || '').trim(),
-    step_id: String(payload.step_id || '').trim(),
-    variant: String(payload.variant || '').trim(),
+    campaign_id: campaignId,
+    step_id: campaignId ? String(touch.step_id || '') : '',
+    variant: campaignId ? String(touch.variant || '') : '',
+    link: campaignId && ['paid', 'free'].includes(touch.link) ? touch.link : '',
     tier: String(payload.tier || '').trim(),
     billing_period: String(payload.billing_period || '').trim(),
-    token: String(payload.campaign_token || '').trim(),
-    first_touch_at: payload.campaign_id ? new Date() : null,
+    token: campaignId ? token : '',
+    first_touch_at: campaignId ? new Date() : null,
   };
 }
 

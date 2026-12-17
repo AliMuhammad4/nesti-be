@@ -1,4 +1,4 @@
-import { publishedContent } from '../../services/campaign/campaignMail.js';
+import { normalizeEmailStyle, publishedContent } from '../../services/campaign/campaignMail.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import { isSuppressed } from '../../services/campaign/campaignLedger.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
@@ -37,9 +37,9 @@ export function sendMoment(from) {
 export async function draftOrPublished(campaign, step, variant) {
   const defaults = defaultCampaignContent(campaign, step, variant);
   if (CampaignTemplate.db?.readyState !== 1) return defaults;
-  const variantKey = step.id === 'd1' ? variant : '';
+  const variantKey = step.id === 'd1' || variant === 'b' ? variant : '';
   const draft = await CampaignTemplate.findOne({ campaign_key: campaign.key, step_id: step.id, variant: variantKey, status: 'draft' }).sort({ revision: -1 }).lean();
-  if (draft) return { subject: draft.subject, preheader: draft.preheader, body: draft.body, cta: draft.cta, revision: draft.revision };
+  if (draft) return { subject: draft.subject, preheader: draft.preheader, body: draft.body, cta: draft.cta, style: normalizeEmailStyle(draft.style), revision: draft.revision };
   return publishedContent(campaign, step, variant);
 }
 

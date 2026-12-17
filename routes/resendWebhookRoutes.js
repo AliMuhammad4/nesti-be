@@ -8,6 +8,8 @@ import logger from '../utils/logger.js';
 
 const router = express.Router();
 
+const TOLERANCE_SECONDS = 5 * 60;
+
 const TRACKED = {
   'email.delivered': 'delivered',
   'email.opened': 'opened',
@@ -22,9 +24,14 @@ function verifySignature(raw, req) {
   const timestamp = req.get('svix-timestamp');
   const signature = req.get('svix-signature') || '';
   if (!id || !timestamp || !signature) return false;
+  const sentAt = Number(timestamp);
+  if (!Number.isFinite(sentAt) || Math.abs(Date.now() / 1000 - sentAt) > TOLERANCE_SECONDS) return false;
   const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
-  const expected = crypto.createHmac('sha256', key).update(`${id}.${timestamp}.${raw}`).digest('base64');
-  return signature.split(' ').some((part) => part.split(',')[1] === expected);
+  const expected = Buffer.from(crypto.createHmac('sha256', key).update(`${id}.${timestamp}.${raw}`).digest('base64'));
+  return signature.split(' ').some((part) => {
+    const given = Buffer.from(String(part.split(',')[1] || ''));
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  });
 }
 
 async function campaignSource(messageId) {
@@ -32,8 +39,8 @@ async function campaignSource(messageId) {
   const delivery = await EmailDelivery.findOne({ provider_message_id: messageId }).select('idempotency_key source').lean();
   if (delivery?.source === 'campaign') return parseDeliveryKey(delivery.idempotency_key);
   if (delivery) return null;
-  const sent = await CampaignEvent.findOne({ message_id: messageId, kind: 'sent' }).select('campaign_id step_id variant email').lean();
-  return sent ? { campaign_id: sent.campaign_id, step_id: sent.step_id, variant: sent.variant, email: sent.email } : null;
+  const sent = await CampaignEvent.findOne({ message_id: messageId, kind: 'sent' }).select('campaign_id step_id variant email cycle').lean();
+  return sent ? { campaign_id: sent.campaign_id, step_id: sent.step_id, variant: sent.variant, email: sent.email, cycle: sent.cycle || 0 } : null;
 }
 
 router.post('/', async (req, res) => {
@@ -76,6 +83,7 @@ router.post('/', async (req, res) => {
       campaign_id: origin.campaign_id || '',
       step_id: origin.step_id || '',
       variant: origin.variant || 'a',
+      cycle: origin.cycle || 0,
       message_id: messageId,
       occurred_at: Number.isNaN(occurredAt.getTime()) ? new Date() : occurredAt,
     });

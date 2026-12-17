@@ -21,19 +21,22 @@ import ProfessionalChatThread from '../../models/ProfessionalChatThread.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
+import PendingSignup from '../../models/PendingSignup.js';
 import { enqueueEmail } from '../email/emailDeliveryService.js';
 import { absoluteAppUrl } from '../email/publicAppOrigin.js';
 import { isSuppressed, recordCampaignEvent } from './campaignLedger.js';
-import { consentIsCurrent, postalFooter, clickUrl, ctaButton, secondaryLink, unsubscribeUrlFor } from './campaignCore.js';
+import { consentIsCurrent, postalFooter, clickUrl, ctaButton, secondaryLink, unsubscribeUrlFor, readCampaignToken } from './campaignCore.js';
 import { renderBrandedEmailShell } from '../email/emailTheme.js';
 import { greetingName } from './contactName.js';
-import { CAMPAIGNS } from './campaignCatalog.js';
+import { CAMPAIGNS, importedBatches, resolveCampaign } from './campaignCatalog.js';
+import { memberPath, signupPath } from './campaignMail.js';
 import { MATCHING_ALLOWANCES } from '../billing/entitlements.js';
 import { BILLING_PLANS } from '../billing/plans.js';
 import { evaluateProfessionalProfileSetup } from '../../utils/professionalProfileSetup.js';
 import { getClientProfileCompleteness } from '../matching/clientProfileMapper.js';
 import { CREDENTIAL_STATUS } from '../../constants/credentialDocuments.js';
 import { recoveryCopy } from './campaignSchedule.js';
+import { sendBlockReason, underDailyCap } from './campaignEligibility.js';
 import logger from '../../utils/logger.js';
 
 const PAID = ['active', 'past_due', 'trialing', 'unpaid', 'incomplete'];
@@ -58,16 +61,6 @@ function campaignForRole(role) {
   return CAMPAIGNS.find((row) => row.role === role) || null;
 }
 
-async function isPaidEmail(email) {
-  const user = await User.findOne({ email }).select('_id').lean();
-  if (!user) return false;
-  const [pro, client] = await Promise.all([
-    Subscription.exists({ user_id: user._id, status: { $in: PAID } }),
-    ClientSubscription.exists({ user_id: user._id, status: { $in: PAID } }),
-  ]);
-  return Boolean(pro || client);
-}
-
 function escapeText(value) {
   return String(value || '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
@@ -81,7 +74,7 @@ async function liveCampaigns() {
   return new Map(rows.map((row) => [row.key, row]));
 }
 
-async function enrollOne({ email, role, firstName, userId, region, inquiryId }, live) {
+async function enrollOne({ email, role, firstName, userId, region, inquiryId }, live, imported = []) {
   const address = String(email || '').trim().toLowerCase();
   const campaign = campaignForRole(role);
   if (!address || !campaign) return false;
@@ -104,9 +97,8 @@ async function enrollOne({ email, role, firstName, userId, region, inquiryId }, 
     if (Object.keys(patch).length) await existing.updateOne({ $set: patch });
     return false;
   }
-  if (await isSuppressed(address)) return false;
-  if (await isPaidEmail(address)) return false;
-  if (!userId && await User.exists({ email: address })) return false;
+  if (imported.length && await ProspectContact.exists({ email: address, import_batch: { $in: imported } })) return false;
+  if (await sendBlockReason({ email: address, userId, campaignKey: campaign.key, elsewhere: true })) return false;
   try {
     await EmailCampaignEnrollment.create({
       campaign_key: campaign.key,
@@ -137,6 +129,7 @@ async function enrollOne({ email, role, firstName, userId, region, inquiryId }, 
 }
 
 const ENROLL_CURSOR = 'campaign-enroll-cursor';
+const FREE_ONBOARDING_MS = 15 * DAY;
 
 async function pageAfter(model, filter, after, limit, select = '') {
   let query = model.find(after ? { ...filter, _id: { $gt: after } } : filter).sort({ _id: 1 }).limit(limit);
@@ -148,6 +141,7 @@ async function pageAfter(model, filter, after, limit, select = '') {
 export async function enrollAcquisitionBatch() {
   const live = await liveCampaigns();
   if (!live.size) return 0;
+  const imported = await importedBatches();
   const locks = mongoose.connection.collection('job_locks');
   const cursor = (await locks.findOne({ _id: ENROLL_CURSOR })) || {};
   let enrolled = 0;
@@ -155,7 +149,7 @@ export async function enrollAcquisitionBatch() {
   for (const row of prospects.rows) {
     if (!consentIsCurrent(row)) continue;
     const inquiry = await EnterpriseInquiry.findOne({ email: String(row.email || '').trim().toLowerCase(), email_opted_out: { $ne: true } }).select('_id').lean();
-    if (await enrollOne({ email: row.email, role: row.role, firstName: row.first_name, region: row.region, inquiryId: inquiry?._id }, live)) enrolled += 1;
+    if (await enrollOne({ email: row.email, role: row.role, firstName: row.first_name, region: row.region, inquiryId: inquiry?._id }, live, imported)) enrolled += 1;
   }
   const inquiries = await pageAfter(EnterpriseInquiry, {
     email: { $ne: '' },
@@ -168,17 +162,18 @@ export async function enrollAcquisitionBatch() {
     const role = inquiryRole(row);
     if (!role) continue;
     const first = String(row.full_name || '').trim().split(/\s+/)[0] || '';
-    if (await enrollOne({ email: row.email, role, firstName: first, inquiryId: row._id }, live)) enrolled += 1;
+    if (await enrollOne({ email: row.email, role, firstName: first, inquiryId: row._id }, live, imported)) enrolled += 1;
   }
   const subscribers = await pageAfter(NewsletterSubscriber, { unsubscribed_at: null, consent: { $ne: false } }, cursor.subscribers, 50);
   for (const row of subscribers.rows) {
-    if (await enrollOne({ email: row.email, role: 'client', firstName: '' }, live)) enrolled += 1;
+    if (await enrollOne({ email: row.email, role: 'client', firstName: '' }, live, imported)) enrolled += 1;
   }
-  const accounts = await pageAfter(User, { is_active: { $ne: false }, email: { $ne: '' } }, cursor.accounts, 100, 'email role first_name');
+  const accounts = await pageAfter(User, { is_active: { $ne: false }, email: { $ne: '' } }, cursor.accounts, 100, 'email role first_name createdAt');
   for (const account of accounts.rows) {
+    if (account.createdAt && Date.now() - new Date(account.createdAt).getTime() < FREE_ONBOARDING_MS) continue;
     if (await Subscription.exists({ user_id: account._id, status: 'free_trial' })) continue;
     if (await CheckoutIntent.exists({ user_id: account._id, status: 'open' })) continue;
-    if (await enrollOne({ email: account.email, role: account.role, firstName: account.first_name, userId: account._id }, live)) enrolled += 1;
+    if (await enrollOne({ email: account.email, role: account.role, firstName: account.first_name, userId: account._id }, live, imported)) enrolled += 1;
   }
   await locks.updateOne(
     { _id: ENROLL_CURSOR },
@@ -202,6 +197,7 @@ function shell(title, inner, email) {
 
 async function sendJourney({ email, subject, html, text, key, source = 'campaign_journey' }) {
   if (await isSuppressed(email)) return false;
+  if (!(await underDailyCap(email))) return false;
   const result = await enqueueEmail({
     email,
     subject,
@@ -398,13 +394,14 @@ export async function sendPaidOnboarding(now = new Date()) {
   for (const payment of payments) {
     if (!payment.user_id) continue;
     if (payment.billing_reason === 'subscription_cycle') continue;
+    if (!(Number(payment.amount_cents) > 0)) continue;
     const age = now.getTime() - new Date(payment.paid_at).getTime();
     const current = steps.filter(([, wait]) => age >= wait).pop();
     if (!current) continue;
     const [id, , subject] = current;
     const key = `paid-onboarding:${payment.stripe_invoice_id}:${id}`;
     if (await EmailDelivery.exists({ idempotency_key: key })) continue;
-    if (await SubscriptionPayment.exists({ user_id: payment.user_id, paid_at: { $lt: payment.paid_at } })) continue;
+    if (await SubscriptionPayment.exists({ user_id: payment.user_id, amount_cents: { $gt: 0 }, paid_at: { $lt: payment.paid_at } })) continue;
     const user = await User.findById(payment.user_id).select('email first_name role').lean();
     if (!user?.email) continue;
     const home = absoluteAppUrl(user.role === 'client' ? '/client-dashboard' : '/dashboard');
@@ -575,11 +572,13 @@ export async function sendFreeOnboarding(user, now = new Date()) {
   if (id === 'day7' || id === 'day14') {
     const calls = user.role === 'client' ? 0 : await ProfessionalCall.countDocuments({ user_id: String(user._id) });
     const visits = user.role === 'client' ? await WorkspaceAppointment.countDocuments({ user_id: user._id }) : 0;
-    const proPlan = calls > 0 ? 'enterprise' : 'standard';
-    const clientTier = visits > 0 ? 'premium' : 'plus';
+    const emailed = /^[a-z_]+$/.test(String(user.acquisition?.tier || '')) ? user.acquisition.tier : '';
+    const emailedPeriod = user.acquisition?.billing_period === 'year' ? 'year' : 'month';
+    const proPlan = emailed || (calls > 0 ? 'enterprise' : 'standard');
+    const clientTier = emailed || (visits > 0 ? 'premium' : 'plus');
     link = absoluteAppUrl(user.role === 'client'
-      ? `/client-dashboard/billing?tier=${clientTier}&billing_period=month&checkout=1`
-      : `/checkout?plan=${proPlan}&billing_period=month`);
+      ? `/client-dashboard/billing?tier=${clientTier}&billing_period=${emailedPeriod}&checkout=1`
+      : `/checkout?plan=${proPlan}&billing_period=${emailedPeriod}`);
   }
   const subject = {
     now: 'Welcome to Nesti. Your next chapter starts here',
@@ -599,13 +598,99 @@ export async function sendFreeOnboarding(user, now = new Date()) {
 
 export async function sendFreeOnboardingBatch(now = new Date()) {
   const users = await User.find({
-    createdAt: { $gte: new Date(now.getTime() - 15 * DAY) },
+    createdAt: { $gte: new Date(now.getTime() - FREE_ONBOARDING_MS) },
     is_active: { $ne: false },
     role: { $ne: 'admin' },
-  }).sort({ createdAt: -1 }).select('email first_name role createdAt').limit(300);
+  }).sort({ createdAt: -1 }).select('email first_name role createdAt acquisition').limit(300);
   let sent = 0;
   for (const user of users) {
     if (await sendFreeOnboarding(user, now)) sent += 1;
+  }
+  return sent;
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export async function sendSignupRecovery(now = new Date()) {
+  const rows = await PendingSignup.find({
+    started_at: { $gte: new Date(now.getTime() - 23 * HOUR), $lte: new Date(now.getTime() - HOUR) },
+  }).select('email first_name role acquisition started_at').limit(200).lean();
+  let sent = 0;
+  for (const row of rows) {
+    const email = String(row.email || '').trim().toLowerCase();
+    if (!email) continue;
+    if (await EmailDelivery.exists({ idempotency_key: { $regex: `^signup-recovery:${escapeRegex(email)}:` } })) continue;
+    if (await User.exists({ email })) continue;
+    const blocked = await sendBlockReason({ email });
+    if (blocked && blocked !== 'no_consent') continue;
+    const role = ['agent', 'mortgage_broker', 'lawyer', 'client'].includes(row.role) ? row.role : 'agent';
+    const params = new URLSearchParams(role === 'client' ? { userType: 'client' } : { userType: 'professional', role });
+    if (/^[a-z_]+$/.test(String(row.acquisition?.tier || ''))) params.set('tier', row.acquisition.tier);
+    if (row.acquisition?.billing_period === 'year') params.set('billing_period', 'year');
+    if (row.acquisition?.token && readCampaignToken(row.acquisition.token)) params.set('ct', row.acquisition.token);
+    const link = absoluteAppUrl(`/sign-up?${params.toString()}`);
+    const subject = 'Finish creating your Nesti account';
+    const ok = await sendJourney({
+      email,
+      subject,
+      html: shell(subject, `<p>Hi ${safeName(row.first_name)},</p><p>You started creating your Nesti account but did not finish. It takes about a minute.</p>${ctaButton(link, 'Finish my account')}`, email),
+      text: `${subject}\n${link}`,
+      key: `signup-recovery:${email}:${new Date(row.started_at).getTime()}`,
+    });
+    if (ok) sent += 1;
+  }
+  return sent;
+}
+
+export async function sendClickFollowup(now = new Date()) {
+  const clicks = await CampaignEvent.find({
+    kind: 'clicked',
+    link: 'paid',
+    campaign_id: { $nin: ['', 'inactive'] },
+    createdAt: { $gte: new Date(now.getTime() - 7 * DAY), $lte: new Date(now.getTime() - DAY) },
+  }).sort({ createdAt: -1 }).select('campaign_id email').limit(300).lean();
+  const seen = new Set();
+  const live = await liveCampaigns();
+  let sent = 0;
+  for (const click of clicks) {
+    const email = String(click.email || '').toLowerCase();
+    const pair = `${click.campaign_id}|${email}`;
+    if (!email || seen.has(pair)) continue;
+    seen.add(pair);
+    const release = live.get(click.campaign_id);
+    if (!release || release.paused) continue;
+    const key = `click-followup:${click.campaign_id}:${email}`;
+    if (await EmailDelivery.exists({ idempotency_key: key })) continue;
+    const enrollment = await EmailCampaignEnrollment.findOne({ campaign_key: click.campaign_id, email, status: { $in: ['active', 'completed'] } })
+      .select('_id user_id first_name variant enrollment_cycle')
+      .lean();
+    if (!enrollment) continue;
+    const account = await User.findOne({ email }).select('_id').lean();
+    if (account && await CheckoutIntent.exists({ user_id: account._id })) continue;
+    if (account && await SubscriptionPayment.exists({ user_id: account._id, amount_cents: { $gt: 0 } })) continue;
+    if (await sendBlockReason({ email, userId: enrollment.user_id || null })) continue;
+    const campaign = await resolveCampaign(click.campaign_id);
+    if (!campaign) continue;
+    const path = enrollment.user_id ? memberPath(campaign) : signupPath(campaign);
+    const link = clickUrl({
+      campaign_id: campaign.key,
+      step_id: 'followup',
+      variant: enrollment.variant || 'a',
+      link: 'paid',
+      enrollment_id: String(enrollment._id),
+      ...(Number(enrollment.enrollment_cycle) > 0 ? { cycle: Number(enrollment.enrollment_cycle) } : {}),
+    }, path);
+    const subject = 'Still deciding on a Nesti membership?';
+    const ok = await sendJourney({
+      email,
+      subject,
+      html: shell(subject, `<p>Hi ${safeName(enrollment.first_name)},</p><p>You looked at Nesti memberships recently. Your recommended plan is still ready, and monthly plans can be cancelled anytime.</p>${ctaButton(link, 'See my membership')}`, email),
+      text: `${subject}\n${link}`,
+      key,
+    });
+    if (ok) sent += 1;
   }
   return sent;
 }
@@ -618,8 +703,12 @@ export async function runCampaignLifecycle(now = new Date()) {
   const paid = await sendPaidOnboarding(now);
   const reports = await sendMonthlyReports(now);
   const onboarding = await sendFreeOnboardingBatch(now);
-  if (enrolled || recovery || trials || inactive || paid || reports || onboarding) {
-    logger.info('Campaign lifecycle tick', { enrolled, recovery, trials, inactive, paid, reports, onboarding });
+  const signupRecovery = await sendSignupRecovery(now).catch((error) => { logger.warn('Signup recovery skipped', { error: error?.message }); return 0; });
+  const followups = await sendClickFollowup(now).catch((error) => { logger.warn('Click follow-up skipped', { error: error?.message }); return 0; });
+  const { backfillPaymentAttribution } = await import('./campaignJourney.js');
+  const attributed = await backfillPaymentAttribution().catch(() => 0);
+  if (enrolled || recovery || trials || inactive || paid || reports || onboarding || signupRecovery || followups || attributed) {
+    logger.info('Campaign lifecycle tick', { enrolled, recovery, trials, inactive, paid, reports, onboarding, signupRecovery, followups, attributed });
   }
-  return { enrolled, recovery, trials, inactive, paid, reports, onboarding };
+  return { enrolled, recovery, trials, inactive, paid, reports, onboarding, signupRecovery, followups, attributed };
 }

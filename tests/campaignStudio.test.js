@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { reducedIndexes, campaignByKey, stepsFor } from '../services/campaign/campaignCatalog.js';
 import { followingIndex } from '../services/campaign/campaignRunner.js';
 import { consentIsCurrent, campaignToken, readCampaignToken, MARKETING_SOURCES, IMPLIED_CONSENT_MS } from '../services/campaign/campaignCore.js';
-import { renderCampaignEmail } from '../services/campaign/campaignMail.js';
+import { normalizeEmailStyle, renderCampaignEmail } from '../services/campaign/campaignMail.js';
 import { acquisitionFromPayload } from '../services/auth/signupService.js';
 import { chargeForPlan, chargeForPlanWithPromotion } from '../services/billing/planPrices.js';
 import { BILLING_PLANS } from '../services/billing/plans.js';
@@ -12,6 +12,8 @@ import { planFromInternalNext, shouldStartClientCheckout } from '../../frontend/
 import { canEnrollAddress, dailyCapForRates, nextWeekdayWindow, recoveryCopy, zoneForRegion } from '../services/campaign/campaignSchedule.js';
 import { greetingName } from '../services/campaign/contactName.js';
 import { normalizeImportRow } from '../services/campaign/prospectImport.js';
+import { contactStartPlan, summarizeEnrollment } from '../../frontend/src/app/(admin)/admin/campaigns/_lib/startPlan.js';
+import { classifySelection, selectionEmails, selectionLimitMessage, SELECTION_LIMIT } from '../services/campaign/selectionPlan.js';
 
 test('the send window stays on a weekday afternoon and the cap rises only while bounces stay low', () => {
   assert.equal(zoneForRegion('Ontario'), 'America/Toronto');
@@ -125,7 +127,7 @@ test('a campaign greeting uses a cleaned contact name and preview links do not t
   assert.doesNotMatch(preview.paid, /email\/click/);
   const live = renderCampaignEmail(campaign, step, { email: 'a@nesti.ca', first_name: '' }, 'b');
   assert.match(live.html, /Hi there/);
-  assert.match(live.html, /#0a6b3a|#004b25/);
+  assert.match(live.html, /#2AA84A/);
 });
 
 test('a csv row keeps the lead name, phone, and role, and a draft preview uses the edited copy', () => {
@@ -164,4 +166,85 @@ test('a csv row keeps the lead name, phone, and role, and a draft preview uses t
   assert.match(rendered.html, /Listing prep/);
   assert.match(rendered.html, /Book a walkthrough/);
   assert.match(rendered.html, /href="#"/);
+});
+
+test('a selection over 1,000 is rejected and every address is classified before anything is created', () => {
+  const emails = selectionEmails([' A@Nesti.ca ', 'a@nesti.ca', 'nope', `b@nesti.ca`]);
+  assert.deepEqual(emails, ['a@nesti.ca', 'b@nesti.ca']);
+  assert.equal(selectionLimitMessage([]), 'Choose at least one contact.');
+  assert.equal(selectionLimitMessage(['a@nesti.ca']), '');
+  assert.match(selectionLimitMessage(Array.from({ length: SELECTION_LIMIT + 1 }, (_, index) => `p${index}@nesti.ca`)), /1,000/);
+  const now = Date.now();
+  const old = new Date(now - IMPLIED_CONSENT_MS - 1000);
+  const classified = classifySelection(
+    ['new@nesti.ca', 'busy@nesti.ca', 'old@nesti.ca', 'missing@nesti.ca'],
+    [
+      { email: 'new@nesti.ca', role: 'agent', consent_basis: 'express', consent_at: new Date(now) },
+      { email: 'busy@nesti.ca', role: 'lawyer', consent_basis: 'express', consent_at: new Date(now) },
+      { email: 'old@nesti.ca', role: 'client', consent_basis: 'implied', consent_at: old },
+    ],
+    new Set(['busy@nesti.ca']),
+    new Set(['agent', 'lawyer', 'client', 'mortgage_broker']),
+    consentIsCurrent,
+    now,
+  );
+  assert.deepEqual(classified.groups.get('agent'), ['new@nesti.ca']);
+  assert.equal(classified.skipped.in_campaign, 1);
+  assert.equal(classified.skipped.ineligible, 1);
+  assert.equal(classified.skipped.not_found, 1);
+});
+
+test('enrolling one contact never launches or resumes the campaign', () => {
+  assert.deepEqual(contactStartPlan('live', 'a@nesti.ca'), { action: 'enroll', email: 'a@nesti.ca', scope: 'one' });
+  for (const state of ['draft', 'paused', 'ended']) {
+    const plan = contactStartPlan(state, 'a@nesti.ca');
+    assert.equal(plan.action, 'blocked');
+    assert.equal(plan.scope, 'one');
+  }
+  assert.equal(contactStartPlan('draft').action, 'launch');
+  assert.equal(contactStartPlan('paused').action, 'resume');
+  assert.equal(contactStartPlan('live').scope, 'campaign');
+  assert.equal(contactStartPlan('ended').action, 'launch');
+  assert.deepEqual(summarizeEnrollment({ enrolled: 3, skipped: { signed_up: 1, blocked: 1 } }), { enrolled: 3, skipped: 2 });
+});
+
+test('campaign email is full width, drops the day chip, and uses the public RAVI art', () => {
+  const campaign = campaignByKey('realtors');
+  const steps = stepsFor(campaign);
+  const person = { email: 'a@nesti.ca', first_name: 'Alex' };
+  const opened = renderCampaignEmail(campaign, steps.find((item) => item.id === 'd1'), person, 'a', { preview: true });
+  const ravi = renderCampaignEmail(campaign, steps.find((item) => item.theme === 'ravi'), person, 'a', { preview: true });
+  const founder = renderCampaignEmail(campaign, steps.find((item) => item.theme === 'founder'), person, 'a', { preview: true });
+  for (const html of [opened.html, ravi.html, founder.html]) {
+    assert.doesNotMatch(html, /Day \d+ of 21/);
+    assert.doesNotMatch(html, /max-width:\s*600px/);
+  }
+  assert.match(opened.html, /\/logo\/logo\.png/);
+  assert.match(opened.html, /Nesti AI/);
+  assert.match(opened.html, /https:\/\/nesti\.ca\/logo\/logo\.png/);
+  assert.match(opened.html, /https:\/\/nesti\.ca\/ravi\/hello\.webp/);
+  assert.match(opened.html, /\/email\/icon-home\.png/);
+  assert.doesNotMatch(opened.html, /<svg/);
+  const delivered = renderCampaignEmail(campaign, steps.find((item) => item.id === 'd1'), person, 'a');
+  assert.match(delivered.html, /cid:nesti-icon-home/);
+  assert.match(ravi.html, /\/ravi\/hello\.webp/);
+  assert.match(ravi.html, /RAVI/);
+  assert.match(founder.html, /\/images\/ravinna-report\.jpg/);
+  assert.match(founder.html, /Ravinna/);
+});
+
+test('template style controls the heading, text size, and accent, and bad values fall back', () => {
+  const campaign = campaignByKey('realtors');
+  const step = stepsFor(campaign).find((item) => item.id === 'd3');
+  const content = { subject: 'Styled', preheader: 'Custom preview for {{name}}', body: 'Hi {{name}},\n\n- One: two', cta: 'Go', style: { heading_font: 'serif', heading_size: 40, body_size: 17, accent: 'navy', header: 'light' } };
+  const html = renderCampaignEmail(campaign, step, { email: 'a@nesti.ca', first_name: 'Alex' }, 'a', { preview: true, content }).html;
+  assert.match(html, /Plus Jakarta Sans/);
+  assert.doesNotMatch(html, /font-family:Inter/);
+  assert.match(html, /font-size:26px/);
+  assert.match(html, /font-size:15px/);
+  assert.doesNotMatch(html, /border-top:4px/);
+  assert.doesNotMatch(html, /Georgia/);
+  assert.match(html, /#1E3A5F/);
+  assert.match(html, /Custom preview for Alex/);
+  assert.deepEqual(normalizeEmailStyle({ heading_size: 999, body_size: 'x', accent: 'neon', header: 'weird' }), { heading_font: 'sans', heading_size: 44, body_size: 15, accent: 'forest', header: 'band' });
 });

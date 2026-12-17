@@ -168,7 +168,7 @@ export async function assertClientCanStartCheckout(existingSubscription, stripe,
   return cancelledSubscriptionIds;
 }
 
-export async function createClientCheckoutSession(userId, tier, billingPeriod) {
+export async function createClientCheckoutSession(userId, tier, billingPeriod, touch = null) {
   const plan = getClientPlan(tier);
   if (!plan) {
     throw clientHttpError(`Invalid client tier: ${tier}`, 400, 'INVALID_CLIENT_TIER');
@@ -212,8 +212,18 @@ export async function createClientCheckoutSession(userId, tier, billingPeriod) {
     planKey: plan.tier,
     billingPeriod: charge.billingPeriod,
   };
+  const remember = async () => {
+    const { openCheckoutIntent } = await import('../campaign/campaignJourney.js');
+    await openCheckoutIntent(user, {
+      planKey: plan.tier,
+      billingPeriod: charge.billingPeriod,
+      audience: 'client',
+      touch,
+    }).catch(() => {});
+  };
   const reusableSession = await expireLeftoverOpenCheckoutSessions(stripe, customerId, checkoutOptions);
   if (reusableSession?.url) {
+    await remember();
     return {
       sessionId: reusableSession.id,
       sessionUrl: reusableSession.url,
@@ -228,6 +238,7 @@ export async function createClientCheckoutSession(userId, tier, billingPeriod) {
 
   const openedWhileCancelling = await expireLeftoverOpenCheckoutSessions(stripe, customerId, checkoutOptions);
   if (openedWhileCancelling?.url) {
+    await remember();
     return {
       sessionId: openedWhileCancelling.id,
       sessionUrl: openedWhileCancelling.url,
@@ -267,13 +278,7 @@ export async function createClientCheckoutSession(userId, tier, billingPeriod) {
   });
 
   const deduped = await deduplicateNewCheckoutSession(stripe, customerId, session, checkoutOptions);
-  const { openCheckoutIntent } = await import('../campaign/campaignJourney.js');
-  await openCheckoutIntent({
-    user,
-    planKey: plan.tier,
-    billingPeriod: charge.billingPeriod,
-    audience: 'client',
-  });
+  await remember();
   return {
     sessionId: deduped.id,
     sessionUrl: deduped.url,

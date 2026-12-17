@@ -41,6 +41,7 @@ const professionalNotificationSchema = new mongoose.Schema(
 );
 
 professionalNotificationSchema.index({ user_id: 1, created_at: -1 });
+professionalNotificationSchema.index({ user_id: 1, read_at: 1 });
 
 const ProfessionalNotification = mongoose.model(
   'ProfessionalNotification',

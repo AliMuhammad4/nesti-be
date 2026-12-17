@@ -1,4 +1,4 @@
-import { CAMPAIGNS, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import { CAMPAIGNS, allCampaigns, stepsFor } from '../../services/campaign/campaignCatalog.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import ProspectContact from '../../models/ProspectContact.js';
 import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
@@ -10,18 +10,20 @@ export const GLOBAL_CONTACT_STATUSES = ['new', 'active', 'paused', 'completed', 
 export const ROLE_CAMPAIGN_KEY = Object.fromEntries(CAMPAIGNS.map((c) => [c.role, c.key]));
 
 export async function globalContactRows() {
-  const [prospects, enrollments, releases] = await Promise.all([
+  const [prospects, enrollments, releases, campaigns] = await Promise.all([
     ProspectContact.find({}).sort({ createdAt: -1 }).lean(),
     EmailCampaignEnrollment.find({ journey: 'acquisition' }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
     releaseRows(),
+    allCampaigns(),
   ]);
+  const batchKey = new Map(campaigns.filter((item) => item.import_batch).map((item) => [item.import_batch, item.key]));
   const enrolled = new Map(enrollments.map((row) => [`${row.campaign_key}|${row.email}`, row]));
   const releaseByKey = releaseMap(releases);
   const now = Date.now();
   return prospects.map((row) => {
     const email = normalEmail(row.email);
-    const campaignKey = ROLE_CAMPAIGN_KEY[row.role] || '';
-    const campaign = CAMPAIGNS.find((item) => item.key === campaignKey) || null;
+    const campaignKey = (row.import_batch && batchKey.get(row.import_batch)) || ROLE_CAMPAIGN_KEY[row.role] || '';
+    const campaign = campaigns.find((item) => item.key === campaignKey) || null;
     const enrollment = campaignKey ? enrolled.get(`${campaignKey}|${email}`) : null;
     const release = releaseByKey.get(campaignKey);
     const consented = Boolean(row.consent_basis) && consentIsCurrent(row, now);
@@ -48,16 +50,16 @@ export async function globalContactRows() {
   });
 }
 
-const CAMPAIGN_CONTACT_ROLE = Object.fromEntries(CAMPAIGNS.map((c) => [c.key, c.role]));
-
 export async function enrolledOnlyRows(prospectRows) {
   const seen = new Set(prospectRows.map((row) => `${row.campaign_key}|${row.email}`));
-  const [enrollments, releases] = await Promise.all([
+  const [enrollments, releases, campaigns] = await Promise.all([
     EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
     releaseRows(),
+    allCampaigns(),
   ]);
+  const roleByKey = Object.fromEntries(campaigns.map((item) => [item.key, item.role]));
   const releaseByKey = releaseMap(releases);
-  const extra = enrollments.filter((row) => CAMPAIGN_CONTACT_ROLE[row.campaign_key] && !seen.has(`${row.campaign_key}|${normalEmail(row.email)}`));
+  const extra = enrollments.filter((row) => roleByKey[row.campaign_key] && !seen.has(`${row.campaign_key}|${normalEmail(row.email)}`));
   const emails = [...new Set(extra.map((row) => normalEmail(row.email)))];
   const [prospects, inquiries] = emails.length ? await Promise.all([
     ProspectContact.find({ email: { $in: emails } }).select('email first_name last_name phone').lean(),
@@ -67,7 +69,7 @@ export async function enrolledOnlyRows(prospectRows) {
   const inquiryBy = new Map(inquiries.map((row) => [String(row.email || '').toLowerCase(), row]));
   return extra.map((row) => {
     const email = normalEmail(row.email);
-    const campaign = CAMPAIGNS.find((item) => item.key === row.campaign_key) || null;
+    const campaign = campaigns.find((item) => item.key === row.campaign_key) || null;
     const release = releaseByKey.get(row.campaign_key);
     const prospect = prospectBy.get(email);
     const inquiry = inquiryBy.get(email);
@@ -77,7 +79,7 @@ export async function enrolledOnlyRows(prospectRows) {
       email,
       name: (prospect ? [prospect.first_name, prospect.last_name].filter(Boolean).join(' ') : '') || inquiry?.full_name || row.first_name || '',
       phone: prospect?.phone || inquiry?.phone || '',
-      role: CAMPAIGN_CONTACT_ROLE[row.campaign_key],
+      role: roleByKey[row.campaign_key],
       campaign_key: row.campaign_key,
       campaign_status: releaseState(release),
       status: row.status,
@@ -96,6 +98,6 @@ export async function enrolledOnlyRows(prospectRows) {
 
 export function newContactCounts(rows) {
   const counts = { realtors: 0, mortgage_brokers: 0, lawyers: 0, clients: 0 };
-  for (const row of rows) if (!row.enrolled && row.consented && row.campaign_key) counts[row.campaign_key] += 1;
+  for (const row of rows) if (!row.enrolled && row.consented && row.campaign_key) counts[row.campaign_key] = (counts[row.campaign_key] || 0) + 1;
   return counts;
 }

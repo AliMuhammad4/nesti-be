@@ -40,11 +40,9 @@ async function startServer() {
   } catch (error) {
     logger.warn('Default admin account was not created', { message: error?.message });
   }
-  try {
-    await grandfatherExistingCredentials();
-  } catch (error) {
-    logger.warn('Credential grandfather skipped', { message: error?.message });
-  }
+  void grandfatherExistingCredentials().catch((error) => {
+    logger.warn(`Credential grandfather skipped. ${error?.message || 'migration failed'}`);
+  });
   // Runs in the background so a large collection never delays startup.
   void dedupeCredentialDocuments().catch((error) => {
     logger.warn('Credential duplicate cleanup skipped', { message: error?.message });

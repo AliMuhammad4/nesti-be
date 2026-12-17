@@ -151,34 +151,62 @@ router.post('/professionals/:slug/feedback', validateBody(submitPublicFeedbackSc
 router.post('/professionals/:slug/analytics', optionalAuth, trackProfileView);
 router.post('/slug/check', optionalAuth, checkSlugAvailability);
 
+const BOT_AGENT = /bot|crawl|spider|slurp|preview|scan|safelinks|proofpoint|mimecast|barracuda|urldefense|python|curl|wget|httpclient|okhttp|go-http|java\/|headless|phantom|facebookexternalhit|linkchecker|monitor/i;
+const CLICK_DEDUPE_MS = 10 * 60 * 1000;
+const VISIT_DEDUPE_MS = 30 * 60 * 1000;
+
+function humanRequest(req) {
+  if (req.method !== 'GET' && req.method !== 'POST') return false;
+  const agent = String(req.get('user-agent') || '');
+  return Boolean(agent) && !BOT_AGENT.test(agent);
+}
+
 router.get('/email/click', async (req, res) => {
   const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
   const { recordCampaignEvent } = await import('../services/campaign/campaignLedger.js');
+  const { tokenEmail } = await import('../services/campaign/campaignEligibility.js');
   const EmailCampaignEnrollment = (await import('../models/EmailCampaignEnrollment.js')).default;
+  const CampaignEvent = (await import('../models/CampaignEvent.js')).default;
   const data = readCampaignToken(req.query.token);
   if (!data?.path || !String(data.path).startsWith('/')) return res.status(400).json({ success: false, message: 'That link is not valid' });
-  await recordCampaignEvent({
-    campaign_id: data.campaign_id,
-    step_id: data.step_id,
-    variant: data.variant,
-    email: data.email,
-    kind: 'clicked',
-  }).catch(() => {});
-  const hot = /checkout|pricing|billing|demo/.test(String(data.path || ''));
-  if (hot && data.email) {
-    const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
-    await EnterpriseInquiry.updateMany({ email: String(data.email).toLowerCase() }, { $set: {
-      campaign_sales_ready: true,
+  const email = req.method === 'GET' ? await tokenEmail(data) : '';
+  const link = data.link === 'free' ? 'free' : data.link === 'paid' ? 'paid' : '';
+  if (email && humanRequest(req)) {
+    const repeat = await CampaignEvent.exists({
       campaign_id: data.campaign_id || '',
-      campaign_step: data.step_id || '',
-      campaign_variant: data.variant || '',
-    } }).catch(() => {});
-  }
-  if (data.email && data.campaign_id) {
-    await EmailCampaignEnrollment.updateOne(
-      { campaign_key: data.campaign_id, email: String(data.email).toLowerCase() },
-      { $set: { clicked: true } },
-    ).catch(() => {});
+      step_id: data.step_id || '',
+      email,
+      kind: 'clicked',
+      link,
+      createdAt: { $gte: new Date(Date.now() - CLICK_DEDUPE_MS) },
+    }).catch(() => null);
+    if (!repeat) {
+      await recordCampaignEvent({
+        campaign_id: data.campaign_id,
+        step_id: data.step_id,
+        variant: data.variant,
+        cycle: Number(data.cycle) || 0,
+        email,
+        kind: 'clicked',
+        link,
+      }).catch(() => {});
+      const hot = link === 'paid' || /checkout|pricing|billing|demo/.test(String(data.path || ''));
+      if (hot) {
+        const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
+        await EnterpriseInquiry.updateMany({ email }, { $set: {
+          campaign_sales_ready: true,
+          campaign_id: data.campaign_id || '',
+          campaign_step: data.step_id || '',
+          campaign_variant: data.variant || '',
+        } }).catch(() => {});
+      }
+      if (data.campaign_id) {
+        await EmailCampaignEnrollment.updateOne(
+          { campaign_key: data.campaign_id, email },
+          { $set: { clicked: true } },
+        ).catch(() => {});
+      }
+    }
   }
   const target = new URL(data.path, 'http://nesti.local');
   if (data.campaign_id) target.searchParams.set('campaign_id', data.campaign_id);
@@ -189,15 +217,53 @@ router.get('/email/click', async (req, res) => {
   return res.redirect(absoluteAppUrl(`${target.pathname}${target.search}`));
 });
 
+router.post('/email/visit', async (req, res) => {
+  const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
+  const { recordCampaignEvent } = await import('../services/campaign/campaignLedger.js');
+  const { tokenEmail } = await import('../services/campaign/campaignEligibility.js');
+  const CampaignEvent = (await import('../models/CampaignEvent.js')).default;
+  const data = readCampaignToken(req.body?.token || req.query.token);
+  const page = String(req.body?.page || '').replace(/[^a-z0-9/_-]/gi, '').slice(0, 80);
+  if (!data?.campaign_id || !page || !humanRequest(req)) return res.json({ success: true });
+  const email = await tokenEmail(data);
+  if (!email) return res.json({ success: true });
+  const repeat = await CampaignEvent.exists({
+    campaign_id: data.campaign_id,
+    email,
+    kind: 'visited',
+    detail: page,
+    createdAt: { $gte: new Date(Date.now() - VISIT_DEDUPE_MS) },
+  }).catch(() => null);
+  if (!repeat) {
+    await recordCampaignEvent({
+      campaign_id: data.campaign_id,
+      step_id: data.step_id,
+      variant: data.variant,
+      cycle: Number(data.cycle) || 0,
+      email,
+      kind: 'visited',
+      detail: page,
+      link: data.link === 'free' ? 'free' : data.link === 'paid' ? 'paid' : '',
+    }).catch(() => {});
+  }
+  return res.json({ success: true });
+});
+
 async function handleEmailUnsubscribe(req, res) {
   const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
   const { optOutMarketingEmail, recordCampaignEvent } = await import('../services/campaign/campaignLedger.js');
-  if (req.accepts(['json', 'html']) === 'html') {
-    const { absoluteAppUrl } = await import('../services/email/publicAppOrigin.js');
-    const page = absoluteAppUrl(`/unsubscribe?token=${encodeURIComponent(String(req.query.token || ''))}`);
-    if (page) return res.redirect(page);
+  const token = String(req.query.token || req.body?.token || '');
+  if (req.method !== 'POST') {
+    if (req.accepts(['json', 'html']) === 'html') {
+      const { absoluteAppUrl } = await import('../services/email/publicAppOrigin.js');
+      const page = absoluteAppUrl(`/unsubscribe?token=${encodeURIComponent(token)}`);
+      if (page) return res.redirect(page);
+    }
+    const preview = readCampaignToken(token);
+    if (!preview?.email || preview.kind !== 'unsub') return res.status(404).json({ success: false, message: 'That unsubscribe link is not valid' });
+    return res.json({ success: true, confirm: true, message: 'Confirm to stop marketing emails from Nesti.' });
   }
-  const data = readCampaignToken(req.query.token);
+  const data = readCampaignToken(token);
   if (!data?.email || data.kind !== 'unsub') return res.status(404).json({ success: false, message: 'That unsubscribe link is not valid' });
   await optOutMarketingEmail(data.email, 'campaign');
   const EmailCampaignEnrollment = (await import('../models/EmailCampaignEnrollment.js')).default;
@@ -214,11 +280,13 @@ router.post('/email/unsubscribe', handleEmailUnsubscribe);
 
 router.get('/email/contact', async (req, res) => {
   const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
+  const { tokenEmail } = await import('../services/campaign/campaignEligibility.js');
   const ProspectContact = (await import('../models/ProspectContact.js')).default;
   const data = readCampaignToken(req.query.token);
-  if (!data?.email) return res.json({ success: true, data: null });
-  const contact = await ProspectContact.findOne({ email: String(data.email).toLowerCase() }).select('first_name email').lean();
-  return res.json({ success: true, data: { email: String(data.email).toLowerCase(), first_name: contact?.first_name || '' } });
+  const email = data ? await tokenEmail(data) : '';
+  if (!email) return res.json({ success: true, data: null });
+  const contact = await ProspectContact.findOne({ email }).select('first_name email').lean();
+  return res.json({ success: true, data: { email, first_name: contact?.first_name || '' } });
 });
 
 export default router;

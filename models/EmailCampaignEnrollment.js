@@ -16,9 +16,16 @@ const emailCampaignEnrollmentSchema = new mongoose.Schema({
   next_send_at: { type: Date, default: null, index: true },
   held: { type: Boolean, default: false },
   stopped_by_admin: { type: Boolean, default: false },
+  enrollment_cycle: { type: Number, default: 0 },
+  stop_reason: { type: String, default: '' },
 }, { timestamps: true });
 
 emailCampaignEnrollmentSchema.index({ campaign_key: 1, email: 1 }, { unique: true });
+emailCampaignEnrollmentSchema.index(
+  { email: 1 },
+  { unique: true, partialFilterExpression: { journey: 'acquisition', status: { $in: ['active', 'paused'] } } },
+);
 emailCampaignEnrollmentSchema.index({ status: 1, next_send_at: 1 });
+emailCampaignEnrollmentSchema.index({ email: 1, status: 1 });
 
 export default mongoose.model('EmailCampaignEnrollment', emailCampaignEnrollmentSchema);

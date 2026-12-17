@@ -1,4 +1,4 @@
-import { campaignByKey, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import { resolveCampaign, stepsFor } from '../../services/campaign/campaignCatalog.js';
 import { renderCampaignEmail } from '../../services/campaign/campaignMail.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import { recordCampaignEvent } from '../../services/campaign/campaignLedger.js';
@@ -6,10 +6,13 @@ import { postalFooter } from '../../services/campaign/campaignCore.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
 import User from '../../models/User.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
+import EmailDelivery from '../../models/EmailDelivery.js';
+import { sendBlockReason } from '../../services/campaign/campaignEligibility.js';
 import { campaignNotFound, blockedEmails } from './helpers.js';
+import { enrollCampaignContacts } from './contactActionController.js';
 
 export async function adminCampaignPause(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   if (typeof req.body?.paused !== 'boolean') {
     return res.status(400).json({ success: false, message: 'Say whether the campaign should be paused.' });
@@ -38,7 +41,7 @@ export async function adminCampaignPause(req, res) {
 }
 
 export async function adminCampaignEnd(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   const release = await CampaignRelease.findOne({ key: campaign.key });
   if (!release || release.status !== 'live') return res.status(400).json({ success: false, message: 'Only a live campaign can be ended.' });
@@ -46,11 +49,30 @@ export async function adminCampaignEnd(req, res) {
   release.ended = true;
   release.paused = true;
   await release.save();
-  return res.json({ success: true, data: { ended: true } });
+  const stopped = await EmailCampaignEnrollment.updateMany(
+    { campaign_key: campaign.key, status: { $in: ['active', 'paused'] } },
+    { $set: { status: 'stopped', held: false, stop_reason: 'campaign_ended' } },
+  );
+  await EnterpriseInquiry.updateMany(
+    { campaign_id: campaign.key, campaign_status: { $in: ['active', 'paused'] } },
+    { $set: { campaign_status: 'stopped' } },
+  );
+  const cancelled = await cancelQueuedCampaignEmails(campaign.key);
+  return res.json({ success: true, data: { ended: true, stopped: stopped.modifiedCount || 0, cancelled } });
+}
+
+export async function cancelQueuedCampaignEmails(key) {
+  const safe = String(key || '').replace(/[^a-z0-9_]/gi, '');
+  if (!safe) return 0;
+  const result = await EmailDelivery.updateMany(
+    { source: 'campaign', status: 'queued', idempotency_key: { $regex: `^campaign:${safe}:` } },
+    { $set: { status: 'failed', last_error: 'The campaign ended.', lease_until: null, settled_at: new Date() } },
+  );
+  return result.modifiedCount || 0;
 }
 
 export async function adminCampaignRestart(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
   if (!release || release.status !== 'live') return res.status(400).json({ success: false, message: 'Launch the campaign before restarting contacts.' });
@@ -58,11 +80,16 @@ export async function adminCampaignRestart(req, res) {
   const rows = await EmailCampaignEnrollment.find({ campaign_key: campaign.key, status: { $in: scope }, journey: 'acquisition' }).select('email user_id stopped_by_admin').lean();
   const blocked = await blockedEmails(rows.map((row) => row.email));
   const emails = [];
-  let signedUp = 0;
+  const counts = { blocked: 0, signed_up: 0, paid: 0, no_consent: 0, in_other_campaign: 0 };
   for (const row of rows) {
-    if (blocked.has(row.email)) continue;
-    if (!row.user_id && row.stopped_by_admin !== true && await User.exists({ email: row.email })) {
-      signedUp += 1;
+    if (blocked.has(row.email)) {
+      counts.blocked += 1;
+      continue;
+    }
+    const reason = await sendBlockReason({ email: row.email, userId: row.user_id, campaignKey: campaign.key, elsewhere: true });
+    if (reason) {
+      const bucket = ['suppressed', 'opted_out', 'invalid'].includes(reason) ? 'blocked' : reason;
+      counts[bucket] = (counts[bucket] || 0) + 1;
       continue;
     }
     emails.push(row.email);
@@ -71,25 +98,39 @@ export async function adminCampaignRestart(req, res) {
   const result = emails.length
     ? await EmailCampaignEnrollment.updateMany(
       { campaign_key: campaign.key, email: { $in: emails }, status: { $in: scope } },
-      { $set: { status, step_index: 0, clicked: false, held: false, next_send_at: new Date() } },
+      { $set: { status, step_index: 0, clicked: false, held: false, stop_reason: '', next_send_at: new Date() }, $inc: { enrollment_cycle: 1 } },
     )
     : { modifiedCount: 0 };
   for (const email of emails) {
     await recordCampaignEvent({ campaign_id: campaign.key, email, kind: 'restarted', detail: 'admin' }).catch(() => {});
   }
-  return res.json({ success: true, data: { restarted: result.modifiedCount || 0, skipped: rows.length - emails.length, blocked: rows.filter((row) => blocked.has(row.email)).length, signed_up: signedUp, status } });
+  return res.json({ success: true, data: { restarted: result.modifiedCount || 0, skipped: rows.length - emails.length, ...counts, status } });
 }
 
-export async function adminCampaignLaunch(req, res) {
-  const campaign = campaignByKey(req.params.key);
-  if (!campaign) return campaignNotFound(res);
+export async function launchCampaign(campaign) {
   const existing = await CampaignRelease.findOne({ key: campaign.key }).select('status ended').lean();
   if (existing?.status === 'live' && existing.ended) {
     const release = await CampaignRelease.findOneAndUpdate({ key: campaign.key }, { $set: { ended: false, paused: false } }, { new: true });
-    return res.json({ success: true, data: release });
+    await EmailCampaignEnrollment.updateMany({ campaign_key: campaign.key, status: 'paused', held: { $ne: true } }, { $set: { status: 'active' } });
+    if (!campaign.import_batch) return { ok: true, release };
+    try {
+      const enrollment = await enrollCampaignContacts(campaign, release);
+      return { ok: true, release, enrollment };
+    } catch {
+      return { ok: false, status: 409, message: 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.', data: { enrollment_incomplete: true } };
+    }
+  }
+  if (existing?.status === 'live' && !existing.ended && campaign.import_batch) {
+    const release = await CampaignRelease.findOne({ key: campaign.key });
+    try {
+      const enrollment = await enrollCampaignContacts(campaign, release);
+      return { ok: true, release, enrollment, continued: true };
+    } catch {
+      return { ok: false, status: 409, message: 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.', data: { enrollment_incomplete: true } };
+    }
   }
   if (existing?.status === 'live') {
-    return res.status(409).json({ success: false, message: 'This campaign is already live. Use Pause or Resume.' });
+    return { ok: false, status: 409, message: 'This campaign is already live. Use Pause or Resume.' };
   }
   const steps = stepsFor(campaign);
   const checks = [];
@@ -101,16 +142,43 @@ export async function adminCampaignLaunch(req, res) {
   const plain = renderCampaignEmail(campaign, steps[0], { email: 'alex@example.com', first_name: '' }, 'a');
   const annual = renderCampaignEmail(campaign, steps.find((item) => item.id === 'd15'), { email: 'alex@example.com', first_name: 'Alex' }, 'a');
   const founder = renderCampaignEmail(campaign, steps.find((item) => item.id === 'd21'), { email: 'alex@example.com', first_name: 'Alex' }, 'a');
+  const ravi = renderCampaignEmail(campaign, steps.find((item) => item.theme === 'ravi'), { email: 'alex@example.com', first_name: 'Alex' }, 'a');
   if (plain.html.includes('there')) checks.push('name_fallback');
   if (annual.html.includes('Save 20% with annual billing')) checks.push('annual_terms');
-  if (founder.html.includes('/images/ravinna-report.jpg')) checks.push('absolute_images');
+  if (founder.html.includes('/images/ravinna-report.jpg') && preview.html.includes('/logo/logo.png') && ravi.html.includes('/ravi/hello.webp')) checks.push('absolute_images');
   const required = ['eleven_steps', 'unsubscribe', 'postal', 'tracked_links', 'name_fallback', 'annual_terms', 'absolute_images'];
   const missing = required.filter((id) => !checks.includes(id));
-  if (missing.length) return res.status(400).json({ success: false, message: 'Launch checks failed.', data: { checks, missing } });
+  if (missing.length) return { ok: false, status: 400, message: 'Launch checks failed.', data: { checks, missing } };
   const release = await CampaignRelease.findOneAndUpdate(
     { key: campaign.key },
     { $set: { status: 'live', paused: false, checks, launched_at: new Date() } },
     { upsert: true, new: true },
   );
-  return res.json({ success: true, data: release });
+  if (campaign.import_batch) {
+    try {
+      const enrollment = await enrollCampaignContacts(campaign, release);
+      return { ok: true, release, enrollment };
+    } catch {
+      return { ok: false, status: 409, message: 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.', data: { enrollment_incomplete: true } };
+    }
+  }
+  return { ok: true, release };
+}
+
+export async function startBatchCampaign(key) {
+  const campaign = await resolveCampaign(key);
+  if (!campaign?.import_batch) return { key, started: false, message: 'Campaign not found.' };
+  const outcome = await launchCampaign(campaign);
+  if (!outcome.ok) return { key, name: campaign.name, started: false, status: outcome.data?.enrollment_incomplete ? 'live' : 'draft', message: outcome.message, incomplete: Boolean(outcome.data?.enrollment_incomplete), missing: outcome.data?.missing || [] };
+  return { key, name: campaign.name, started: true, status: 'live', enrolled: outcome.enrollment?.enrolled || 0, skipped: outcome.enrollment?.skipped || null };
+}
+
+export async function adminCampaignLaunch(req, res) {
+  const campaign = await resolveCampaign(req.params.key);
+  if (!campaign) return campaignNotFound(res);
+  const outcome = await launchCampaign(campaign);
+  if (!outcome.ok) return res.status(outcome.status).json({ success: false, message: outcome.message, ...(outcome.data ? { data: outcome.data } : {}) });
+  if (!outcome.enrollment) return res.json({ success: true, data: outcome.release });
+  const data = typeof outcome.release.toObject === 'function' ? outcome.release.toObject() : { ...outcome.release };
+  return res.json({ success: true, data: { ...data, enrollment: outcome.enrollment } });
 }

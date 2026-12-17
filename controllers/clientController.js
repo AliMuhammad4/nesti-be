@@ -503,7 +503,8 @@ export async function createClientSubscriptionCheckout(req, res) {
       });
     }
 
-    const result = await createClientCheckoutSession(userId, tier, billingPeriod);
+    const { touchFromToken } = await import('../services/campaign/campaignJourney.js');
+    const result = await createClientCheckoutSession(userId, tier, billingPeriod, touchFromToken(req.body?.campaign_token));
 
     return res.json({
       success: true,

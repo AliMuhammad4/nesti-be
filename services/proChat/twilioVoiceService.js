@@ -58,13 +58,29 @@ export async function confirmTwilioTrunk({ sip = null, trunkId = text(process.en
   const host = liveKitHttpUrl();
   const apiKey = text(process.env.LIVEKIT_API_KEY);
   const apiSecret = text(process.env.LIVEKIT_API_SECRET);
-  const client = sip || (host && apiKey && apiSecret ? new SipClient(host, apiKey, apiSecret) : null);
+  const client = sip || (host && apiKey && apiSecret
+    ? new SipClient(host, apiKey, apiSecret, { requestTimeout: 20, failover: false })
+    : null);
   if (!client) return sipStatus('not connected', { Configuration: 'missing' });
   let trunks;
-  try {
-    trunks = await client.listSipOutboundTrunk({ trunkIds: [id] });
-  } catch (error) {
-    return sipStatus('not connected', { Reason: text(error?.message) || 'LiveKit did not answer' });
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      trunks = await client.listSipOutboundTrunk({ trunkIds: [id] });
+      lastError = null;
+      break;
+    } catch (error) {
+      lastError = error;
+      const reason = text(error?.message);
+      if (attempt === 0 && /timeout|aborted/i.test(reason)) continue;
+      break;
+    }
+  }
+  if (lastError) {
+    const reason = /timeout|aborted/i.test(text(lastError?.message))
+      ? 'LiveKit did not answer in time'
+      : text(lastError?.message) || 'LiveKit did not answer';
+    return sipStatus('not connected', { Reason: reason });
   }
   const trunk = (trunks || []).find((item) => text(item?.sipTrunkId) === id);
   if (!trunk) return sipStatus('not connected', { Trunk: 'not found' });

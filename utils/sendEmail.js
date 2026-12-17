@@ -1,6 +1,22 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Resend } from 'resend';
 import logger from './logger.js';
 import { supportEmail } from '../constants/support.js';
+
+const EMAIL_ICON_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../frontend/public/email');
+const EMAIL_ICONS = ['home', 'message', 'calendar', 'chart', 'check'];
+
+async function inlineIconAttachments(html) {
+  const needed = EMAIL_ICONS.filter((name) => String(html || '').includes(`cid:nesti-icon-${name}`));
+  return Promise.all(needed.map(async (name) => ({
+    filename: `icon-${name}.png`,
+    content: await readFile(path.join(EMAIL_ICON_DIR, `icon-${name}.png`)),
+    contentType: 'image/png',
+    contentId: `nesti-icon-${name}`,
+  })));
+}
 
 export function isResendConfigured() {
   return Boolean(process.env.RESEND_API_KEY && process.env.RESEND_FROM_EMAIL);
@@ -103,12 +119,15 @@ const sendEmail = async (options) => {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const controller = idempotencyKey ? new AbortController() : null;
+        const html = options.htmlMessage || `<p>${escapeHtml(options.message)}</p>`;
+        const attachments = await inlineIconAttachments(html);
         const payload = {
           from: getFromAddress(),
           to: [options.email],
           subject: options.subject,
           text: options.message,
-          html: options.htmlMessage || `<p>${escapeHtml(options.message)}</p>`,
+          html,
+          ...(attachments.length ? { attachments } : {}),
           ...(replyTo ? { replyTo } : {}),
           ...(options.headers ? { headers: options.headers } : {}),
         };

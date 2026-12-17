@@ -59,14 +59,21 @@ export async function optOutMarketingEmail(email, source = 'campaign') {
 }
 
 export async function recordCampaignEvent(fields) {
-  return CampaignEvent.create({
-    campaign_id: fields.campaign_id || '',
-    step_id: fields.step_id || '',
-    variant: fields.variant || 'a',
-    email: String(fields.email || '').toLowerCase(),
-    kind: fields.kind,
-    message_id: String(fields.message_id || ''),
-    occurred_at: fields.occurred_at || null,
-    detail: String(fields.detail || '').slice(0, 500),
-  });
+  try {
+    return await CampaignEvent.create({
+      campaign_id: fields.campaign_id || '',
+      step_id: fields.step_id || '',
+      variant: fields.variant || 'a',
+      cycle: Number(fields.cycle) || 0,
+      email: String(fields.email || '').toLowerCase(),
+      kind: fields.kind,
+      message_id: String(fields.message_id || ''),
+      occurred_at: fields.occurred_at || null,
+      detail: String(fields.detail || '').slice(0, 500),
+      link: String(fields.link || ''),
+    });
+  } catch (error) {
+    if (error?.code === 11000) return null;
+    throw error;
+  }
 }

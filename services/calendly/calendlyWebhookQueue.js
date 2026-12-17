@@ -91,8 +91,14 @@ async function runWorker() {
     try {
       doc = await claimNextEvent();
     } catch (err) {
-      logger.warn('Calendly webhook queue: claim failed', { op: 'calendly.webhook.async', error: err?.message });
-      return;
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        doc = await claimNextEvent();
+      } catch (retryErr) {
+        const reason = retryErr?.message || err?.message || 'database did not answer';
+        logger.warn(`Calendly webhook queue: claim failed. ${reason}`);
+        return;
+      }
     }
     if (!doc) return;
     await processClaimedEvent(doc);

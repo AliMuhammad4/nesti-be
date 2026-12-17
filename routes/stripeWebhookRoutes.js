@@ -162,6 +162,13 @@ async function processStripeEvent(event) {
       } else {
         result = await syncStripeSubscription(stripeSub, { last_stripe_event_id: event.id, eventCreated: event.created });
       }
+      try {
+        const { backfillPaymentAttribution } = await import('../services/campaign/campaignJourney.js');
+        const customerId = String(typeof stripeSub?.customer === 'object' ? stripeSub.customer?.id || '' : stripeSub?.customer || '');
+        if (customerId) await backfillPaymentAttribution({ customerId });
+      } catch (error) {
+        logger.warn('Campaign payment backfill skipped', { error: error?.message });
+      }
       break;
     }
     case 'subscription_schedule.created':

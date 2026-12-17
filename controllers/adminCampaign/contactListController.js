@@ -1,4 +1,4 @@
-import { campaignByKey, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import { importedBatches, resolveCampaign, stepsFor } from '../../services/campaign/campaignCatalog.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import ProspectContact from '../../models/ProspectContact.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
@@ -7,7 +7,7 @@ import { campaignNotFound, normalEmail } from './helpers.js';
 import { GLOBAL_CONTACT_STATUSES, ROLE_CAMPAIGN_KEY, globalContactRows, enrolledOnlyRows, newContactCounts } from './contactRows.js';
 
 export async function adminCampaignContacts(req, res) {
-  const campaign = campaignByKey(req.params.key);
+  const campaign = await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
   const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
@@ -18,7 +18,7 @@ export async function adminCampaignContacts(req, res) {
   const [enrollments, imported, globalRows] = await Promise.all([
     EmailCampaignEnrollment.find(base).sort({ createdAt: -1 })
       .select('email first_name status step_index variant next_send_at clicked createdAt held stopped_by_admin user_id').lean(),
-    ProspectContact.countDocuments({ role: campaign.role, consent_basis: { $ne: '' } }),
+    ProspectContact.countDocuments(campaign.import_batch ? { import_batch: campaign.import_batch, consent_basis: { $ne: '' } } : { role: campaign.role, import_batch: { $nin: await importedBatches() }, consent_basis: { $ne: '' } }),
     globalContactRows(),
   ]);
   const enrolledBy = new Map(enrollments.map((row) => [normalEmail(row.email), row]));

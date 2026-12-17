@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import { defaultCampaignContent } from './campaignCopy.js';
+import CampaignRelease from '../../models/CampaignRelease.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -25,6 +27,57 @@ export const CAMPAIGNS = [
 
 export function campaignByKey(key) {
   return CAMPAIGNS.find((row) => row.key === key) || null;
+}
+
+export const CAMPAIGN_NAMES = { realtors: 'Agents', mortgage_brokers: 'Brokers', lawyers: 'Lawyers', clients: 'Clients' };
+
+export function importedCampaign(release) {
+  const base = CAMPAIGNS.find((row) => row.role === release?.role);
+  if (!release?.key || !release.import_batch || !base) return null;
+  return { ...base, key: release.key, name: release.name || release.key, base_key: base.key, import_batch: release.import_batch, type: String(release.key).startsWith('sel_') ? 'selection' : 'import' };
+}
+
+export async function importedCampaigns() {
+  const rows = await CampaignRelease.find({ import_batch: { $nin: ['', null] } }).sort({ createdAt: 1 }).lean();
+  return rows.map(importedCampaign).filter(Boolean);
+}
+
+export async function importedBatches() {
+  return (await importedCampaigns()).map((row) => row.import_batch);
+}
+
+export async function allCampaigns() {
+  return [...CAMPAIGNS, ...(await importedCampaigns())];
+}
+
+export async function resolveCampaign(key) {
+  const fixed = campaignByKey(key);
+  if (fixed) return fixed;
+  const value = String(key || '');
+  if (!value) return null;
+  return importedCampaign(await CampaignRelease.findOne({ key: value }).lean());
+}
+
+export function roleLabel(role) {
+  const base = CAMPAIGNS.find((row) => row.role === role);
+  return base ? CAMPAIGN_NAMES[base.key] : String(role || '');
+}
+
+export function batchCampaignName(baseName, role, kind) {
+  const label = roleLabel(role);
+  const base = String(baseName || '').trim().slice(0, 80);
+  if (base) return `${base} · ${label}`;
+  const day = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'Asia/Karachi' });
+  return `${label} ${kind} · ${day}`;
+}
+
+export function newBatchCampaign(prefix, role, name) {
+  const batch = crypto.randomBytes(6).toString('hex');
+  return { key: `${prefix}_${batch}`, name, role, import_batch: batch, status: 'draft' };
+}
+
+export function campaignLabel(campaign) {
+  return campaign?.name || CAMPAIGN_NAMES[campaign?.key] || campaign?.key || '';
 }
 
 export function stepsFor(campaign) {

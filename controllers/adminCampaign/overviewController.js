@@ -1,4 +1,5 @@
-import { CAMPAIGNS, campaignByKey, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import { allCampaigns, campaignLabel, importedBatches, resolveCampaign, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import CampaignRelease from '../../models/CampaignRelease.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import ProspectContact from '../../models/ProspectContact.js';
@@ -11,19 +12,20 @@ import EmailDelivery from '../../models/EmailDelivery.js';
 import CampaignTemplate from '../../models/CampaignTemplate.js';
 import { campaignStats } from '../../services/campaign/campaignStats.js';
 import { nextWeekdayWindow } from '../../services/campaign/campaignSchedule.js';
+import { campaignDeliveryKey } from '../../services/campaign/campaignCore.js';
 import { TORONTO, campaignNotFound, releaseRows, releaseMap, sendMoment } from './helpers.js';
 
-async function overviewActions(now, releaseByKey) {
-  const keys = CAMPAIGNS.map((c) => c.key);
+async function overviewActions(now, releaseByKey, campaigns) {
+  const keys = campaigns.map((c) => c.key);
   const [enrollments, clickerEmails, drafts, published] = await Promise.all([
-    EmailCampaignEnrollment.find({ status: 'active', campaign_key: { $in: keys } }).select('campaign_key email variant step_index next_send_at').lean(),
+    EmailCampaignEnrollment.find({ status: 'active', campaign_key: { $in: keys } }).select('campaign_key email variant step_index next_send_at enrollment_cycle').lean(),
     CampaignEvent.distinct('email', { kind: 'clicked', campaign_id: { $in: keys } }),
     CampaignTemplate.find({ campaign_key: { $in: keys }, status: 'draft' }).select('campaign_key step_id variant revision').lean(),
     CampaignTemplate.find({ campaign_key: { $in: keys }, status: 'published' }).select('campaign_key step_id variant revision').lean(),
   ]);
   const currentKey = (row) => {
-    const step = stepsFor(CAMPAIGNS.find((item) => item.key === row.campaign_key))[row.step_index];
-    return step ? `campaign:${row.campaign_key}:${step.id}:${row.email}:${row.variant}` : '';
+    const step = stepsFor(campaigns.find((item) => item.key === row.campaign_key))[row.step_index];
+    return step ? campaignDeliveryKey(row.campaign_key, step.id, row.email, row.variant, row.enrollment_cycle) : '';
   };
   const inFlight = new Set((await EmailDelivery.find({
     source: 'campaign',
@@ -76,7 +78,8 @@ async function overviewActions(now, releaseByKey) {
 
 export async function adminCampaignOverview(req, res) {
   const requested = String(req.query?.campaign || '');
-  const scope = CAMPAIGNS.some((c) => c.key === requested) ? [requested] : [];
+  const campaigns = await allCampaigns();
+  const scope = campaigns.some((c) => c.key === requested) ? [requested] : [];
   const now = new Date();
   const [stats, releases, enrollmentCounts, stepCounts] = await Promise.all([
     campaignStats(scope),
@@ -89,7 +92,20 @@ export async function adminCampaignOverview(req, res) {
   ]);
   const { totals, roles } = stats;
   const releaseByKey = releaseMap(releases);
-  const actions = await overviewActions(now, releaseByKey);
+  const actions = await overviewActions(now, releaseByKey, campaigns);
+  const enrolledByKey = new Map();
+  for (const row of enrollmentCounts) enrolledByKey.set(row._id?.key, (enrolledByKey.get(row._id?.key) || 0) + row.count);
+  const waitingBatches = campaigns.filter((c) => c.import_batch && !enrolledByKey.get(c.key)).map((c) => c.import_batch);
+  const [enrolledEmails, activeEmails, waitingEmails] = await Promise.all([
+    EmailCampaignEnrollment.distinct('email'),
+    EmailCampaignEnrollment.distinct('email', { status: { $in: ['active', 'paused'] } }),
+    waitingBatches.length ? ProspectContact.distinct('email', { import_batch: { $in: waitingBatches } }) : [],
+  ]);
+  const lower = (list) => list.map((email) => String(email || '').toLowerCase()).filter(Boolean);
+  const enrolledSet = new Set(lower(enrolledEmails));
+  const peopleSet = new Set([...enrolledSet, ...lower(waitingEmails)]);
+  const peopleActive = new Set(lower(activeEmails)).size;
+  const people = { total: peopleSet.size, enrolled: enrolledSet.size, active: peopleActive, finished: Math.max(0, enrolledSet.size - peopleActive), waiting: peopleSet.size - enrolledSet.size };
   return res.json({
     success: true,
     data: {
@@ -104,10 +120,14 @@ export async function adminCampaignOverview(req, res) {
       paused: totals.paused,
       totals,
       roles,
+      people,
       daily: stats.daily,
       actions,
-      campaigns: CAMPAIGNS.map((c) => ({
+      campaigns: campaigns.map((c) => ({
         key: c.key,
+        name: campaignLabel(c),
+        type: c.type || 'role',
+        import_batch: c.import_batch || '',
         role: c.role,
         audience: c.audience,
         status: releaseByKey.get(c.key)?.status || 'draft',
@@ -127,17 +147,108 @@ export async function adminCampaignOverview(req, res) {
 
 export async function adminCampaignAnalytics(req, res) {
   const all = req.params.key === 'all';
-  const campaign = all ? { key: 'all' } : campaignByKey(req.params.key);
+  const campaign = all ? { key: 'all' } : await resolveCampaign(req.params.key);
   if (!campaign) return campaignNotFound(res);
-  const keys = all ? CAMPAIGNS.map((item) => item.key) : [campaign.key];
+  const keys = all ? (await allCampaigns()).map((item) => item.key) : [campaign.key];
+  const paged = ['page', 'limit', 'search'].some((name) => req.query[name] !== undefined);
   const [stats, events] = await Promise.all([
-    campaignStats(keys, { historyLimit: 100 }),
+    campaignStats(keys, { historyLimit: paged ? Number.MAX_SAFE_INTEGER : 100 }),
     CampaignEvent.aggregate([
       { $match: { campaign_id: { $in: keys } } },
       { $group: { _id: { step: '$step_id', variant: '$variant', kind: '$kind' }, count: { $sum: 1 } } },
     ]),
   ]);
-  return res.json({ success: true, data: { events, totals: stats.totals, steps: stats.steps, daily: stats.daily, history: stats.history, total_sends: stats.total_sends } });
+  if (!paged) return res.json({ success: true, data: { events, totals: stats.totals, by_role: stats.by_role, variants: stats.variants, steps: stats.steps, daily: stats.daily, history: stats.history, total_sends: stats.total_sends } });
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+  const search = String(req.query.search || '').trim().slice(0, 80).toLowerCase();
+  const emails = [...new Set(stats.history.map((row) => String(row.email || '').toLowerCase()))];
+  const [enrollments, prospects, inquiries] = emails.length ? await Promise.all([
+    EmailCampaignEnrollment.find({ campaign_key: { $in: keys }, email: { $in: emails } }).select('campaign_key email first_name user_id').lean(),
+    ProspectContact.find({ email: { $in: emails } }).select('email first_name last_name').lean(),
+    EnterpriseInquiry.find({ email: { $in: emails } }).select('email full_name').lean(),
+  ]) : [[], [], []];
+  const linkedIds = [...new Set(enrollments.filter((row) => row.user_id).map((row) => String(row.user_id)))];
+  const accounts = emails.length ? await User.find({ $or: [{ email: { $in: emails } }, { _id: { $in: linkedIds } }] }).select('email first_name last_name').lean() : [];
+  const enrollmentBy = new Map(enrollments.map((row) => [row.campaign_key + '|' + String(row.email || '').toLowerCase(), row]));
+  const prospectBy = new Map(prospects.map((row) => [String(row.email || '').toLowerCase(), row]));
+  const inquiryBy = new Map(inquiries.map((row) => [String(row.email || '').toLowerCase(), row]));
+  const accountByEmail = new Map(accounts.map((row) => [String(row.email || '').toLowerCase(), row]));
+  const accountById = new Map(accounts.map((row) => [String(row._id), row]));
+  const named = stats.history.map((row) => {
+    const email = String(row.email || '').toLowerCase();
+    const enrollment = enrollmentBy.get(row.campaign_id + '|' + email);
+    const prospect = prospectBy.get(email);
+    const account = (enrollment && enrollment.user_id && accountById.get(String(enrollment.user_id))) || accountByEmail.get(email);
+    const name = (prospect ? [prospect.first_name, prospect.last_name].filter(Boolean).join(' ') : '') || (inquiryBy.get(email) && inquiryBy.get(email).full_name) || (enrollment && enrollment.first_name) || (account ? [account.first_name, account.last_name].filter(Boolean).join(' ') : '');
+    return { ...row, name };
+  });
+  const matched = search ? named.filter((row) => String(row.email || '').toLowerCase().includes(search) || String(row.name || '').toLowerCase().includes(search)) : named;
+  const pages = Math.max(1, Math.ceil(matched.length / limit));
+  const page = Math.min(pages, Math.max(1, parseInt(req.query.page, 10) || 1));
+  const history = matched.slice((page - 1) * limit, page * limit);
+  return res.json({ success: true, data: { events, totals: stats.totals, by_role: stats.by_role, variants: stats.variants, steps: stats.steps, daily: stats.daily, history, total_sends: stats.total_sends, history_total: matched.length, history_page: page, history_pages: pages, history_limit: limit } });
+}
+
+async function campaignSummaries(list) {
+  const keys = list.map((c) => c.key);
+  const batches = list.map((c) => c.import_batch).filter(Boolean);
+  const allBatches = await importedBatches();
+  const [releases, counts, imported, byRole] = await Promise.all([
+    CampaignRelease.find({ key: { $in: keys } }).select('key status paused ended launched_at createdAt').lean(),
+    EmailCampaignEnrollment.aggregate([
+      { $match: { campaign_key: { $in: keys } } },
+      { $group: { _id: { key: '$campaign_key', status: '$status' }, count: { $sum: 1 } } },
+    ]),
+    batches.length ? ProspectContact.aggregate([
+      { $match: { import_batch: { $in: batches } } },
+      { $group: { _id: '$import_batch', count: { $sum: 1 } } },
+    ]) : [],
+    ProspectContact.aggregate([
+      { $match: { import_batch: { $nin: allBatches } } },
+      { $group: { _id: '$role', count: { $sum: 1 } } },
+    ]),
+  ]);
+  const roleBy = new Map(byRole.map((row) => [row._id, row.count]));
+  const releaseBy = new Map(releases.map((row) => [row.key, row]));
+  const importedBy = new Map(imported.map((row) => [row._id, row.count]));
+  return list.map((c) => {
+    const release = releaseBy.get(c.key);
+    const mine = counts.filter((row) => row._id?.key === c.key);
+    const total = (status) => mine.filter((row) => !status || row._id?.status === status).reduce((sum, row) => sum + row.count, 0);
+    return {
+      key: c.key,
+      name: campaignLabel(c),
+      type: c.type || 'role',
+      role: c.role,
+      audience: c.audience,
+      base_key: c.base_key || c.key,
+      import_batch: c.import_batch || '',
+      status: release?.status || 'draft',
+      paused: Boolean(release?.paused),
+      ended: Boolean(release?.ended),
+      launched_at: release?.launched_at || null,
+      created_at: release?.createdAt || null,
+      contacts_imported: c.import_batch ? importedBy.get(c.import_batch) || 0 : null,
+      contacts: c.import_batch ? importedBy.get(c.import_batch) || 0 : roleBy.get(c.role) || 0,
+      enrolled: total(''),
+      completed_contacts: total('completed'),
+      stopped_contacts: total('stopped'),
+      active_contacts: total('active'),
+      paused_contacts: total('paused'),
+    };
+  });
+}
+
+export async function adminCampaignList(_req, res) {
+  const data = await campaignSummaries(await allCampaigns());
+  return res.json({ success: true, data });
+}
+
+export async function adminCampaignDetail(req, res) {
+  const campaign = await resolveCampaign(req.params.key);
+  if (!campaign) return campaignNotFound(res);
+  const [summary] = await campaignSummaries([campaign]);
+  return res.json({ success: true, data: { ...summary, steps: stepsFor(campaign).map((step) => ({ id: step.id, day: step.day + 1, subject: step.subject })) } });
 }
 
 export async function adminCampaignAudiences(_req, res) {

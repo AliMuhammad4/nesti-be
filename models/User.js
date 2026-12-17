@@ -140,6 +140,7 @@ const userSchema = new mongoose.Schema({
     campaign_id: { type: String, default: '' },
     step_id: { type: String, default: '' },
     variant: { type: String, default: '' },
+    link: { type: String, default: '' },
     tier: { type: String, default: '' },
     billing_period: { type: String, default: '' },
     token: { type: String, default: '' },

@@ -1,4 +1,4 @@
-export { adminCampaignOverview, adminCampaignAnalytics, adminCampaignAudiences } from './adminCampaign/overviewController.js';
+export { adminCampaignOverview, adminCampaignAnalytics, adminCampaignAudiences, adminCampaignList, adminCampaignDetail } from './adminCampaign/overviewController.js';
 export {
   adminCampaignPreview,
   adminCampaignTemplate,
@@ -9,5 +9,6 @@ export { adminCampaignPause, adminCampaignEnd, adminCampaignRestart, adminCampai
 export { adminCampaignContacts, adminGlobalContacts } from './adminCampaign/contactListController.js';
 export { adminCampaignEnrollNew, adminCampaignContactAction, adminCampaignAddContact } from './adminCampaign/contactActionController.js';
 export { adminCampaignContactTimeline } from './adminCampaign/contactTimelineController.js';
+export { adminCampaignContactToSalesLead } from './adminCampaign/salesLeadController.js';
 export { adminGetPromotion, adminSavePromotion } from './adminCampaign/promotionController.js';
-export { adminImportProspects } from './adminCampaign/importController.js';
+export { adminImportProspects, adminCampaignFromContacts } from './adminCampaign/importController.js';

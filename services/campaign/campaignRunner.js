@@ -103,8 +103,11 @@ export async function sendDueCampaignBatch(now = new Date()) {
     campaign_key: { $in: [...usage.keys()] },
     next_send_at: { $lte: now },
   }).sort({ next_send_at: 1 }).limit(25);
+  const annualPercent = await activeAnnualPercent();
+  const contentCache = new Map();
   let sent = 0;
   for (const row of due) {
+    await new Promise((resolve) => setImmediate(resolve));
     const campaign = campaigns.get(row.campaign_key);
     const today = usage.get(row.campaign_key);
     if (!campaign || !today || today.sent >= today.cap) continue;
@@ -167,6 +170,12 @@ export async function sendDueCampaignBatch(now = new Date()) {
       if (!(await CampaignEvent.exists({ ...eventKey, kind: 'failed', occurred_at: failedAt }))) {
         await recordCampaignEvent({ ...eventFields, kind: 'failed', occurred_at: failedAt, detail: delivery.last_error });
       }
+      if (delivery.status === 'uncertain') {
+        row.status = 'stopped';
+        row.stop_reason = 'uncertain_delivery';
+        await row.save();
+        continue;
+      }
       const failures = await CampaignEvent.countDocuments({ ...eventKey, kind: 'failed' });
       if (failures >= 3) {
         row.status = 'stopped';
@@ -180,8 +189,10 @@ export async function sendDueCampaignBatch(now = new Date()) {
       }
     }
     const person = { ...row.toObject(), first_name: await currentFirstName(row) };
-    const content = await publishedContent(campaign, step, row.variant);
-    const rendered = renderCampaignEmail(campaign, step, person, row.variant, { content, annualPercent: await activeAnnualPercent() });
+    const contentKey = `${campaign.key}|${step.id}|${row.variant || 'a'}`;
+    const content = contentCache.has(contentKey) ? contentCache.get(contentKey) : await publishedContent(campaign, step, row.variant);
+    contentCache.set(contentKey, content);
+    const rendered = renderCampaignEmail(campaign, step, person, row.variant, { content, annualPercent });
     let result = null;
     try {
       result = await enqueueEmail({
@@ -274,6 +285,7 @@ async function runCampaignTick() {
         $or: [
           { _id: { $regex: /^campaign:\d/ }, started_at: { $lt: dayAgo } },
           { _id: { $regex: /^from-contacts:/ }, started_at: { $lt: dayAgo } },
+          { _id: { $regex: /^import:/ }, updated_at: { $lt: dayAgo } },
         ],
       });
     }

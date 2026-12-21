@@ -9,21 +9,22 @@ export const GLOBAL_CONTACT_STATUSES = ['new', 'active', 'paused', 'completed', 
 
 export const ROLE_CAMPAIGN_KEY = Object.fromEntries(CAMPAIGNS.map((c) => [c.role, c.key]));
 
-export async function globalContactRows() {
+export async function loadGlobalContactBundle() {
   const [prospects, enrollments, releases, campaigns] = await Promise.all([
     ProspectContact.find({}).sort({ createdAt: -1 }).lean(),
-    EmailCampaignEnrollment.find({ journey: 'acquisition' }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
+    EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
     releaseRows(),
     allCampaigns(),
   ]);
   const batchKey = new Map(campaigns.filter((item) => item.import_batch).map((item) => [item.import_batch, item.key]));
+  const campaignByKey = new Map(campaigns.map((item) => [item.key, item]));
   const enrolled = new Map(enrollments.map((row) => [`${row.campaign_key}|${row.email}`, row]));
   const releaseByKey = releaseMap(releases);
   const now = Date.now();
-  return prospects.map((row) => {
+  const rows = prospects.map((row) => {
     const email = normalEmail(row.email);
     const campaignKey = (row.import_batch && batchKey.get(row.import_batch)) || ROLE_CAMPAIGN_KEY[row.role] || '';
-    const campaign = campaigns.find((item) => item.key === campaignKey) || null;
+    const campaign = campaignByKey.get(campaignKey) || null;
     const enrollment = campaignKey ? enrolled.get(`${campaignKey}|${email}`) : null;
     const release = releaseByKey.get(campaignKey);
     const consented = Boolean(row.consent_basis) && consentIsCurrent(row, now);
@@ -48,15 +49,21 @@ export async function globalContactRows() {
       joined_at: enrollment?.createdAt || null,
     };
   });
+  return { rows, enrollments, releases, campaigns };
 }
 
-export async function enrolledOnlyRows(prospectRows) {
+export async function globalContactRows() {
+  return (await loadGlobalContactBundle()).rows;
+}
+export async function enrolledOnlyRows(prospectRows, bundle = null) {
   const seen = new Set(prospectRows.map((row) => `${row.campaign_key}|${row.email}`));
-  const [enrollments, releases, campaigns] = await Promise.all([
-    EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
-    releaseRows(),
-    allCampaigns(),
-  ]);
+  const [enrollments, releases, campaigns] = bundle
+    ? [bundle.enrollments, bundle.releases, bundle.campaigns]
+    : await Promise.all([
+      EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
+      releaseRows(),
+      allCampaigns(),
+    ]);
   const roleByKey = Object.fromEntries(campaigns.map((item) => [item.key, item.role]));
   const releaseByKey = releaseMap(releases);
   const extra = enrollments.filter((row) => roleByKey[row.campaign_key] && !seen.has(`${row.campaign_key}|${normalEmail(row.email)}`));

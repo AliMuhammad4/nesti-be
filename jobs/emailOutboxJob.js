@@ -38,7 +38,7 @@ const RESET_SOURCE = 'auth_reset';
 const RESET_LIFE_MS = 10 * 60 * 1000;
 
 function listUnsubscribe(delivery) {
-  if (delivery?.source === 'campaign' && delivery.recipient) {
+  if (CAMPAIGN_LANE_SOURCES.includes(delivery?.source) && delivery.recipient) {
     const url = absoluteAppUrl(`/api/public/email/unsubscribe?token=${encodeURIComponent(unsubscribeToken(delivery.recipient))}`);
     return url ? { 'List-Unsubscribe': `<${url}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } : undefined;
   }
@@ -648,6 +648,7 @@ export async function drainEmailOutbox(limit = BATCH) {
       outcomes.forEach((outcome) => {
         if (Object.prototype.hasOwnProperty.call(tally, outcome)) tally[outcome] += 1;
       });
+      await new Promise((resolve) => setImmediate(resolve));
     }
     handled = claimed.length;
   } finally {

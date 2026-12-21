@@ -1,3 +1,4 @@
+import logger from '../../utils/logger.js';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import User from '../../models/User.js';
@@ -493,11 +494,12 @@ export const verifyEmailService = async ({ verificationToken, otp, invite_token 
   }
 
   const { stopJourneys } = await import('../campaign/campaignJourney.js');
-  await stopJourneys(user.email, { paid: false });
+  await stopJourneys(user.email, { paid: false, userId: user._id });
 
-  // Sent in the background; a failed send never blocks sign-up or verification.
   const { sendFreeOnboarding } = await import('../campaign/campaignLifecycle.js');
-  void sendFreeOnboarding(user);
+  void sendFreeOnboarding(user).catch((error) => {
+    logger.warn('Free onboarding email failed on signup', { userId: String(user._id), error: error?.message });
+  });
 
   if (isProfessionalRole(user.role)) {
     const existingProfile = await ProfessionalProfile.findOne({ user_id: user._id });

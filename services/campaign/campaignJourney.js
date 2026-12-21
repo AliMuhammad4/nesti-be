@@ -8,14 +8,16 @@ import { readCampaignToken } from './campaignCore.js';
 
 const ID_PATTERN = /^[a-f0-9]{24}$/i;
 
-export async function stopJourneys(email, { paid = false } = {}) {
+export async function stopJourneys(email, { paid = false, userId = null } = {}) {
   const address = String(email || '').trim().toLowerCase();
   if (!address) return;
   const open = { $in: ['active', 'paused'] };
   const filter = paid
     ? { email: address, status: open }
-    : { email: address, status: open, journey: 'acquisition' };
-  await EmailCampaignEnrollment.updateMany(filter, { $set: { status: 'stopped' } });
+    : { email: address, status: open, journey: { $in: ['acquisition', '', null] } };
+  const patch = { status: 'stopped', stop_reason: paid ? 'paid' : 'signed_up' };
+  if (userId) patch.user_id = userId;
+  await EmailCampaignEnrollment.updateMany(filter, { $set: patch });
 }
 
 export function touchFromToken(token) {

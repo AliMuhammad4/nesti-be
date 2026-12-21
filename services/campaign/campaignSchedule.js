@@ -26,7 +26,7 @@ export function zoneForRegion(region) {
   const raw = String(region || '').trim().toLowerCase();
   if (!raw) return 'America/Toronto';
   if (ZONES[raw]) return ZONES[raw];
-  const hit = Object.keys(ZONES).find((key) => raw.includes(key));
+  const hit = Object.keys(ZONES).find((key) => (key.length > 2 ? raw.includes(key) : new RegExp(`\\b${key}\\b`).test(raw)));
   return hit ? ZONES[hit] : 'America/Toronto';
 }
 

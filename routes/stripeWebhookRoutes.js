@@ -203,7 +203,9 @@ async function processStripeEvent(event) {
       return null;
   }
 
-  await notifyBillingStripeEvent(event);
+  setImmediate(() => {
+    void notifyBillingStripeEvent(event).catch((err) => logger.warn('Stripe billing notification skipped', { event_id: event?.id, error: err?.message }));
+  });
   return result;
 }
 

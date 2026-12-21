@@ -195,9 +195,9 @@ function shell(title, inner, email) {
   });
 }
 
-async function sendJourney({ email, subject, html, text, key, source = 'campaign_journey' }) {
+async function sendJourney({ email, subject, html, text, key, source = 'campaign_journey', skipCap = false }) {
   if (await isSuppressed(email)) return false;
-  if (!(await underDailyCap(email))) return false;
+  if (!skipCap && !(await underDailyCap(email))) return false;
   const result = await enqueueEmail({
     email,
     subject,
@@ -593,6 +593,7 @@ export async function sendFreeOnboarding(user, now = new Date()) {
     html: shell(subject, `<p>Hi ${safeName(user.first_name)},</p><p>${{ now: 'Welcome to Nesti. Complete your profile so the right people can find you.', day2: 'A complete profile leads to better connections.', day4: 'Your next connection is waiting on Nesti.', day7: 'Your free membership is only the beginning. A paid membership opens more of Nesti.', day14: 'Based on how you use Nesti, here is a membership worth exploring.' }[id]}</p>${ctaButton(link, id === 'now' || id === 'day2' ? 'Complete my profile' : id === 'day4' ? 'Open Nesti' : 'Explore memberships')}`, user.email),
     text: `${subject}\n${link}`,
     key,
+    skipCap: id === 'now',
   });
 }
 
@@ -695,16 +696,25 @@ export async function sendClickFollowup(now = new Date()) {
   return sent;
 }
 
+async function safeLifecycleStep(name, fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    logger.warn(`${name} skipped`, { error: error?.message });
+    return 0;
+  }
+}
+
 export async function runCampaignLifecycle(now = new Date()) {
-  const enrolled = await enrollAcquisitionBatch();
-  const recovery = await sendCheckoutRecovery(now);
-  const trials = await sendProfessionalTrialSequence(now);
-  const inactive = await sendInactiveRecovery(now);
-  const paid = await sendPaidOnboarding(now);
-  const reports = await sendMonthlyReports(now);
-  const onboarding = await sendFreeOnboardingBatch(now);
-  const signupRecovery = await sendSignupRecovery(now).catch((error) => { logger.warn('Signup recovery skipped', { error: error?.message }); return 0; });
-  const followups = await sendClickFollowup(now).catch((error) => { logger.warn('Click follow-up skipped', { error: error?.message }); return 0; });
+  const enrolled = await safeLifecycleStep('Acquisition enrollment', () => enrollAcquisitionBatch());
+  const recovery = await safeLifecycleStep('Checkout recovery', () => sendCheckoutRecovery(now));
+  const trials = await safeLifecycleStep('Trial sequence', () => sendProfessionalTrialSequence(now));
+  const inactive = await safeLifecycleStep('Inactive recovery', () => sendInactiveRecovery(now));
+  const paid = await safeLifecycleStep('Paid onboarding', () => sendPaidOnboarding(now));
+  const reports = await safeLifecycleStep('Monthly reports', () => sendMonthlyReports(now));
+  const onboarding = await safeLifecycleStep('Free onboarding', () => sendFreeOnboardingBatch(now));
+  const signupRecovery = await safeLifecycleStep('Signup recovery', () => sendSignupRecovery(now));
+  const followups = await safeLifecycleStep('Click follow-up', () => sendClickFollowup(now));
   const { backfillPaymentAttribution } = await import('./campaignJourney.js');
   const attributed = await backfillPaymentAttribution().catch(() => 0);
   if (enrolled || recovery || trials || inactive || paid || reports || onboarding || signupRecovery || followups || attributed) {

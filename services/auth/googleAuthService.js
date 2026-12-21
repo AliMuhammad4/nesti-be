@@ -1,3 +1,4 @@
+import logger from '../../utils/logger.js';
 import User from '../../models/User.js';
 import PendingSignup from '../../models/PendingSignup.js';
 import { USER_ROLE, isSignupRole } from '../../constants/roles.js';
@@ -122,15 +123,13 @@ export const googleSignupService = async ({ token, token_type, role, phone, invi
     throw error;
   }
 
-  // Sent in the background; a failed send never blocks sign-up or verification.
-  const { sendFreeOnboarding } = await import('../campaign/campaignLifecycle.js');
-  void sendFreeOnboarding(user);
-
-  // Google has proven the inbox is theirs, so an unfinished email signup for it (possibly
-  // started by someone else) is dropped instead of blocking them.
   await PendingSignup.deleteOne({ email: user.email });
   const { stopJourneys } = await import('../campaign/campaignJourney.js');
-  await stopJourneys(user.email, { paid: false });
+  await stopJourneys(user.email, { paid: false, userId: user._id });
+  const { sendFreeOnboarding } = await import('../campaign/campaignLifecycle.js');
+  void sendFreeOnboarding(user).catch((error) => {
+    logger.warn('Free onboarding email failed on Google signup', { userId: String(user._id), error: error?.message });
+  });
   await bootstrapProfessionalProfile(user);
   finalizeInviteForUser({
     invite_token,

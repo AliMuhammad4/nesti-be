@@ -15,5 +15,6 @@ const prospectContactSchema = new mongoose.Schema({
 
 prospectContactSchema.index({ email: 1 }, { unique: true });
 prospectContactSchema.index({ role: 1, consent_basis: 1 });
+prospectContactSchema.index({ import_batch: 1 });
 
 export default mongoose.model('ProspectContact', prospectContactSchema);

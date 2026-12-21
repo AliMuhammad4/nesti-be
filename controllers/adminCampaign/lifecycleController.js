@@ -1,7 +1,7 @@
 import { resolveCampaign, stepsFor } from '../../services/campaign/campaignCatalog.js';
 import { renderCampaignEmail } from '../../services/campaign/campaignMail.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
-import { recordCampaignEvent } from '../../services/campaign/campaignLedger.js';
+import CampaignEvent from '../../models/CampaignEvent.js';
 import { postalFooter } from '../../services/campaign/campaignCore.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
 import User from '../../models/User.js';
@@ -101,8 +101,8 @@ export async function adminCampaignRestart(req, res) {
       { $set: { status, step_index: 0, clicked: false, held: false, stop_reason: '', next_send_at: new Date() }, $inc: { enrollment_cycle: 1 } },
     )
     : { modifiedCount: 0 };
-  for (const email of emails) {
-    await recordCampaignEvent({ campaign_id: campaign.key, email, kind: 'restarted', detail: 'admin' }).catch(() => {});
+  if (emails.length) {
+    await CampaignEvent.insertMany(emails.map((email) => ({ campaign_id: campaign.key, email: String(email).toLowerCase(), kind: 'restarted', detail: 'admin' })), { ordered: false }).catch(() => {});
   }
   return res.json({ success: true, data: { restarted: result.modifiedCount || 0, skipped: rows.length - emails.length, ...counts, status } });
 }

@@ -136,21 +136,25 @@ function variantResult(sends, payments, signups, stepId = '') {
   return { a, b, enough, leader, min_sample: MIN_VARIANT_SAMPLE };
 }
 
-export async function campaignStats(keys, { historyLimit = 0, days = 30, now = new Date() } = {}) {
-  const known = await allCampaigns();
+export async function campaignStats(keys, { historyLimit = 0, days = 30, now = new Date(), known: knownList = null } = {}) {
+  const known = knownList || await allCampaigns();
   const ids = keys && keys.length ? keys : known.map((item) => item.key);
   const pattern = `^campaign:(${ids.map((id) => id.replace(/[^a-z0-9_]/gi, '')).join('|')}):`;
-  const [events, deliveries, enrollments, payments, signups, contacts] = await Promise.all([
+  const [events, deliveries, payments, signups, contacts] = await Promise.all([
     CampaignEvent.find({ campaign_id: { $in: ids } }).select('campaign_id step_id variant cycle email kind message_id occurred_at detail link createdAt').lean(),
     EmailDelivery.find({ source: 'campaign', idempotency_key: { $regex: pattern } }).select('idempotency_key status last_error provider_message_id createdAt updatedAt').lean(),
-    EmailCampaignEnrollment.aggregate([
-      { $match: { campaign_key: { $in: ids } } },
-      { $group: { _id: { key: '$campaign_key', status: '$status' }, count: { $sum: 1 } } },
-    ]),
     SubscriptionPayment.find({ campaign_id: { $in: ids } }).select('campaign_id step_id variant link user_id amount_cents billing_period billing_reason revenue_kind paid_at createdAt').lean(),
     User.find({ 'acquisition.campaign_id': { $in: ids } }).select('email role acquisition.campaign_id acquisition.step_id acquisition.variant client_trial_started_at').lean(),
-    EmailCampaignEnrollment.find({ campaign_key: { $in: ids } }).select('campaign_key email user_id variant createdAt').lean(),
+    EmailCampaignEnrollment.find({ campaign_key: { $in: ids } }).select('campaign_key email user_id variant status createdAt').lean(),
   ]);
+  const enrollMap = new Map();
+  for (const row of contacts) {
+    const k = `${row.campaign_key}|${row.status}`;
+    const cur = enrollMap.get(k);
+    if (cur) cur.count += 1;
+    else enrollMap.set(k, { _id: { key: row.campaign_key, status: row.status }, count: 1 });
+  }
+  const enrollments = [...enrollMap.values()];
   const contactEmails = [...new Set(contacts.map((row) => String(row.email || '').toLowerCase()))];
   const linkedIds = [...new Set(contacts.filter((row) => row.user_id).map((row) => String(row.user_id)))];
   const accounts = contactEmails.length || linkedIds.length ? await User.find({ $or: [{ email: { $in: contactEmails } }, { _id: { $in: linkedIds } }] }).select('email role createdAt client_trial_started_at').lean() : [];

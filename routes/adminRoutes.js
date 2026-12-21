@@ -402,6 +402,7 @@ import {
   adminCampaignEnd,
   adminCampaignRestart,
   adminCampaignContactAction,
+  adminRemoveInvalidContacts,
   adminCampaignAddContact,
   adminCampaignAnalytics,
   adminCampaignContacts,
@@ -436,6 +437,7 @@ router.get('/campaigns/:key/analytics', requirePermission(ADMIN_PERMISSION.CAMPA
 router.get('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContacts);
 router.get('/campaigns/:key/contacts/timeline', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContactTimeline);
 router.post('/campaigns/:key/contacts/sales-lead', requirePermission(P.LEADS_WRITE), adminCampaignContactToSalesLead);
+router.post('/campaigns/contacts/remove', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminRemoveInvalidContacts);
 router.post('/campaigns/:key/contacts/action', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignContactAction);
 router.post('/campaigns/:key/contacts/enroll-new', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignEnrollNew);
 router.post('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignAddContact);

@@ -92,7 +92,7 @@ export async function adminCampaignContactTimeline(req, res) {
     send.events.push({ kind: row.kind, at });
   }
   const user = enrollment?.user_id ? { _id: enrollment.user_id } : account;
-  const payments = user ? await SubscriptionPayment.find({ campaign_id: campaign.key, user_id: user._id }).select('user_id amount_cents billing_period paid_at createdAt').lean() : [];
+  const payments = user ? await SubscriptionPayment.find({ campaign_id: campaign.key, user_id: user._id, amount_cents: { $gt: 0 } }).select('user_id amount_cents billing_period paid_at createdAt').lean() : [];
   const paid = payments;
   const timeline = [];
   for (const send of sends.values()) {
@@ -101,7 +101,7 @@ export async function adminCampaignContactTimeline(req, res) {
     if (send.sent_at) timeline.push({ ...base, kind: 'sent', at: send.sent_at });
     if (send.error && !send.sent_at) timeline.push({ ...base, kind: 'failed', at: send.queued_at || null, detail: String(send.error).slice(0, 200) });
     for (const event of send.events) {
-      if (['delivered', 'opened', 'clicked', 'bounced', 'complained'].includes(event.kind)) timeline.push({ ...base, kind: event.kind, at: event.at });
+      if (['delivered', 'opened', 'clicked', 'visited', 'bounced', 'complained'].includes(event.kind)) timeline.push({ ...base, kind: event.kind, at: event.at });
     }
   }
   for (const row of other) timeline.push({ kind: row.kind, at: row.at });

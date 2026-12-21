@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import { importedBatches, resolveCampaign } from '../../services/campaign/campaignCatalog.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import ProspectContact from '../../models/ProspectContact.js';
+import EmailDelivery from '../../models/EmailDelivery.js';
+import EmailSuppression from '../../models/EmailSuppression.js';
+import CampaignEvent from '../../models/CampaignEvent.js';
 import { isSuppressed, recordCampaignEvent } from '../../services/campaign/campaignLedger.js';
 import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
@@ -34,6 +37,8 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
   let enrolled = 0;
   const skipped = { already_in_campaign: 0, signed_up: 0, blocked: 0, in_other_campaign: 0 };
   const seen = new Set();
+  const toInsert = [];
+  const startedAt = new Date();
   for (const row of eligible) {
     const email = normalEmail(row.email);
     if (!email || seen.has(email)) continue;
@@ -55,26 +60,37 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
       continue;
     }
     const named = greetingName(row.first_name);
+    toInsert.push({
+      campaign_key: campaign.key,
+      email,
+      inquiry_id: inquiryBy.get(email) || null,
+      role: campaign.role,
+      first_name: named === 'there' ? '' : named,
+      region: row.region || '',
+      variant: crypto.createHash('sha256').update(email).digest()[0] % 2 === 0 ? 'a' : 'b',
+      step_index: 0,
+      status: release.paused ? 'paused' : 'active',
+      journey: 'acquisition',
+      next_send_at: startedAt,
+    });
+  }
+  if (toInsert.length) {
     try {
-      await EmailCampaignEnrollment.create({
-        campaign_key: campaign.key,
-        email,
-        inquiry_id: inquiryBy.get(email) || null,
-        role: campaign.role,
-        first_name: named === 'there' ? '' : named,
-        region: row.region || '',
-        variant: crypto.createHash('sha256').update(email).digest()[0] % 2 === 0 ? 'a' : 'b',
-        step_index: 0,
-        status: release.paused ? 'paused' : 'active',
-        journey: 'acquisition',
-        next_send_at: new Date(),
-      });
-      enrolled += 1;
+      const inserted = await EmailCampaignEnrollment.insertMany(toInsert, { ordered: false });
+      enrolled = inserted.length;
     } catch (error) {
-      if (error?.code !== 11000) throw error;
-      const same = await EmailCampaignEnrollment.exists({ campaign_key: campaign.key, email });
-      if (same) skipped.already_in_campaign += 1;
-      else skipped.in_other_campaign += 1;
+      if (!error?.writeErrors?.length) throw error;
+      enrolled = Number(error.insertedDocs?.length || 0);
+      const dupEmails = error.writeErrors.map((err) => toInsert[err.index]?.email).filter(Boolean);
+      const nonDup = error.writeErrors.find((err) => err.code !== 11000);
+      if (nonDup) throw error;
+      const existingNow = dupEmails.length
+        ? new Set((await EmailCampaignEnrollment.find({ campaign_key: campaign.key, email: { $in: dupEmails } }).select('email').lean()).map((r) => normalEmail(r.email)))
+        : new Set();
+      for (const email of dupEmails) {
+        if (existingNow.has(email)) skipped.already_in_campaign += 1;
+        else skipped.in_other_campaign += 1;
+      }
     }
   }
   return { enrolled, skipped, paused: Boolean(release.paused) };
@@ -165,20 +181,31 @@ export async function adminCampaignAddContact(req, res) {
   if (await isSuppressed(parsed.email) || await EnterpriseInquiry.exists({ email: parsed.email, email_opted_out: true })) {
     return res.status(400).json({ success: false, message: 'This person unsubscribed, so they can’t be added.' });
   }
-  const enrolled = await EmailCampaignEnrollment.findOne({ campaign_key: campaign.key, email: parsed.email }).select('status').lean();
-  const patch = { role: parsed.role, consent_basis: parsed.basis, consent_at: parsed.consentAt, source: 'import' };
+  const [enrolled, knownProspect] = await Promise.all([
+    EmailCampaignEnrollment.findOne({ campaign_key: campaign.key, email: parsed.email }).select('status').lean(),
+    ProspectContact.findOne({ email: parsed.email }).select('role import_batch consent_basis consent_at').lean(),
+  ]);
+  const patch = {};
+  if (!knownProspect) {
+    patch.role = parsed.role;
+    patch.consent_basis = parsed.basis;
+    patch.consent_at = parsed.consentAt;
+    patch.source = 'import';
+    if (campaign.import_batch) patch.import_batch = campaign.import_batch;
+  } else {
+    if (!knownProspect.consent_basis) patch.consent_basis = parsed.basis;
+    if (!knownProspect.consent_at) patch.consent_at = parsed.consentAt;
+  }
   if (parsed.first_name) patch.first_name = parsed.first_name;
   if (parsed.last_name) patch.last_name = parsed.last_name;
   if (parsed.phone) patch.phone = parsed.phone;
   if (parsed.region) patch.region = parsed.region;
-  const update = { $set: patch };
-  if (campaign.import_batch) update.$set.import_batch = campaign.import_batch;
-  else update.$unset = { import_batch: '' };
-  await ProspectContact.updateOne({ email: parsed.email }, update, { upsert: true });
+  if (Object.keys(patch).length) await ProspectContact.updateOne({ email: parsed.email }, { $set: patch }, { upsert: true });
   const fullName = [parsed.first_name, parsed.last_name].filter(Boolean).join(' ');
   const existing = await EnterpriseInquiry.findOne({ email: parsed.email }).select('_id phone full_name').lean();
+  let inquiryId = existing?._id || null;
   if (!existing) {
-    await EnterpriseInquiry.create({
+    const createdInquiry = await EnterpriseInquiry.create({
       email: parsed.email,
       full_name: fullName,
       phone: parsed.phone,
@@ -190,11 +217,12 @@ export async function adminCampaignAddContact(req, res) {
       message: 'Imported from a campaign list.',
       voice_pipeline: { follow_up_consent: parsed.basis === 'express', role: parsed.role, role_known: true },
     });
+    inquiryId = createdInquiry._id;
   } else {
-    const patch = {};
-    if (!existing.full_name && fullName) patch.full_name = fullName;
-    if (!existing.phone && parsed.phone) patch.phone = parsed.phone;
-    if (Object.keys(patch).length) await EnterpriseInquiry.updateOne({ _id: existing._id }, { $set: patch });
+    const inquiryPatch = {};
+    if (!existing.full_name && fullName) inquiryPatch.full_name = fullName;
+    if (!existing.phone && parsed.phone) inquiryPatch.phone = parsed.phone;
+    if (Object.keys(inquiryPatch).length) await EnterpriseInquiry.updateOne({ _id: existing._id }, { $set: inquiryPatch });
   }
   const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
   let joined = false;
@@ -204,7 +232,7 @@ export async function adminCampaignAddContact(req, res) {
       await EmailCampaignEnrollment.create({
         campaign_key: campaign.key,
         email: parsed.email,
-        inquiry_id: existing?._id || null,
+        inquiry_id: inquiryId,
         role: campaign.role,
         first_name: greetingName(parsed.first_name) === 'there' ? '' : greetingName(parsed.first_name),
         region: parsed.region,
@@ -220,4 +248,47 @@ export async function adminCampaignAddContact(req, res) {
     }
   }
   return res.json({ success: true, data: { saved: true, joined, already_enrolled: Boolean(enrolled), in_other_campaign: Boolean(otherCampaign), live: release?.status === 'live' && !release.ended } });
+}
+
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export async function adminRemoveInvalidContacts(req, res) {
+  const raw = Array.isArray(req.body?.emails) ? req.body.emails : req.body?.email ? [req.body.email] : [];
+  const emails = [...new Set(raw.map((item) => normalEmail(item)).filter(Boolean))].slice(0, 500);
+  if (!emails.length) {
+    return res.status(400).json({ success: false, message: 'Provide at least one contact email to remove.' });
+  }
+  const ci = { $in: emails.map((email) => new RegExp(`^${escapeRegex(email)}$`, 'i')) };
+  const keyMatch = { $regex: `^campaign:[^:]+:[^:]+:(${emails.map(escapeRegex).join('|')}):[^:]+`, $options: 'i' };
+  const accounts = new Set((await User.find({ email: ci }).select('email').lean()).map((row) => normalEmail(row.email)));
+  const [enrollmentRes, prospectRes, deliveryRes, eventRes] = await Promise.all([
+    EmailCampaignEnrollment.deleteMany({ email: ci }),
+    ProspectContact.deleteMany({ email: ci }),
+    EmailDelivery.deleteMany({ $or: [{ recipient: ci, source: 'campaign' }, { idempotency_key: keyMatch }] }),
+    CampaignEvent.deleteMany({ email: ci }),
+  ]);
+  let suppressed = 0;
+  for (const email of emails) {
+    const result = await EmailSuppression.updateOne(
+      { email },
+      { $setOnInsert: { email, reason: 'bounce', source: 'admin_remove' } },
+      { upsert: true },
+    ).catch(() => null);
+    if (result?.upsertedCount) suppressed += 1;
+  }
+  return res.json({
+    success: true,
+    data: {
+      removed: emails.length,
+      enrollments_removed: enrollmentRes.deletedCount || 0,
+      prospects_removed: prospectRes.deletedCount || 0,
+      deliveries_removed: deliveryRes.deletedCount || 0,
+      events_removed: eventRes.deletedCount || 0,
+      suppressed,
+      accounts_kept: accounts.size,
+    },
+  });
 }

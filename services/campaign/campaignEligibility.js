@@ -32,6 +32,7 @@ export async function underDailyCap(email, now = new Date()) {
   const count = await EmailDelivery.countDocuments({
     recipient: address,
     source: { $in: MARKETING_SOURCES },
+    status: { $in: ['queued', 'sending', 'sent'] },
     createdAt: { $gte: new Date(now.getTime() - 24 * 60 * 60 * 1000) },
   });
   return count < FREQUENCY_PER_DAY;

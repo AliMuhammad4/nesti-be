@@ -376,6 +376,20 @@ const AGENT_BRICKLINE_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const AGENT_HALCYON_TEMPLATE_ID = 'agent-halcyon';
+const AGENT_HALCYON_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'featured-listings',
+  'mortgage-calculator',
+  'seller-performance',
+  'services',
+  'expertise',
+  'guidance',
+  'credentials',
+  'testimonials',
+  'cta',
+  'footer',
+]);
 const AGENT_ASHFORD_TEMPLATE_ID = 'agent-ashford';
 const AGENT_ASHFORD_BLOCK_TYPES = Object.freeze([
   'hero',
@@ -424,6 +438,75 @@ const BROKER_HARBORLINE_BLOCK_TYPES = Object.freeze([
   'services',
   'about',
   'guidance',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_OREN_TEMPLATE_ID = 'mortgage_broker-oren';
+const BROKER_OREN_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'services',
+  'mortgage-programs',
+  'mortgage-calculator',
+  'credentials',
+  'about',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_ALMANAC_TEMPLATE_ID = 'mortgage_broker-almanac';
+const BROKER_ALMANAC_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'mortgage-programs',
+  'credentials',
+  'mortgage-calculator',
+  'guidance',
+  'services',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_PLINTH_TEMPLATE_ID = 'mortgage_broker-plinth';
+const BROKER_PLINTH_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'mortgage-programs',
+  'credentials',
+  'mortgage-calculator',
+  'guidance',
+  'services',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_HERBARIUM_TEMPLATE_ID = 'mortgage_broker-herbarium';
+const BROKER_HERBARIUM_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'mortgage-programs',
+  'credentials',
+  'mortgage-calculator',
+  'guidance',
+  'services',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const BROKER_POSTMARK_TEMPLATE_ID = 'mortgage_broker-postmark';
+const BROKER_POSTMARK_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'mortgage-programs',
+  'credentials',
+  'mortgage-calculator',
+  'guidance',
+  'services',
   'testimonials',
   'faq',
   'cta',
@@ -1011,6 +1094,36 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     return [...BROKER_HARBORLINE_BLOCK_TYPES];
   }
   if (
+    role === 'mortgage_broker'
+    && templateId === BROKER_OREN_TEMPLATE_ID
+  ) {
+    return [...BROKER_OREN_BLOCK_TYPES];
+  }
+  if (
+    role === 'mortgage_broker'
+    && templateId === BROKER_ALMANAC_TEMPLATE_ID
+  ) {
+    return [...BROKER_ALMANAC_BLOCK_TYPES];
+  }
+  if (
+    role === 'mortgage_broker'
+    && templateId === BROKER_PLINTH_TEMPLATE_ID
+  ) {
+    return [...BROKER_PLINTH_BLOCK_TYPES];
+  }
+  if (
+    role === 'mortgage_broker'
+    && templateId === BROKER_HERBARIUM_TEMPLATE_ID
+  ) {
+    return [...BROKER_HERBARIUM_BLOCK_TYPES];
+  }
+  if (
+    role === 'mortgage_broker'
+    && templateId === BROKER_POSTMARK_TEMPLATE_ID
+  ) {
+    return [...BROKER_POSTMARK_BLOCK_TYPES];
+  }
+  if (
     role === PROFESSIONAL_TYPE.AGENT
     && templateId === AGENT_REALEST_PRIME_TEMPLATE_ID
   ) {
@@ -1099,6 +1212,12 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === AGENT_BRICKLINE_TEMPLATE_ID
   ) {
     return [...AGENT_BRICKLINE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_HALCYON_TEMPLATE_ID
+  ) {
+    return [...AGENT_HALCYON_BLOCK_TYPES];
   }
   if (
     role === PROFESSIONAL_TYPE.AGENT

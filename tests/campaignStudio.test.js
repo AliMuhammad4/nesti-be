@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { reducedIndexes, campaignByKey, stepsFor } from '../services/campaign/campaignCatalog.js';
-import { followingIndex } from '../services/campaign/campaignRunner.js';
+import { followingIndex, LOCK_MS } from '../services/campaign/campaignRunner.js';
+import { FREQUENCY_PER_DAY, FREQUENCY_PER_WEEK, roleAccountBlock, trialStillOpen, withinFrequencyCap } from '../services/campaign/campaignEligibility.js';
+import { personRoleLabel, pickContactName, pickContactPhone } from '../services/campaign/contactIdentity.js';
+import { dailyCapNote, roleWaitNote, weeklyCapNote } from '../services/campaign/campaignSendStatus.js';
+import { mergeAutomatedDelivered, uniqueAudienceCount, uniqueStudioContactCount } from '../controllers/adminCampaign/overviewController.js';
+import { mergeGlobalContactRows } from '../controllers/adminCampaign/contactRows.js';
+import { canonicalCampaignRole, existingImportPatch } from '../services/campaign/prospectImport.js';
+import { parseDeliveryKey } from '../services/campaign/campaignStats.js';
+import { idleReason, profileIsIncomplete } from '../services/campaign/behavioralQualify.js';
 import { consentIsCurrent, campaignToken, readCampaignToken, MARKETING_SOURCES, IMPLIED_CONSENT_MS } from '../services/campaign/campaignCore.js';
 
 import { normalizeEmailStyle, renderCampaignEmail } from '../services/campaign/campaignMail.js';
@@ -14,9 +22,10 @@ import { canEnrollAddress, dailyCapForRates, nextWeekdayWindow, recoveryCopy, zo
 import { greetingName } from '../services/campaign/contactName.js';
 import { normalizeImportRow } from '../services/campaign/prospectImport.js';
 import { contactStartPlan, summarizeEnrollment } from '../../frontend/src/app/(admin)/admin/campaigns/_lib/startPlan.js';
-import { classifySelection, selectionEmails, selectionLimitMessage, SELECTION_LIMIT } from '../services/campaign/selectionPlan.js';
-import { billingPathFor, classifyPaidMembership, classifyTrialMembership, hasPaidPlanRecord, nextRenewalAction, paidRenewalFilter, parseRenewalDeliveryKey, reminderSwitches, resolveRenewalMembership, thresholdPassed, trialWinbackDue } from '../services/campaign/renewalCampaign.js';
-import { TRIAL_STEPS, dueSteps } from '../services/campaign/campaignLifecycle.js';
+import { classifySelection, prospectsForSelection, selectionEmails, selectionLimitMessage, SELECTION_LIMIT } from '../services/campaign/selectionPlan.js';
+import { applyPhaseOverride, billingPathFor, classifyPaidMembership, classifyTrialMembership, hasPaidPlanRecord, isCurrentPhaseMember, isSignedUpAccount, livePhaseOverride, nextRenewalAction, paidHistory, paidRenewalFilter, parseRenewalDeliveryKey, pendingRenewalStep, phaseForEntry, reminderSwitches, renewalPeriodTag, resolveRenewalMembership, thresholdPassed, trialWinbackDue, winbackDelayPassed } from '../services/campaign/renewalCampaign.js';
+import { lifecycleDeliveryFilter, lifecycleGroupForDelivery } from '../services/campaign/lifecycleAdmin/lifecycleControl.js';
+import { TRIAL_STEPS, dueSteps, planLifecycleCursor } from '../services/campaign/campaignLifecycle.js';
 import { planCardFor, planCardsForAudience } from '../services/campaign/planCatalog.js';
 import { lastPlanFor, renderRenewalEmail } from '../services/campaign/subscriptionRenewal.js';
 import { renderCredentialsApprovedEmail } from '../services/email/userLifecycleEmails.js';
@@ -272,7 +281,7 @@ test('renewal eligibility keeps paid expiring and expired memberships and drops 
   assert.equal(classifyPaidMembership({ audience: 'professional', sub: { ...paid, current_period_end: '2027-01-20T15:00:00Z' }, now }), null);
   assert.equal(classifyPaidMembership({ audience: 'professional', sub: { ...paid, status: 'trialing' }, now }), null);
   assert.equal(classifyPaidMembership({ audience: 'professional', sub: { ...paid, status: 'past_due' }, now }), null);
-  assert.equal(classifyPaidMembership({ audience: 'professional', sub: { status: 'active', plan_key: 'standard', current_period_end: '2026-12-27T15:00:00Z' }, now }), null);
+  assert.equal(classifyPaidMembership({ audience: 'professional', sub: { status: 'active', plan_key: 'standard', current_period_end: '2026-12-27T15:00:00Z' }, now })?.kind, 'renewing');
   const expired = classifyPaidMembership({ audience: 'client', sub: { status: 'canceled', tier: 'plus', billing_period: 'year', current_period_end: '2026-12-10T15:00:00Z', stripe_subscription_id: 'sub_2' }, now });
   assert.equal(expired?.kind, 'expired');
   assert.equal(expired?.tier, 'plus');
@@ -342,8 +351,10 @@ test('comparison emails and renewal emails show every landing plan card', () => 
 test('renewal expiry, win-back, both-off reminders, and contact paging stay isolated', () => {
   const now = new Date('2026-12-21T15:00:00Z');
   const expired = { kind: 'expired', days_left: -2, expires_at: '2026-12-19T15:00:00Z' };
+  assert.equal(nextRenewalAction({ kind: 'expired', days_left: 0, expires_at: '2026-12-21T10:00:00Z' }, { winback_enabled: true, winback_days: 14 }, now), null);
   assert.equal(nextRenewalAction(expired, { winback_enabled: true, winback_days: 14 }, now), 'renewal_expired');
-  assert.equal(nextRenewalAction({ ...expired, days_left: -15, expires_at: '2026-12-06T15:00:00Z' }, { winback_enabled: true, winback_days: 14 }, now), 'cancellation_winback');
+  assert.equal(nextRenewalAction({ ...expired, days_left: -15, expires_at: '2026-12-06T15:00:00Z' }, { winback_enabled: true, winback_days: 14 }, now), 'renewal_expired');
+  assert.equal(nextRenewalAction({ ...expired, days_left: -15, expires_at: '2026-12-06T15:00:00Z', expired_sent: true }, { winback_enabled: true, winback_days: 14 }, now), 'cancellation_winback');
   assert.equal(nextRenewalAction({ kind: 'renewing', days_left: 7, expires_at: '2026-12-28T15:00:00Z' }, { reminder_7d_enabled: false, reminder_1d_enabled: false }, now), null);
   assert.equal(thresholdPassed('cancellation_winback', expired, { winback_days: 14 }, '2026-12-20T15:00:00Z'), false);
   const rows = Array.from({ length: 26 }, (_, index) => ({ id: index + 1 }));
@@ -400,15 +411,223 @@ test('last plan falls back to the last purchase or payment, and trial windows de
   assert.equal(CampaignFrequencyConfig.schema.path('trial_exclusion_days').defaultValue, 3);
 });
 
-test('trial mail keeps the earliest unsent 3-day step, and the renewal send window is bounded', () => {
+test('trial mail keeps the earliest unsent 3-day step, and expired members stay in the send window', () => {
   const start = new Date('2026-12-18T15:00:00Z').getTime();
   const now = new Date('2026-12-22T15:00:00Z');
   assert.deepEqual(TRIAL_STEPS.map(([id]) => id), ['day0', 'day1', 'day2', 'day3']);
   assert.deepEqual(dueSteps(TRIAL_STEPS, start, now), ['day0', 'day1', 'day2', 'day3']);
   assert.deepEqual(dueSteps(TRIAL_STEPS, new Date('2026-12-21T15:00:00Z').getTime(), now), ['day0', 'day1']);
-  const filter = paidRenewalFilter(now, { sendWindow: true, winbackDays: 14 });
-  const expired = filter.$or.find((branch) => Array.isArray(branch.status?.$in));
-  assert.ok(expired.current_period_end.$gte);
+  const filter = paidRenewalFilter(now, { sendWindow: true });
+  const expired = filter.$or.find((branch) => Array.isArray(branch.status?.$in) && branch.current_period_end);
+  assert.equal(expired.current_period_end.$gte, undefined);
+  assert.ok(expired.current_period_end.$lte);
   assert.ok(filter.$or.some((branch) => branch.plan_key?.$in?.includes('basic')));
   assert.equal(filter.$or.some((branch) => branch.status === 'active' && branch.current_period_end?.$gt && !branch.plan_key && !branch.tier), false);
+});
+
+test('expired members get one win-back at any age, including members with no end date', () => {
+  const now = new Date('2026-12-28T15:00:00Z');
+  const cfg = { winback_enabled: true, winback_days: 14 };
+  const old = { kind: 'expired', days_left: -120, expires_at: '2026-08-30T15:00:00Z' };
+  assert.equal(nextRenewalAction(old, cfg, now), 'renewal_expired');
+  assert.equal(nextRenewalAction({ ...old, expired_sent: true }, cfg, now), 'cancellation_winback');
+  assert.equal(winbackDelayPassed(old, cfg, now), true);
+  const undated = { kind: 'expired', expires_at: null, subscription_id: 'sub_local' };
+  assert.equal(nextRenewalAction(undated, cfg, now), 'renewal_expired');
+  assert.equal(nextRenewalAction({ ...undated, expired_sent: true }, cfg, now), 'cancellation_winback');
+  assert.equal(renewalPeriodTag(undated), 'sub_local');
+  assert.equal(renewalPeriodTag(undated), renewalPeriodTag({ ...undated }));
+  assert.equal(nextRenewalAction({ kind: 'expired', days_left: -2, expires_at: '2026-12-26T15:00:00Z' }, cfg, now), 'renewal_expired');
+  assert.equal(lifecycleGroupForDelivery('inactive:abc:1'), 'behavioral_automation');
+  assert.equal(lifecycleDeliveryFilter('behavioral_automation').idempotency_key.$regex.test('inactive:abc:1'), true);
+  assert.equal(renewalPeriodTag({ kind: 'expired', expires_at: null }), 'undated');
+});
+
+test('role campaigns email unpaid accounts and still block paid accounts and prospects who already signed up', () => {
+  assert.equal(roleAccountBlock({ hasAccount: true, paid: false, allowUnpaidAccount: true, userId: 'user-1' }), '');
+  assert.equal(roleAccountBlock({ hasAccount: true, paid: true, allowUnpaidAccount: true, userId: 'user-1' }), 'paid');
+  assert.equal(roleAccountBlock({ hasAccount: true, paid: false, allowUnpaidAccount: false, userId: 'user-1' }), 'signed_up');
+  assert.equal(roleAccountBlock({ hasAccount: true, paid: false, allowUnpaidAccount: true, userId: null }), 'signed_up');
+});
+
+test('an ended trial no longer blocks other campaigns, and overdue emails keep the earliest step', () => {
+  const now = new Date('2026-12-28T15:00:00Z');
+  assert.equal(trialStillOpen({ status: 'free_trial', trial_end: '2026-10-01T00:00:00Z' }, now), false);
+  assert.equal(trialStillOpen({ status: 'free_trial', trial_end: '2026-12-30T00:00:00Z' }, now), true);
+  const steps = [['day0', 0], ['day2', 2], ['day4', 4]];
+  const start = new Date('2026-12-01T15:00:00Z').getTime();
+  assert.deepEqual(dueSteps(steps, start, now), ['day0', 'day2', 'day4']);
+  assert.equal(dueSteps(steps, start, now)[0], 'day0');
+});
+
+test('paid members leave Phase 1 after the just-expired window, even if the last step was the expired note', () => {
+  const renewing = { kind: 'renewing', days_left: 6, status: 'active' };
+  const justExpired = { kind: 'expired', days_left: 0, status: 'active' };
+  const endedPaid = { kind: 'expired', days_left: -8, status: 'active' };
+  assert.equal(phaseForEntry(renewing, 'renewal_upcoming_7d').key, 'phase1');
+  assert.equal(phaseForEntry(justExpired, 'renewal_expired').key, 'phase2');
+  assert.equal(phaseForEntry(endedPaid, 'renewal_expired').key, 'phase2');
+  assert.equal(phaseForEntry(endedPaid, '').key, 'phase2');
+  assert.equal(phaseForEntry({ kind: 'expired', days_left: null, status: 'expired' }, 'cancellation_winback').key, 'phase2');
+  assert.equal(phaseForEntry({ kind: 'trial_ended', days_left: -40 }, 'trial_winback').key, 'phase1');
+  assert.equal(paidHistory({ status: 'expired', plan_key: 'basic' }), false);
+  assert.equal(hasPaidPlanRecord({ status: 'expired', plan_key: 'basic' }, null), false);
+  assert.equal(pendingRenewalStep('renewal_upcoming_7d', 'renewal_upcoming_7d'), null);
+  assert.equal(pendingRenewalStep('renewal_upcoming_1d', 'renewal_upcoming_7d'), 'renewal_upcoming_1d');
+});
+
+test('renewal phases follow unpaid trials, paid expiry, and a later paid return', () => {
+  const now = new Date('2026-12-21T15:00:00Z');
+  const unpaidTrial = resolveRenewalMembership(
+    { role: 'agent' },
+    { status: 'expired', plan_key: 'basic', trial_end: '2026-12-01T15:00:00Z' },
+    null,
+    now,
+    { includeAllPhases: true },
+  );
+  assert.equal(unpaidTrial?.kind, 'trial_ended');
+  assert.equal(phaseForEntry(unpaidTrial).key, 'phase1');
+
+  const expiredToday = classifyPaidMembership({
+    audience: 'professional',
+    sub: { status: 'active', plan_key: 'standard', billing_period: 'month', current_period_end: '2026-12-21T10:00:00Z', stripe_subscription_id: 'sub_today' },
+    now,
+  });
+  assert.equal(expiredToday?.kind, 'expired');
+  assert.equal(phaseForEntry(expiredToday).key, 'phase2');
+
+  const upgradeReady = classifyPaidMembership({
+    audience: 'professional',
+    sub: { status: 'active', plan_key: 'standard', billing_period: 'month', current_period_end: '2027-01-20T15:00:00Z', stripe_subscription_id: 'sub_back' },
+    now,
+    includeUpgrades: true,
+  });
+  assert.equal(upgradeReady?.kind, 'active_upgrade');
+  assert.equal(phaseForEntry(upgradeReady).key, 'phase3');
+
+  const topTier = classifyPaidMembership({
+    audience: 'professional',
+    sub: { status: 'active', plan_key: 'enterprise', billing_period: 'month', current_period_end: '2027-01-20T15:00:00Z', stripe_subscription_id: 'sub_ent' },
+    now,
+    includeUpgrades: true,
+  });
+  assert.equal(topTier?.kind, 'active_paid');
+  assert.equal(phaseForEntry(topTier).key, '');
+
+  const paidBasic = { status: 'expired', plan_key: 'basic', trial_end: '2026-11-01T15:00:00Z', current_period_end: '2026-12-10T15:00:00Z' };
+  assert.equal(paidHistory(paidBasic), true);
+  const paidBasicEntry = resolveRenewalMembership({ role: 'agent' }, paidBasic, null, now, { includeAllPhases: true });
+  assert.equal(paidBasicEntry?.kind, 'expired');
+  assert.equal(phaseForEntry(paidBasicEntry).key, 'phase2');
+
+  assert.equal(livePhaseOverride({ phase_override: 'phase1', phase_override_from: 'phase1' }, 'phase2'), '');
+  assert.equal(applyPhaseOverride(phaseForEntry({ kind: 'expired', days_left: -2 }), { phase_override: 'phase1', phase_override_from: 'phase1' }).key, 'phase2');
+  assert.equal(applyPhaseOverride(phaseForEntry({ kind: 'expired', days_left: -2 }), { phase_override: 'phase1', phase_override_from: 'phase2' }).key, 'phase1');
+  assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-11-20T15:00:00Z' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), false);
+  assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-12-22T15:00:00Z' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
+  assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-11-20T15:00:00Z', last_step: 'trial_winback' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
+  assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-12-22T15:00:00Z', display_only: true }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), false);
+  assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-11-20T15:00:00Z', phase_override: 'phase1' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
+  assert.equal(isCurrentPhaseMember({ kind: 'renewing', expires_at: '2027-01-03T15:00:00Z' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
+});
+
+test('renewal stays limited to signed-up accounts', () => {
+  assert.equal(isSignedUpAccount({ _id: '6a21a56150ad9c19bffc47ad', email: 'member@nesti.ca' }), true);
+  assert.equal(isSignedUpAccount({ email: 'prospect@example.org' }), false);
+  assert.equal(isSignedUpAccount({ _id: '6a21a56150ad9c19bffc47ad', email: '' }), false);
+  assert.equal(isSignedUpAccount(null), false);
+});
+
+test('agent contacts are labeled Agent, and a fourth marketing email in a week is refused', () => {
+  assert.equal(personRoleLabel('agent'), 'Agent');
+  assert.equal(personRoleLabel('realtor'), 'Agent');
+  assert.equal(FREQUENCY_PER_DAY, 2);
+  assert.equal(FREQUENCY_PER_WEEK, 3);
+  assert.equal(withinFrequencyCap(1, 2, 2, 3), true);
+  assert.equal(withinFrequencyCap(2, 2, 2, 3), false);
+  assert.equal(withinFrequencyCap(0, 3, 2, 3), false);
+  assert.equal(dailyCapNote(2, 2), 'Waiting because this contact already has 2 of 2 marketing emails today.');
+  assert.equal(weeklyCapNote(3, 3), 'Waiting because this contact already has 3 of 3 marketing emails this week.');
+  assert.equal(roleWaitNote('realtors'), 'Waiting because this contact is in the Agents campaign.');
+  assert.equal(uniqueStudioContactCount([['Ann@Nesti.ca', 'bob@nesti.ca'], ['bob@nesti.ca'], ['cara@nesti.ca', 'ann@nesti.ca']]), 3);
+  assert.equal(pickContactName({
+    account: { first_name: 'Andrew', last_name: 'Torrano' },
+    enrollment: { first_name: 'Andrew' },
+  }), 'Andrew Torrano');
+  assert.equal(pickContactPhone({
+    account: { phone: '' },
+    profile: { phone: '+14165550100' },
+    prospect: { phone: '' },
+  }), '+14165550100');
+});
+
+test('a slow earlier step cannot keep behavioral automation from running, and an abandoned lock clears after five minutes', () => {
+  assert.equal(LOCK_MS, 5 * 60 * 1000);
+  assert.deepEqual(planLifecycleCursor(10, 9, 0), { start: 9, nextStep: 9, skipped: true });
+  assert.deepEqual(planLifecycleCursor(10, 9, 1000), { start: 9, nextStep: 0, skipped: false });
+  assert.equal(parseDeliveryKey('click-followup:realtors:a@nesti.ca')?.campaign_id, 'realtors');
+  assert.equal(parseDeliveryKey('click-followup:realtors:a@nesti.ca')?.step_id, 'followup');
+  assert.equal(idleReason({ last_login_at: '2026-12-10T15:00:00Z' }, new Date('2026-12-28T15:00:00Z')), 'inactive_14d');
+  assert.equal(profileIsIncomplete({ role: 'client' }, {}, null), true);
+  assert.equal(profileIsIncomplete({ role: 'admin' }, {}, null), false);
+});
+
+test('campaign overlap keeps two daily emails, holds the third with a reason, and sends the expired note before win-back', () => {
+  assert.equal(withinFrequencyCap(1, 1, FREQUENCY_PER_DAY, FREQUENCY_PER_WEEK), true);
+  assert.equal(withinFrequencyCap(2, 2, FREQUENCY_PER_DAY, FREQUENCY_PER_WEEK), false);
+  assert.match(dailyCapNote(2, 2), /Waiting because/);
+  assert.match(roleWaitNote('lawyers'), /Waiting because this contact is in the/);
+  const now = new Date('2026-12-28T15:00:00Z');
+  const older = { kind: 'expired', days_left: -40, expires_at: '2026-11-18T15:00:00Z' };
+  assert.equal(nextRenewalAction(older, { winback_enabled: true, winback_days: 14 }, now), 'renewal_expired');
+  assert.equal(nextRenewalAction({ ...older, expired_sent: true }, { winback_enabled: true, winback_days: 14 }, now), 'cancellation_winback');
+  assert.equal(uniqueStudioContactCount([['one@nesti.ca'], ['one@nesti.ca', 'two@nesti.ca']]), 2);
+});
+
+test('audience counts, delivered totals, and global contacts stay unique after suppression and re-import rules', () => {
+  assert.equal(uniqueAudienceCount(['Ann@Nesti.ca', 'ann@nesti.ca', 'bob@nesti.ca', ''], new Set(['bob@nesti.ca'])), 1);
+  assert.equal(mergeAutomatedDelivered(2, [{ totals: { delivered: 3 } }, { totals: { delivered: 1 } }], 4), 10);
+  assert.equal(canonicalCampaignRole('Realtor'), 'agent');
+  const knownPatch = existingImportPatch(
+    { first_name: 'Ann', last_name: 'Lee', phone: '555', region: 'Ontario', basis: 'express', consentAt: new Date(), role: 'lawyer' },
+    { consent_basis: 'implied', consent_at: new Date(), import_batch: 'oldbatch', role: 'agent' },
+  );
+  assert.equal(knownPatch.import_batch, undefined);
+  assert.equal(knownPatch.role, undefined);
+  assert.equal(knownPatch.first_name, 'Ann');
+  const merged = mergeGlobalContactRows(
+    [{ email: 'nawazishshah15@gmail.com', status: 'stopped', enrolled: true, campaign_key: 'clients', added_at: '2026-12-01' }],
+    [{ email: 'nawazishshah15@gmail.com', status: 'active', enrolled: true, campaign_key: 'mortgage_brokers', added_at: '2026-12-20' }],
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].campaign_key, 'mortgage_brokers');
+  const classified = classifySelection(
+    ['ok@nesti.ca', 'gone@nesti.ca', 'agent@nesti.ca'],
+    [
+      { email: 'ok@nesti.ca', role: 'realtor', consent_basis: 'express', consent_at: new Date() },
+      { email: 'gone@nesti.ca', role: 'agent', consent_basis: 'express', consent_at: new Date() },
+      { email: 'agent@nesti.ca', role: 'agent', consent_basis: 'express', consent_at: new Date() },
+    ],
+    new Set(),
+    new Set(['agent', 'lawyer', 'client', 'mortgage_broker']),
+    consentIsCurrent,
+    Date.now(),
+    new Set(['gone@nesti.ca']),
+  );
+  assert.deepEqual(classified.groups.get('agent'), ['ok@nesti.ca', 'agent@nesti.ca']);
+  assert.equal(classified.skipped.suppressed, 1);
+  const enrolledOnly = prospectsForSelection(
+    [],
+    [{ email: 'stopped@nesti.ca', role: 'realtor', first_name: 'Sam', createdAt: new Date() }],
+  );
+  assert.equal(enrolledOnly[0].role, 'agent');
+  const enrolledClassified = classifySelection(
+    ['stopped@nesti.ca'],
+    enrolledOnly,
+    new Set(),
+    new Set(['agent', 'lawyer', 'client', 'mortgage_broker']),
+    consentIsCurrent,
+    Date.now(),
+  );
+  assert.deepEqual(enrolledClassified.groups.get('agent'), ['stopped@nesti.ca']);
 });

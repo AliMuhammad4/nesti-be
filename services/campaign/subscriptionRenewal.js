@@ -15,5 +15,5 @@ export {
 } from './renewal/renewalTemplates.js';
 export { syncSubscriptionTransition, sendRenewalStep, runSubscriptionRenewal } from './renewal/renewalScheduler.js';
 export { renewalSentEmails } from './renewal/renewalSentEmails.js';
-export { lastPlanFor, renewalContactCounts, renewalContacts, renewalContactDetail, renewalListedPhase } from './renewal/renewalContacts.js';
+export { lastPlanFor, renewalContactCounts, renewalContacts, renewalContactDetail, renewalCurrentEmails } from './renewal/renewalContacts.js';
 export { renewalAnalytics } from './renewal/renewalAnalytics.js';

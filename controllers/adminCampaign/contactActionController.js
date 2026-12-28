@@ -23,7 +23,7 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
   const emails = eligible.map((row) => normalEmail(row.email)).filter(Boolean);
   const [existing, users, optedOut, inquiries, blocked, elsewhere] = emails.length ? await Promise.all([
     EmailCampaignEnrollment.find({ campaign_key: campaign.key, email: { $in: emails } }).select('email status stop_reason').lean(),
-    User.find({ email: { $in: emails } }).select('email').lean(),
+    User.find({ email: { $in: emails } }).select('email _id').lean(),
     EnterpriseInquiry.find({ email: { $in: emails }, email_opted_out: true }).select('email').lean(),
     EnterpriseInquiry.find({ email: { $in: emails } }).select('email _id').lean(),
     blockedEmails(emails),
@@ -32,7 +32,7 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
   const elsewhereSet = new Set(elsewhere.map((row) => String(row.email || '').toLowerCase()));
   const enrolledSet = new Set(existing.filter((row) => !(row.status === 'stopped' && row.stop_reason === 'campaign_ended')).map((row) => row.email));
   const endedSet = new Set(existing.filter((row) => row.status === 'stopped' && row.stop_reason === 'campaign_ended').map((row) => normalEmail(row.email)));
-  const userSet = new Set(users.map((row) => String(row.email || '').toLowerCase()));
+  const userByEmail = new Map(users.map((row) => [String(row.email || '').toLowerCase(), row]));
   const optedOutSet = new Set(optedOut.map((row) => String(row.email || '').toLowerCase()));
   const inquiryBy = new Map(inquiries.map((row) => [String(row.email || '').toLowerCase(), row._id]));
   let enrolled = 0;
@@ -52,9 +52,17 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
       skipped.already_in_campaign += 1;
       continue;
     }
-    if (userSet.has(email)) {
-      skipped.signed_up += 1;
-      continue;
+    const account = userByEmail.get(email);
+    if (account) {
+      const reason = await sendBlockReason({ email, userId: account._id, campaignKey: campaign.key, elsewhere: true, allowUnpaidAccount: true });
+      if (reason === 'paid') {
+        skipped.signed_up += 1;
+        continue;
+      }
+      if (reason) {
+        skipped.blocked += 1;
+        continue;
+      }
     }
     if (blocked.has(email) || optedOutSet.has(email)) {
       skipped.blocked += 1;
@@ -69,6 +77,7 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
       campaign_key: campaign.key,
       email,
       inquiry_id: inquiryBy.get(email) || null,
+      user_id: userByEmail.get(email)?._id || null,
       role: campaign.role,
       first_name: named === 'there' ? '' : named,
       region: row.region || '',
@@ -143,7 +152,7 @@ async function applyContactAction(campaign, release, row, action) {
   if (!['stopped', 'completed'].includes(row.status)) return 'Only stopped or finished contacts can be re-enrolled.';
   const blocked = await blockedEmails([row.email]);
   if (blocked.has(row.email)) return 'This contact unsubscribed, bounced or reported spam, so they can’t be re-enrolled.';
-  const reason = await sendBlockReason({ email: row.email, userId: row.user_id, campaignKey: campaign.key, elsewhere: true });
+  const reason = await sendBlockReason({ email: row.email, userId: row.user_id, campaignKey: campaign.key, elsewhere: true, allowUnpaidAccount: Boolean(row.user_id) });
   if (reason) return REENROLL_BLOCKS[reason] || 'This contact can’t be re-enrolled.';
   await row.updateOne({ $set: { status: pausedCampaign ? 'paused' : 'active', step_index: 0, clicked: false, held: false, stopped_by_admin: false, stop_reason: '', next_send_at: new Date() }, $inc: { enrollment_cycle: 1 } });
   await recordCampaignEvent({ campaign_id: campaign.key, email: row.email, kind: 'restarted', detail: 'admin' }).catch(() => {});
@@ -232,11 +241,16 @@ export async function adminCampaignAddContact(req, res) {
   const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
   let joined = false;
   const otherCampaign = !enrolled && await activeElsewhere(parsed.email, campaign.key);
-  if (!enrolled && !otherCampaign && release?.status === 'live' && !release.ended && !(await User.exists({ email: parsed.email }))) {
+  const account = await User.findOne({ email: parsed.email }).select('_id').lean();
+  const accountBlock = account
+    ? await sendBlockReason({ email: parsed.email, userId: account._id, campaignKey: campaign.key, elsewhere: true, allowUnpaidAccount: true })
+    : '';
+  if (!enrolled && !otherCampaign && release?.status === 'live' && !release.ended && !accountBlock) {
     try {
       await EmailCampaignEnrollment.create({
         campaign_key: campaign.key,
         email: parsed.email,
+        user_id: account?._id || null,
         inquiry_id: inquiryId,
         role: campaign.role,
         first_name: greetingName(parsed.first_name) === 'there' ? '' : greetingName(parsed.first_name),

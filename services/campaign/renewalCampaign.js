@@ -9,7 +9,7 @@ export {
   DEFAULT_TRIAL_WINBACK_DAYS,
 } from './renewal/renewalConstants.js';
 export { trialWinbackDays, renewalStatusOf, reminderSwitches } from './renewal/renewalConfig.js';
-export { isUserSuspendedOrBlocked, stopRenewalForSuspendedUser } from './renewal/renewalAccountGuard.js';
+export { isSignedUpAccount, isUserSuspendedOrBlocked, stopRenewalForSuspendedUser } from './renewal/renewalAccountGuard.js';
 export {
   billingPathFor,
   periodTag,
@@ -29,10 +29,13 @@ export {
   resolveRenewalMembership,
   hasPaidPlanRecord,
   phaseForEntry,
-  phaseOverrideKey,
+  livePhaseOverride,
   applyPhaseOverride,
-  stepForPhase,
   nextRenewalAction,
+  isCurrentPhaseMember,
+  pendingRenewalStep,
+  renewalPeriodTag,
+  winbackDelayPassed,
   trialWinbackDue,
   thresholdPassed,
   loadMembershipForUser,

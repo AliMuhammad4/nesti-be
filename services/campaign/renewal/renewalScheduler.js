@@ -6,9 +6,9 @@ import CampaignEvent from '../../../models/CampaignEvent.js';
 import CampaignRenewalConfig from '../../../models/CampaignRenewalConfig.js';
 import CampaignRenewalState from '../../../models/CampaignRenewalState.js';
 import EmailSuppression from '../../../models/EmailSuppression.js';
-import { enqueueEmail } from '../../email/emailDeliveryService.js';
+import { enqueueEmail, holdQueuedCampaignEmail } from '../../email/emailDeliveryService.js';
+import { campaignHoldReason } from '../campaignSendStatus.js';
 import { isSuppressed, recordCampaignEvent } from '../campaignLedger.js';
-import { underDailyCap } from '../campaignEligibility.js';
 import { preferenceAllows } from '../emailPreferences.js';
 import {
   ACTIVE_STATUSES,
@@ -17,15 +17,19 @@ import {
   STEP_KEY,
   TRIAL_KINDS,
 } from './renewalConstants.js';
-import { isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
+import { isSignedUpAccount, isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
 import { loadRenewalConfig } from './renewalConfig.js';
 import {
   hasPaidPlanRecord,
   nextRenewalAction,
+  legacyRenewalMonthKey,
   periodTag,
-  phaseOverrideKey,
+  renewalAnyExpiredDelivered,
+  renewalAnyWinbackDelivered,
+  renewalExpiredDelivered,
+  renewalPeriodTag,
+  renewalWinbackDelivered,
   renewalDedupeKey,
-  stepForPhase,
   thresholdPassed,
   trialWinbackDue,
 } from './renewalMembership.js';
@@ -34,18 +38,20 @@ import { loadEligibleRenewalEntries } from './renewalContacts.js';
 
 async function alreadySent(key) {
   if (await EmailDelivery.exists({ idempotency_key: key })) return true;
-  return Boolean(await CampaignEvent.exists({ campaign_id: RENEWAL_CAMPAIGN_KEY, kind: 'queued', detail: key }));
+  if (await CampaignEvent.exists({ campaign_id: RENEWAL_CAMPAIGN_KEY, kind: 'queued', detail: key })) return true;
+  const legacy = legacyRenewalMonthKey(key);
+  return Boolean(legacy) && Boolean(await EmailDelivery.exists({ idempotency_key: legacy, status: { $in: ['queued', 'sending', 'sent'] } }));
 }
 
-export async function sendRenewalStep({ user, stepId, dedupeKey, category = 'promotional', skipCap = false, now = new Date() }) {
-  if (isUserSuspendedOrBlocked(user)) return false;
+export async function sendRenewalStep({ user, stepId, dedupeKey, category = 'promotional', now = new Date() }) {
+  if (!isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) return false;
   const email = String(user?.email || '').trim().toLowerCase();
   if (!email) return false;
   if (await alreadySent(dedupeKey)) return false;
   if (user?._id && await CampaignRenewalState.exists({ user_id: user._id, hold: { $in: ['paused', 'stopped'] } })) return false;
   if (await isSuppressed(email)) return false;
   if (category && !(await preferenceAllows(email, category))) return false;
-  if (!skipCap && !(await underDailyCap(email, now))) return false;
+  const holdReason = await campaignHoldReason(email, now, { roleOverlap: true });
   const template = await renewalTemplateFor(stepId);
   if (!template) return false;
   const rendered = renderRenewalEmail(template, user, false);
@@ -58,6 +64,7 @@ export async function sendRenewalStep({ user, stepId, dedupeKey, category = 'pro
     idempotencyKey: dedupeKey,
   });
   if (!result?.queued) return false;
+  if (holdReason) await holdQueuedCampaignEmail(dedupeKey, holdReason);
   if (!result.duplicate || !(await CampaignEvent.exists({ campaign_id: RENEWAL_CAMPAIGN_KEY, kind: 'queued', detail: dedupeKey }))) {
     await recordCampaignEvent({
       campaign_id: RENEWAL_CAMPAIGN_KEY,
@@ -126,9 +133,15 @@ export async function syncSubscriptionTransition({ user, audience, status, tier,
 }
 
 async function sendEligibleTrialWinback({ user, audience, entry, cfg, now }) {
-  if (isUserSuspendedOrBlocked(user)) return false;
+  if (!isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) return false;
   if (nextRenewalAction(entry, cfg, now) !== 'trial_winback') return false;
   if (!trialWinbackDue(entry, cfg, now)) return false;
+  if (await EmailDelivery.exists({
+    recipient: String(user.email || '').trim().toLowerCase(),
+    idempotency_key: { $regex: '^trial-(pro|client|ended|ending)-' },
+    status: { $in: ['queued', 'sending', 'sent'] },
+    createdAt: { $gte: new Date(now.getTime() - 24 * 60 * 60 * 1000) },
+  })) return false;
   if (thresholdPassed('trial_winback', entry, cfg, cfg.trigger_cutoff)) return false;
   const [proSub, clientSub] = await Promise.all([
     Subscription.findOne({ user_id: user._id }).select('status stripe_subscription_id').lean(),
@@ -153,25 +166,32 @@ async function sendEligibleTrialWinback({ user, audience, entry, cfg, now }) {
   return sent;
 }
 
-async function sendEligibleRenewal({ user, audience, entry, cfg, now, phaseOverride = '' }) {
-  if (isUserSuspendedOrBlocked(user)) return false;
-  const tag = periodTag(entry.expires_at) || periodTag(now);
+async function sendEligibleRenewal({ user, audience, entry, cfg, now }) {
+  if (!isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) return false;
+  const tag = renewalPeriodTag(entry);
   if (!tag) return false;
   if (TRIAL_KINDS.includes(entry.kind)) {
-    if (phaseOverride && phaseOverride !== 'phase1') return false;
     return sendEligibleTrialWinback({ user, audience, entry, cfg, now });
   }
   const audienceKey = audience === 'client' ? 'client' : 'pro';
   let stepId = nextRenewalAction(entry, cfg, now);
   if (entry.kind === 'expired') {
+    if (await renewalWinbackDelivered(audienceKey, user._id, tag) || await renewalAnyWinbackDelivered(user._id)) return false;
     const expiryKey = renewalDedupeKey('expired', audienceKey, user._id, tag);
-    if (!(await alreadySent(expiryKey)) && !thresholdPassed('renewal_expired', entry, cfg, cfg.trigger_cutoff)) {
-      stepId = 'renewal_expired';
+    const expiredSent = Boolean(await EmailDelivery.exists({
+      idempotency_key: { $regex: `^renewal:expired:[^:]+:${String(user._id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:` },
+      status: 'sent',
+    }));
+    const expiredQueued = await alreadySent(expiryKey) || await renewalExpiredDelivered(audienceKey, user._id, tag) || await renewalAnyExpiredDelivered(user._id);
+    if (!expiredSent) {
+      if (expiredQueued) return false;
+      stepId = nextRenewalAction({ ...entry, expired_sent: false }, cfg, now);
+    } else {
+      stepId = nextRenewalAction({ ...entry, expired_sent: true }, cfg, now);
     }
   }
-  if (phaseOverride) stepId = stepForPhase(phaseOverride, entry, cfg, now, stepId);
   if (!stepId || !STEP_KEY[stepId]) return false;
-  if (thresholdPassed(stepId, entry, cfg, cfg.trigger_cutoff)) return false;
+  if (stepId !== 'renewal_expired' && thresholdPassed(stepId, entry, cfg, cfg.trigger_cutoff)) return false;
   const dedupeTag = entry.kind === 'active_upgrade' ? `${entry.tier || 'paid'}-${now.toISOString().slice(0, 7)}` : tag;
   const sent = await sendRenewalStep({
     user: { ...user, audience, plan: entry.tier, billing_period: entry.billing_period, expires_at: entry.expires_at, cancel_at_period_end: entry.cancel_at_period_end },
@@ -211,33 +231,23 @@ export async function runSubscriptionRenewal(now = new Date()) {
   if (cfg.status !== 'live') return { sent: 0, disabled: true, status: cfg.status };
 
   let sent = 0;
-  let entries = await loadEligibleRenewalEntries(now);
-  const overridden = await CampaignRenewalState.find({ phase_override: { $in: ['phase1', 'phase2', 'phase3'] } }).select('user_id').lean();
-  if (overridden.length) {
-    const have = new Set(entries.map((entry) => String(entry.user?._id)));
-    const missing = new Set(overridden.map((row) => String(row.user_id)).filter((id) => !have.has(id)));
-    if (missing.size) {
-      const history = await loadEligibleRenewalEntries(now, { history: true });
-      entries = entries.concat(history.filter((entry) => missing.has(String(entry.user?._id))));
-    }
-  }
+  let entries = await loadEligibleRenewalEntries(now, { history: true });
   const emails = [...new Set(entries.map((entry) => String(entry.user?.email || '').trim().toLowerCase()).filter(Boolean))];
   const userIds = entries.map((entry) => entry.user?._id).filter(Boolean);
   const [holds, suppressed] = await Promise.all([
-    userIds.length ? CampaignRenewalState.find({ user_id: { $in: userIds } }).select('user_id hold phase_override').lean() : [],
+    userIds.length ? CampaignRenewalState.find({ user_id: { $in: userIds } }).select('user_id hold').lean() : [],
     emails.length ? EmailSuppression.find({ email: { $in: emails } }).select('email').lean() : [],
   ]);
   const held = new Set(holds.filter((row) => row.hold === 'paused' || row.hold === 'stopped').map((row) => String(row.user_id)));
-  const overrides = new Map(holds.map((row) => [String(row.user_id), phaseOverrideKey(row)]).filter(([, key]) => key));
   const blocked = new Set(suppressed.map((row) => String(row.email || '').toLowerCase()));
   const deadline = Date.now() + 20 * 1000;
   for (const entry of entries) {
     if (Date.now() > deadline) break;
-    if (held.has(String(entry.user?._id)) || blocked.has(String(entry.user?.email || '').trim().toLowerCase())) continue;
+    if (entry.display_only || held.has(String(entry.user?._id)) || blocked.has(String(entry.user?.email || '').trim().toLowerCase())) continue;
     const user = entry.user;
-    if (!user?.email || isUserSuspendedOrBlocked(user)) continue;
+    if (!isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) continue;
     await syncSubscriptionTransition({ user, audience: entry.audience, status: entry.status, tier: entry.tier, cancelAtEnd: entry.cancel_at_period_end, now });
-    if (await sendEligibleRenewal({ user, audience: entry.audience, entry, cfg, now, phaseOverride: overrides.get(String(user._id)) || '' })) sent += 1;
+    if (await sendEligibleRenewal({ user, audience: entry.audience, entry, cfg, now })) sent += 1;
   }
 
   await CampaignRenewalConfig.updateOne({ key: RENEWAL_CAMPAIGN_KEY }, { $set: { last_run_at: now } }, { upsert: true });

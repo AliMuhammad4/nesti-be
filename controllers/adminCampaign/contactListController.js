@@ -4,6 +4,12 @@ import ProspectContact from '../../models/ProspectContact.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
 import SubscriptionPayment from '../../models/SubscriptionPayment.js';
+import EmailDelivery from '../../models/EmailDelivery.js';
+import { campaignNotFound, normalEmail } from './helpers.js';
+import { GLOBAL_CONTACT_STATUSES, ROLE_CAMPAIGN_KEY, loadGlobalContactBundle, enrolledOnlyRows, mergeGlobalContactRows, newContactCounts } from './contactRows.js';
+import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
+import { loadContactIdentities } from '../../services/campaign/contactIdentity.js';
+import { loadSendStatus, roleSendNote } from '../../services/campaign/campaignSendStatus.js';
 
 async function enrichAccountFlags(items) {
   const emails = [...new Set(items.map((row) => normalEmail(row.email)).filter(Boolean))];
@@ -14,17 +20,32 @@ async function enrichAccountFlags(items) {
   const paidIds = userIds.length
     ? new Set((await SubscriptionPayment.find({ user_id: { $in: userIds }, amount_cents: { $gt: 0 } }).distinct('user_id')).map(String))
     : new Set();
+  const [identities, sendStatuses] = await Promise.all([
+    loadContactIdentities(emails),
+    loadSendStatus(emails),
+  ]);
   return items.map((row) => {
-    const account = userByEmail.get(normalEmail(row.email));
+    const email = normalEmail(row.email);
+    const account = userByEmail.get(email);
+    const identity = identities.get(email);
+    const sendStatus = sendStatuses.get(email);
     const paying = Boolean((account && paidIds.has(String(account._id))) || row.stop_reason === 'paid');
     const signedUp = Boolean(account || paying || row.stop_reason === 'signed_up');
-    return { ...row, signed_up: signedUp, paying, profile_image: account?.profile_image || '' };
+    return {
+      ...row,
+      email,
+      name: identity?.name || row.name || '',
+      phone: identity?.phone || row.phone || '',
+      signed_up: signedUp,
+      paying,
+      profile_image: account?.profile_image || '',
+      campaigns: sendStatus?.campaigns || [],
+      marketing_week_count: sendStatus?.marketing_week_count || 0,
+      marketing_week_cap: sendStatus?.marketing_week_cap || 3,
+      status_note: roleSendNote(row, sendStatus),
+    };
   });
 }
-import EmailDelivery from '../../models/EmailDelivery.js';
-import { campaignNotFound, normalEmail } from './helpers.js';
-import { GLOBAL_CONTACT_STATUSES, ROLE_CAMPAIGN_KEY, loadGlobalContactBundle, enrolledOnlyRows, newContactCounts } from './contactRows.js';
-import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
 
 export async function adminCampaignContacts(req, res) {
   const known = await allCampaigns();
@@ -39,7 +60,7 @@ export async function adminCampaignContacts(req, res) {
   const prospectScope = campaign.import_batch ? { import_batch: campaign.import_batch } : { role: campaign.role, import_batch: { $nin: batchIds } };
   const [enrollments, scopedProspects] = await Promise.all([
     EmailCampaignEnrollment.find({ campaign_key: campaign.key }).sort({ createdAt: -1 })
-      .select('email first_name status step_index variant next_send_at clicked createdAt held stopped_by_admin user_id').lean(),
+      .select('email first_name status step_index variant next_send_at clicked createdAt held stopped_by_admin user_id stop_reason').lean(),
     ProspectContact.find(prospectScope).sort({ createdAt: -1 }).select('email first_name last_name phone consent_basis consent_at createdAt').lean(),
   ]);
   const nowMs = Date.now();
@@ -68,7 +89,7 @@ export async function adminCampaignContacts(req, res) {
     missingProspectEmails.length ? ProspectContact.find({ email: { $in: missingProspectEmails } }).select('email first_name last_name phone').lean() : [],
     EnterpriseInquiry.find({ email: { $in: emails } }).select('email full_name phone company_name').lean(),
     EmailDelivery.aggregate([
-      { $match: { source: 'campaign', status: 'sent', recipient: { $in: emails }, idempotency_key: { $regex: `^campaign:${campaign.key}:` } } },
+      { $match: { status: 'sent', recipient: { $in: emails }, $or: [{ source: 'campaign', idempotency_key: { $regex: `^campaign:${campaign.key}:` } }, { source: 'campaign_journey', idempotency_key: { $regex: `^click-followup:${campaign.key}:` } }] } },
       { $group: { _id: '$recipient', last: { $max: '$updatedAt' } } },
     ]),
   ]) : [[], [], []];
@@ -123,7 +144,7 @@ export async function adminGlobalContacts(req, res) {
   const search = String(req.query.search || '').trim().slice(0, 80).toLowerCase();
   const bundle = await loadGlobalContactBundle();
   const prospectRows = bundle.rows;
-  const all = [...prospectRows, ...await enrolledOnlyRows(prospectRows, bundle)].sort((a, b) => new Date(b.added_at || 0) - new Date(a.added_at || 0));
+  const all = mergeGlobalContactRows(prospectRows, await enrolledOnlyRows(prospectRows, bundle)).sort((a, b) => new Date(b.added_at || 0) - new Date(a.added_at || 0));
   const scoped = all.filter((row) => (!role || row.role === role) && (!search || row.email.includes(search) || row.name.toLowerCase().includes(search)));
   const counts = { all: scoped.length, new: 0, active: 0, paused: 0, completed: 0, stopped: 0 };
   for (const row of scoped) if (row.status in counts && row.status !== 'all') counts[row.status] += 1;

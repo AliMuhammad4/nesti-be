@@ -2,6 +2,7 @@ import { CAMPAIGNS, allCampaigns, stepsFor } from '../../services/campaign/campa
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import ProspectContact from '../../models/ProspectContact.js';
 import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
+import { canonicalCampaignRole } from '../../services/campaign/prospectImport.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import { normalEmail, releaseRows, releaseMap, releaseState } from './helpers.js';
 
@@ -34,7 +35,7 @@ export async function loadGlobalContactBundle() {
       email,
       name: [row.first_name, row.last_name].filter(Boolean).join(' '),
       phone: row.phone || '',
-      role: row.role || '',
+      role: canonicalCampaignRole(row.role) || row.role || '',
       campaign_key: campaignKey,
       campaign_status: releaseState(release),
       status: enrollment ? enrollment.status : 'new',
@@ -101,6 +102,33 @@ export async function enrolledOnlyRows(prospectRows, bundle = null) {
       joined_at: row.createdAt,
     };
   });
+}
+
+export function mergeGlobalContactRows(prospectRows, extraRows) {
+  const rank = (row) => {
+    if (row?.status === 'active' || row?.status === 'paused') return 3;
+    if (row?.enrolled) return 2;
+    return 1;
+  };
+  const stamp = (row) => new Date(row?.joined_at || row?.added_at || 0).getTime();
+  const byEmail = new Map();
+  for (const row of [...(prospectRows || []), ...(extraRows || [])]) {
+    const email = normalEmail(row?.email);
+    if (!email) continue;
+    const current = byEmail.get(email);
+    if (!current) {
+      byEmail.set(email, { ...row, email });
+      continue;
+    }
+    const nextRank = rank(row);
+    const currentRank = rank(current);
+    if (nextRank > currentRank || (nextRank === currentRank && stamp(row) >= stamp(current))) {
+      byEmail.set(email, { ...row, email, name: row.name || current.name, phone: row.phone || current.phone });
+    } else if (!current.name && row.name) {
+      byEmail.set(email, { ...current, name: row.name, phone: current.phone || row.phone });
+    }
+  }
+  return [...byEmail.values()];
 }
 
 export function newContactCounts(rows) {

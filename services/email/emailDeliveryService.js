@@ -136,6 +136,16 @@ export async function sendIdempotentEmail(options = {}) {
   return result;
 }
 
+export async function holdQueuedCampaignEmail(idempotencyKey, reason, until = new Date(Date.now() + 15 * 60 * 1000)) {
+  const key = String(idempotencyKey || '').trim();
+  if (!key) return false;
+  const saved = await emailDeliveryDeps.EmailDelivery.updateOne(
+    { idempotency_key: key, status: 'queued' },
+    { $set: { last_error: String(reason || '').slice(0, 220), next_attempt_at: until, lease_until: null } },
+  );
+  return Boolean(saved?.modifiedCount || saved?.matchedCount);
+}
+
 export async function enqueueEmail(options = {}) {
   const idempotencyKey = String(options.idempotencyKey || '').trim();
   const payload = deliveryInput(options);

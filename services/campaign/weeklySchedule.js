@@ -8,14 +8,15 @@ import User from '../../models/User.js';
 import ClientProfile from '../../models/ClientProfile.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
-import { enqueueEmail } from '../email/emailDeliveryService.js';
+import { enqueueEmail, holdQueuedCampaignEmail } from '../email/emailDeliveryService.js';
+import { campaignHoldReason } from './campaignSendStatus.js';
 import { absoluteAppUrl } from '../email/publicAppOrigin.js';
 import { consentIsCurrent, ctaButton, postalFooter, unsubscribeUrlFor } from './campaignCore.js';
 import { clickUrl } from './campaignCore.js';
 import { lifecycleCustomPath, lifecycleTemplateFor, renderLifecycleBrandedEmail } from './lifecycleTemplates.js';
 import { activeUserFilter } from './renewal/renewalAccountGuard.js';
 import { greetingName } from './contactName.js';
-import { inOnboardingOrTrialOverlap, sendBlockReason, underDailyCap } from './campaignEligibility.js';
+import { sendBlockReason } from './campaignEligibility.js';
 import { isSuppressed, recordCampaignEvent } from './campaignLedger.js';
 import { preferenceAllows } from './emailPreferences.js';
 import { WEEKLY_SLOTS, weeklyPersonaContent, founderContent } from './weeklyContent.js';
@@ -223,10 +224,6 @@ async function alreadySent(key) {
   return Boolean(await CampaignEvent.exists({ kind: 'queued', detail: key }));
 }
 
-async function overlapExcluded(email, userId, now) {
-  return inOnboardingOrTrialOverlap(email, userId, now);
-}
-
 async function sendWeeklyTo(person, context) {
   const email = String(person.email || '').trim().toLowerCase();
   if (!email) return false;
@@ -248,8 +245,7 @@ async function sendWeeklyTo(person, context) {
     person = { ...person, role: account.role, first_name: account.first_name || person.first_name };
     if (blocked === 'paid' && !context.founder && context.slot.id === 'friday') return false;
   } else if (blocked) return false;
-  if (await overlapExcluded(email, userId, context.now)) return false;
-  if (!(await underDailyCap(email, context.now))) return false;
+  const holdReason = await campaignHoldReason(email, context.now, { roleOverlap: true, onboardingOverlap: true, userId });
   const persona = await personaOf(person.role, userId);
   const copy = context.founder
     ? founderContent(persona, context.monthLabel)
@@ -291,6 +287,7 @@ async function sendWeeklyTo(person, context) {
     source: 'campaign_journey',
   });
   if (!result?.queued || result?.duplicate) return false;
+  if (holdReason) await holdQueuedCampaignEmail(key, holdReason);
   await recordCampaignEvent({ campaign_id: context.founder ? 'weekly_founder' : `weekly_${context.slot.id}`, step_id: stepId, email, kind: 'queued', detail: key }).catch(() => null);
   if (context.founder) {
     await recordCampaignEvent({ campaign_id: 'weekly_founder', step_id: context.date.slice(0, 7), email, kind: 'queued', detail: `weekly:founder:${context.date.slice(0, 7)}:${email}` }).catch(() => null);

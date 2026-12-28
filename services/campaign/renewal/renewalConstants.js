@@ -54,7 +54,7 @@ export const STEP_PHASE = {
   renewal_upcoming_7d: 1,
   renewal_upcoming_1d: 1,
   renewal_past_due: 1,
-  renewal_expired: 1,
+  renewal_expired: 2,
   cancellation_feedback: 2,
   cancellation_winback: 2,
   pro_upgrade_basic_to_standard: 3,

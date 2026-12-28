@@ -14,7 +14,7 @@ import { IMPLIED_CONSENT_MS, MARKETING_SOURCES, consentIsCurrent } from './campa
 export const PAID_STATUSES = ['active', 'past_due', 'trialing', 'unpaid', 'incomplete'];
 export const OPEN_ENROLLMENT = ['active', 'paused'];
 export const FREQUENCY_PER_DAY = 2;
-export const FREQUENCY_PER_WEEK = 6;
+export const FREQUENCY_PER_WEEK = 3;
 const IMPORTED_INQUIRY_MESSAGE = 'Imported from a campaign list.';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -75,25 +75,45 @@ export async function tokenEmail(data) {
   return normal(row?.email);
 }
 
-export async function underDailyCap(email, now = new Date()) {
+export function withinFrequencyCap(dailyCount, weeklyCount, dailyCap = FREQUENCY_PER_DAY, weeklyCap = FREQUENCY_PER_WEEK) {
+  return Number(dailyCount) < Number(dailyCap) && Number(weeklyCount) < Number(weeklyCap);
+}
+
+export async function marketingCounts(email, now = new Date(), excludeId = null) {
   const address = normal(email);
-  if (!address) return false;
-  const cfg = await loadFrequencyConfig();
+  if (!address) return { dailyCount: 0, weeklyCount: 0 };
+  const exclude = excludeId ? { _id: { $ne: excludeId } } : {};
   const [dailyCount, weeklyCount] = await Promise.all([
     EmailDelivery.countDocuments({
       recipient: address,
       source: { $in: MARKETING_SOURCES },
       status: { $in: ['queued', 'sending', 'sent'] },
       createdAt: { $gte: new Date(now.getTime() - DAY_MS) },
+      ...exclude,
     }),
     EmailDelivery.countDocuments({
       recipient: address,
       source: { $in: MARKETING_SOURCES },
       status: { $in: ['queued', 'sending', 'sent'] },
       createdAt: { $gte: new Date(now.getTime() - 7 * DAY_MS) },
+      ...exclude,
     }),
   ]);
-  return dailyCount < cfg.daily_cap && weeklyCount < cfg.weekly_cap;
+  return { dailyCount, weeklyCount };
+}
+
+export async function underDailyCap(email, now = new Date(), excludeId = null) {
+  const address = normal(email);
+  if (!address) return false;
+  const cfg = await loadFrequencyConfig();
+  const { dailyCount, weeklyCount } = await marketingCounts(address, now, excludeId);
+  return withinFrequencyCap(dailyCount, weeklyCount, cfg.daily_cap, cfg.weekly_cap);
+}
+
+export async function openRoleEnrollment(email) {
+  const address = normal(email);
+  if (!address) return null;
+  return EmailCampaignEnrollment.findOne({ email: address, status: { $in: OPEN_ENROLLMENT } }).select('campaign_key status').lean();
 }
 
 export const underFrequencyCap = underDailyCap;
@@ -110,8 +130,8 @@ export async function inOnboardingOrTrialOverlap(email, userId = null, now = new
   if (cfg.onboarding_exclusion_days > 0 && user.createdAt && nowMs - new Date(user.createdAt).getTime() <= cfg.onboarding_exclusion_days * DAY_MS) return true;
   if (cfg.trial_exclusion_days > 0 && user.client_trial_started_at && nowMs - new Date(user.client_trial_started_at).getTime() <= cfg.trial_exclusion_days * DAY_MS) return true;
   if (cfg.trial_exclusion_days > 0) {
-    const proSub = await Subscription.findOne({ user_id: userId }).select('status trial_start').lean();
-    if (proSub?.status === 'free_trial') return true;
+    const proSub = await Subscription.findOne({ user_id: userId }).select('status trial_start trial_end').lean();
+    if (trialStillOpen(proSub, now)) return true;
     if (proSub?.trial_start && nowMs - new Date(proSub.trial_start).getTime() <= cfg.trial_exclusion_days * DAY_MS) return true;
   }
   return false;
@@ -145,7 +165,18 @@ export async function activeElsewhere(email, campaignKey) {
   return Boolean(await EmailCampaignEnrollment.exists({ email: address, campaign_key: { $ne: campaignKey }, status: { $in: OPEN_ENROLLMENT } }));
 }
 
-export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = false } = {}, now = Date.now()) {
+export function roleAccountBlock({ hasAccount = false, paid = false, allowUnpaidAccount = false, userId = null } = {}) {
+  if (paid) return 'paid';
+  if (hasAccount && !(allowUnpaidAccount && userId)) return 'signed_up';
+  return '';
+}
+
+export function trialStillOpen(subscription, now = new Date()) {
+  if (!subscription || subscription.status !== 'free_trial' || !subscription.trial_end) return false;
+  return new Date(subscription.trial_end).getTime() > new Date(now).getTime();
+}
+
+export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = false, allowUnpaidAccount = false } = {}, now = Date.now()) {
   const reasons = new Map();
   const addresses = [...new Set((rows || []).map((row) => normal(row.email)).filter(Boolean))];
   if (!addresses.length) return reasons;
@@ -193,8 +224,9 @@ export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = fal
     else if (optedSet.has(address)) reasons.set(address, 'opted_out');
     else {
       const account = accountByEmail.get(address);
-      if ((row.userId && paidIds.has(String(row.userId))) || (account && paidIds.has(String(account._id)))) reasons.set(address, 'paid');
-      else if (account) reasons.set(address, 'signed_up');
+      const paid = (row.userId && paidIds.has(String(row.userId))) || (account && paidIds.has(String(account._id)));
+      const accountBlock = roleAccountBlock({ hasAccount: Boolean(account), paid, allowUnpaidAccount, userId: row.userId });
+      if (accountBlock) reasons.set(address, accountBlock);
       else {
         const prospect = prospectBy.get(address);
         const consented = (prospect && consentIsCurrent(prospect, now))
@@ -202,7 +234,7 @@ export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = fal
             || inquiry.voice_pipeline?.follow_up_consent
             || (inquiry.message !== IMPORTED_INQUIRY_MESSAGE && now - new Date(inquiry.createdAt || 0).getTime() <= IMPLIED_CONSENT_MS))
           || subscriberSet.has(address);
-        if (!consented) reasons.set(address, 'no_consent');
+        if (!consented && !(allowUnpaidAccount && row.userId && account)) reasons.set(address, 'no_consent');
         else if (elsewhere && campaignKey && elsewhereSet.has(address)) reasons.set(address, 'in_other_campaign');
         else reasons.set(address, '');
       }
@@ -211,15 +243,20 @@ export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = fal
   return reasons;
 }
 
-export async function sendBlockReason({ email, userId = null, campaignKey = '', elsewhere = false } = {}, now = Date.now()) {
+export async function sendBlockReason({ email, userId = null, campaignKey = '', elsewhere = false, allowUnpaidAccount = false } = {}, now = Date.now()) {
   const address = normal(email);
   if (!address) return 'invalid';
   if (await isSuppressed(address)) return 'suppressed';
   if (await EnterpriseInquiry.exists({ email: address, email_opted_out: true })) return 'opted_out';
   const account = await User.findOne({ email: address }).select('_id').lean();
-  if (await hasPaidPlan(userId) || (account && await hasPaidPlan(account._id))) return 'paid';
-  if (account) return 'signed_up';
-  if (!(await hasCurrentConsent(address, now))) return 'no_consent';
+  const accountBlock = roleAccountBlock({
+    hasAccount: Boolean(account),
+    paid: await hasPaidPlan(userId) || (account && await hasPaidPlan(account._id)),
+    allowUnpaidAccount,
+    userId,
+  });
+  if (accountBlock) return accountBlock;
+  if (!(allowUnpaidAccount && userId && account) && !(await hasCurrentConsent(address, now))) return 'no_consent';
   if (elsewhere && campaignKey && await activeElsewhere(address, campaignKey)) return 'in_other_campaign';
   return '';
 }

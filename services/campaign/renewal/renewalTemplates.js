@@ -75,9 +75,9 @@ export function renewalSteps() {
     },
     {
       id: 'renewal_expired',
-      phase: 1,
-      phase_label: phaseMetaFor(1).label,
-      group: 'phase1',
+      phase: 2,
+      phase_label: phaseMetaFor(2).label,
+      group: 'phase2',
       audience: 'all',
       label: 'Membership expired',
       subject: 'Your Nesti membership has ended',

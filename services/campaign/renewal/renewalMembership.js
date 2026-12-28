@@ -18,7 +18,7 @@ import {
   phaseMetaFor,
 } from './renewalConstants.js';
 import { reminderSwitches, renewalStatusOf, trialWinbackDays } from './renewalConfig.js';
-import { isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
+import { isSignedUpAccount, isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
 
 export function billingPathFor(audience) {
   return audience === 'client' ? '/client-dashboard/billing' : '/billing';
@@ -37,6 +37,57 @@ export function daysLeftUntil(end, now = new Date()) {
 
 export function renewalDedupeKey(step, audience, userId, tag) {
   return `renewal:${step}:${audience}:${userId}:${tag}`;
+}
+
+export function legacyRenewalMonthKey(key) {
+  const parts = String(key || '').split(':');
+  if (parts[0] !== 'renewal' || parts.length < 5 || !/^\d{4}-\d{2}-\d{2}$/.test(parts[4])) return '';
+  parts[4] = parts[4].slice(0, 7);
+  return parts.join(':');
+}
+
+export async function renewalWinbackDelivered(audienceKey, userId, tag) {
+  const key = renewalDedupeKey('winback', audienceKey, userId, tag);
+  const legacy = legacyRenewalMonthKey(key);
+  const keys = legacy ? [key, legacy] : [key];
+  return Boolean(await EmailDelivery.exists({ idempotency_key: { $in: keys }, status: { $in: ['queued', 'sending', 'sent'] } }));
+}
+
+export function renewalPeriodTag(entry, fallback = '') {
+  const tagged = entry?.expires_at ? periodTag(entry.expires_at) : '';
+  return tagged || String(fallback || entry?.subscription_id || 'undated');
+}
+
+export async function renewalAnyWinbackDelivered(userId) {
+  const id = String(userId || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!id) return false;
+  return Boolean(await EmailDelivery.exists({
+    idempotency_key: { $regex: `^renewal:winback:[^:]+:${id}:` },
+    status: { $in: ['queued', 'sending', 'sent'] },
+  }));
+}
+
+export async function renewalExpiredDelivered(audienceKey, userId, tag) {
+  const key = renewalDedupeKey('expired', audienceKey, userId, tag);
+  const legacy = legacyRenewalMonthKey(key);
+  const keys = legacy ? [key, legacy] : [key];
+  return Boolean(await EmailDelivery.exists({ idempotency_key: { $in: keys }, status: { $in: ['queued', 'sending', 'sent'] } }));
+}
+
+export async function renewalAnyExpiredDelivered(userId) {
+  const id = String(userId || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!id) return false;
+  return Boolean(await EmailDelivery.exists({
+    idempotency_key: { $regex: `^renewal:expired:[^:]+:${id}:` },
+    status: { $in: ['queued', 'sending', 'sent'] },
+  }));
+}
+
+export function winbackDelayPassed(entry, cfg, now = new Date()) {
+  if (!entry || entry.kind !== 'expired' || cfg?.winback_enabled === false) return false;
+  const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
+  if (!endedMs) return true;
+  return now.getTime() - endedMs >= Number(cfg?.winback_days || 14) * DAY;
 }
 
 export function renewalCycle(period) {
@@ -82,6 +133,10 @@ export function paidHistory(sub) {
   if (sub.last_period_end) return true;
   if (sub.last_purchase?.plan_key || sub.last_purchase?.tier) return true;
   const status = String(sub.status || '');
+  if (status === 'free_trial' || status === 'trialing') return false;
+  if (sub.current_period_end) return true;
+  const billing = String(sub.billing_period || '');
+  if (billing === 'month' || billing === 'year') return true;
   const plan = String(sub.plan_key || sub.tier || '').toLowerCase();
   return EXPIRED_STATUSES.includes(status) && PAID_EXPIRED_PLANS.has(plan);
 }
@@ -142,6 +197,9 @@ export function classifyPaidMembership({ audience, sub, now = new Date(), includ
     if (includeUpgrades && upgradeStepFor(base)) {
       return { ...base, kind: 'active_upgrade', days_left: left };
     }
+    if (includeUpgrades) {
+      return { ...base, kind: 'active_paid', days_left: left };
+    }
     return null;
   }
   if (endMs && endMs <= now.getTime() && (status === ACTIVE_PAID_STATUS || EXPIRED_STATUSES.includes(status))) {
@@ -153,12 +211,11 @@ export function classifyPaidMembership({ audience, sub, now = new Date(), includ
   return null;
 }
 
-export function paidRenewalFilter(now = new Date(), { includeAllPhases = false, sendWindow = false, winbackDays = 14 } = {}) {
+export function paidRenewalFilter(now = new Date(), { includeAllPhases = false, sendWindow = false } = {}) {
   const horizon = new Date(now.getTime() + 7 * DAY);
-  const expiredFloor = new Date(now.getTime() - (Math.max(1, Number(winbackDays) || 14) + 7) * DAY);
   const branches = [
-    { status: ACTIVE_PAID_STATUS, current_period_end: { $lte: horizon, $gte: sendWindow ? expiredFloor : new Date(0) } },
-    { status: { $in: EXPIRED_STATUSES }, current_period_end: sendWindow ? { $lte: now, $gte: expiredFloor } : { $lte: now } },
+    { status: ACTIVE_PAID_STATUS, current_period_end: { $lte: horizon } },
+    { status: { $in: EXPIRED_STATUSES }, current_period_end: { $lte: now } },
   ];
   if (includeAllPhases || sendWindow) {
     branches.push({ status: { $in: PAST_DUE_STATUSES } });
@@ -248,59 +305,20 @@ export function hasPaidPlanRecord(proSub, clientSub) {
 }
 
 export function phaseForEntry(entry, stepId = '') {
-  if (stepId) return phaseMetaFor(stepId);
-  if (!entry) return phaseMetaFor(1);
-  if (entry.kind === 'active_upgrade') return phaseMetaFor(3);
-  if (entry.kind === 'expired' && (entry.status === 'canceled' || entry.cancel_at_period_end || (entry.days_left != null && entry.days_left <= -1))) {
-    return phaseMetaFor(2);
+  if (entry) {
+    if (entry.kind === 'active_upgrade') return phaseMetaFor(3);
+    if (entry.kind === 'active_paid') return { phase: 0, key: '', label: 'Active paid' };
+    if (entry.kind === 'expired') return phaseMetaFor(2);
+    return phaseMetaFor(1);
   }
+  if (stepId) return phaseMetaFor(stepId);
   return phaseMetaFor(1);
 }
 
-export const RENEWAL_PHASE_KEYS = ['phase1', 'phase2', 'phase3'];
 
-export function phaseOverrideKey(state) {
-  const key = String(state?.phase_override || '').trim().toLowerCase();
-  return RENEWAL_PHASE_KEYS.includes(key) ? key : '';
-}
-
-export function applyPhaseOverride(meta, state) {
-  const key = phaseOverrideKey(state);
-  return key ? phaseMetaFor(Number(key.slice(-1))) : meta;
-}
-
-export function stepForPhase(phaseKey, entry, cfg, now = new Date(), automaticStep = null) {
-  const target = Number(String(phaseKey || '').slice(-1));
-  if (!target || !entry) return null;
-  if (automaticStep && STEP_PHASE[automaticStep] === target) return automaticStep;
-  if (target === 1) {
-    if (entry.kind === 'trial_ended') return nextRenewalAction(entry, cfg, now) === 'trial_winback' ? 'trial_winback' : null;
-    if (entry.kind === 'past_due') return cfg?.past_due_enabled === false ? null : 'renewal_past_due';
-    if (entry.kind === 'renewing') {
-      const switches = reminderSwitches(cfg);
-      if (switches.one && entry.days_left <= 1 && entry.days_left >= 0) return 'renewal_upcoming_1d';
-      if (switches.seven && entry.days_left <= 7 && entry.days_left >= 0) return 'renewal_upcoming_7d';
-      return null;
-    }
-    if (entry.kind === 'expired') return 'renewal_expired';
-    return null;
-  }
-  if (target === 2) {
-    if (entry.kind !== 'expired') return null;
-    const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
-    if (endedMs && cfg?.winback_enabled !== false && now.getTime() - endedMs >= Number(cfg?.winback_days || 14) * DAY) return 'cancellation_winback';
-    if (cfg?.cancellation_feedback_enabled === true) return 'cancellation_feedback';
-    return null;
-  }
-  if (target === 3) {
-    if (entry.kind !== 'active_upgrade') return null;
-    const step = upgradeStepFor(entry);
-    if (!step) return null;
-    if (entry.audience === 'professional' && cfg?.pro_upgrades_enabled === false) return null;
-    if (entry.audience === 'client' && cfg?.client_upgrades_enabled === false) return null;
-    return step;
-  }
-  return null;
+export function pendingRenewalStep(stepId, lastStep) {
+  if (!stepId) return null;
+  return lastStep && lastStep === stepId ? null : stepId;
 }
 
 export function nextRenewalAction(entry, cfg, now = new Date()) {
@@ -316,15 +334,20 @@ export function nextRenewalAction(entry, cfg, now = new Date()) {
   }
   if (entry.kind === 'expired') {
     const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
-    if (!endedMs) return null;
+    const expiredSent = Boolean(entry.expired_sent || entry.last_step === 'renewal_expired');
+    if (!endedMs) {
+      if (!expiredSent) return 'renewal_expired';
+      return cfg?.winback_enabled === false ? null : 'cancellation_winback';
+    }
     const elapsed = now.getTime() - endedMs;
-    if (elapsed < DAY) return 'renewal_expired';
+    if (elapsed < DAY) return null;
+    if (!expiredSent) return 'renewal_expired';
     const winbackMs = Number(cfg?.winback_days || 14) * DAY;
     if (cfg?.winback_enabled !== false && elapsed >= winbackMs) return 'cancellation_winback';
     if (cfg?.cancellation_feedback_enabled === true && (entry.status === 'canceled' || entry.cancel_at_period_end)) {
       return 'cancellation_feedback';
     }
-    return 'renewal_expired';
+    return null;
   }
   if (entry.kind === 'trial_ended') {
     if (cfg?.trial_winback_enabled === false) return null;
@@ -344,6 +367,34 @@ export function nextRenewalAction(entry, cfg, now = new Date()) {
   return null;
 }
 
+export function livePhaseOverride(state, currentKey = '') {
+  const override = String(state?.phase_override || '').trim();
+  if (!override) return '';
+  const from = String(state?.phase_override_from || '').trim();
+  if (from && currentKey && from !== currentKey) return '';
+  return override;
+}
+
+export function applyPhaseOverride(phaseMeta, state) {
+  const currentKey = phaseMeta?.key || '';
+  const override = livePhaseOverride(state, currentKey);
+  if (override === 'phase1') return phaseMetaFor(1);
+  if (override === 'phase2') return phaseMetaFor(2);
+  if (override === 'phase3') return phaseMetaFor(3);
+  return phaseMeta;
+}
+
+export function isCurrentPhaseMember(entry, cfg = {}) {
+  if (!entry) return false;
+  if (entry.phase_override) return true;
+  if (entry.kind !== 'trial_ended') return true;
+  if (entry.last_step === 'trial_winback' || entry.trial_winback_sent) return true;
+  if (entry.display_only) return false;
+  const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
+  const cutoffMs = cfg?.trial_cutoff ? new Date(cfg.trial_cutoff).getTime() : NaN;
+  return Boolean(endedMs) && Number.isFinite(cutoffMs) && endedMs >= cutoffMs;
+}
+
 export function trialWinbackDue(entry, cfg, now = new Date()) {
   const endedMs = entry?.expires_at ? new Date(entry.expires_at).getTime() : 0;
   return Boolean(endedMs) && now.getTime() - endedMs >= trialWinbackDays(cfg) * DAY;
@@ -356,7 +407,7 @@ export function thresholdPassed(stepId, entry, cfg, cutoff) {
   const cut = new Date(cutoff).getTime();
   if (stepId === 'renewal_upcoming_7d') return endMs - 7 * DAY < cut;
   if (stepId === 'renewal_upcoming_1d') return endMs - 1 * DAY < cut;
-  if (stepId === 'renewal_expired') return endMs < cut;
+  if (stepId === 'renewal_expired') return false;
   if (stepId === 'cancellation_feedback') return endMs + DAY < cut;
   if (stepId === 'cancellation_winback') return endMs + Number(cfg?.winback_days || 14) * DAY < cut;
   if (stepId === 'trial_winback') return endMs + trialWinbackDays(cfg) * DAY < cut;
@@ -369,7 +420,7 @@ export async function loadMembershipForUser(userId, options = { includeAllPhases
     Subscription.findOne({ user_id: userId }).lean(),
     ClientSubscription.findOne({ user_id: userId }).lean(),
   ]);
-  if (!user) return null;
+  if (!isSignedUpAccount(user)) return null;
   const entry = resolveRenewalMembership(user, pro, client, new Date(), options);
   if (entry) return { user, audience: entry.audience, sub: entry.audience === 'client' ? client : pro, entry, pro, client };
   const audience = user.role === 'client' ? 'client' : 'professional';
@@ -448,19 +499,28 @@ export async function renewalDispatchState(delivery, now = new Date()) {
   if (status === 'stopped') return { state: 'stopped', reason: 'The renewal campaign is stopped.' };
   if (status === 'paused') return { state: 'paused', reason: 'The renewal campaign is paused.' };
   const loaded = await loadMembershipForUser(parsed.user_id, { includeAllPhases: true });
-  if (!loaded?.user) return { state: 'stale', reason: 'Account no longer exists.' };
+  if (!isSignedUpAccount(loaded?.user)) return { state: 'stale', reason: 'Renewal emails go only to signed-up accounts.' };
+  const accountEmail = String(loaded.user.email || '').trim().toLowerCase();
+  const recipient = String(delivery.recipient || '').trim().toLowerCase();
+  if (recipient && accountEmail && recipient !== accountEmail) {
+    return { state: 'stale', reason: 'Renewal emails go only to the signed-up account.' };
+  }
   if (isUserSuspendedOrBlocked(loaded.user)) {
     return { state: 'stopped', reason: 'account_suspended_or_blocked' };
   }
-  const held = await CampaignRenewalState.findOne({ user_id: parsed.user_id }).select('hold phase_override').lean();
+  const held = await CampaignRenewalState.findOne({ user_id: parsed.user_id }).select('hold last_step').lean();
   if (held?.hold === 'stopped') return { state: 'stopped', reason: 'Renewal emails are stopped for this contact.' };
   if (held?.hold === 'paused') return { state: 'paused', reason: 'Renewal emails are paused for this contact.' };
-  const override = phaseOverrideKey(held);
-  if (override && STEP_PHASE[parsed.step_id] !== Number(override.slice(-1))) {
-    return { state: 'stale', reason: 'This contact was moved to another renewal phase by an admin.' };
-  }
   const entry = loaded.entry;
   if (!entry) return { state: 'stale', reason: 'This member is no longer eligible for renewal emails.' };
+  entry.last_step = held?.last_step || entry.last_step || '';
+  entry.expired_sent = Boolean(
+    entry.last_step === 'renewal_expired'
+    || await EmailDelivery.exists({
+      idempotency_key: { $regex: `^renewal:expired:[^:]+:${String(parsed.user_id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:` },
+      status: 'sent',
+    }),
+  );
   if (parsed.step_id === 'trial_winback') {
     if (hasPaidPlanRecord(loaded.pro, loaded.client)) return { state: 'stale', reason: 'This member already subscribed to a paid plan.' };
     if (entry.kind !== 'trial_ended') return { state: 'stale', reason: 'This free trial has not ended.' };
@@ -484,7 +544,8 @@ export async function renewalDispatchState(delivery, now = new Date()) {
     if (entry.audience === 'client' && cfg?.client_upgrades_enabled === false) return { state: 'stale', reason: 'Client upgrade emails are turned off.' };
     return { state: '', action: parsed.step_id, entry, parsed };
   }
-  if (parsed.period && periodTag(entry.expires_at) && parsed.period !== periodTag(entry.expires_at)) {
+  const expectedPeriod = renewalPeriodTag(entry);
+  if (parsed.period && expectedPeriod && parsed.period !== expectedPeriod && parsed.period !== periodTag(entry.expires_at)) {
     return { state: 'stale', reason: 'This renewal email belongs to an earlier paid period.' };
   }
   const action = nextRenewalAction(entry, cfg || {}, now);
@@ -503,10 +564,10 @@ export async function renewalDispatchState(delivery, now = new Date()) {
   }
   if (parsed.step_id === 'cancellation_winback') {
     if (entry.kind !== 'expired') return { state: 'stale', reason: 'This membership is no longer expired.' };
-    const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
-    const winbackMs = Number(cfg?.winback_days || 14) * DAY;
-    if (!endedMs || now.getTime() - endedMs < winbackMs) return { state: 'stale', reason: 'The win-back delay has not finished.' };
+    if (!winbackDelayPassed(entry, cfg || {}, now)) return { state: 'stale', reason: 'The win-back delay has not finished.' };
     if (cfg?.winback_enabled === false) return { state: 'stale', reason: 'Win-back emails are turned off.' };
+    const expiredSent = Boolean(entry.expired_sent || entry.last_step === 'renewal_expired');
+    if (!expiredSent) return { state: 'paused', reason: 'Waiting because the expired note has not gone out yet.' };
   }
   if (thresholdPassed(parsed.step_id, entry, cfg || {}, cfg?.trigger_cutoff)) {
     return { state: 'stale', reason: 'This reminder was missed before the campaign started again.' };

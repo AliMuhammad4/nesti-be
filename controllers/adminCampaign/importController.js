@@ -5,11 +5,10 @@ import EmailSuppression from '../../models/EmailSuppression.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import { CAMPAIGNS, batchCampaignName, importedCampaign, newBatchCampaign, resolveCampaign } from '../../services/campaign/campaignCatalog.js';
-import { isSuppressed } from '../../services/campaign/campaignLedger.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
-import { normalizeImportRow } from '../../services/campaign/prospectImport.js';
+import { canonicalCampaignRole, existingImportPatch, normalizeImportRow } from '../../services/campaign/prospectImport.js';
 import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
-import { classifySelection, selectionEmails, selectionLimitMessage } from '../../services/campaign/selectionPlan.js';
+import { classifySelection, prospectsForSelection, selectionEmails, selectionLimitMessage } from '../../services/campaign/selectionPlan.js';
 import { normalEmail } from './helpers.js';
 import { startBatchCampaign } from './lifecycleController.js';
 
@@ -79,6 +78,7 @@ export async function adminImportProspects(req, res) {
   let failed = 0;
   const skipped = { email: 0, suppressed: 0, role: 0, consent: 0 };
   const byRole = { agent: 0, mortgage_broker: 0, lawyer: 0, client: 0 };
+  const newByRole = { agent: 0, mortgage_broker: 0, lawyer: 0, client: 0 };
   const seenInRequest = new Set();
   if (previewOnly) {
     const seen = new Set();
@@ -98,10 +98,13 @@ export async function adminImportProspects(req, res) {
       const known = knownByEmail.has(parsed.email);
       if (inCampaign) alreadyInCampaign += 1;
       if (known || inCampaign) existingContacts += 1;
-      else newContacts += 1;
+      else {
+        newContacts += 1;
+        newByRole[parsed.role] += 1;
+      }
       byRole[parsed.role] += 1;
     }
-    return res.json({ success: true, data: { preview: true, received: rows.length, new_contacts: newContacts, added: newContacts, existing: existingContacts, already_in_campaign: alreadyInCampaign, skipped, by_role: byRole } });
+    return res.json({ success: true, data: { preview: true, received: rows.length, new_contacts: newContacts, added: newContacts, existing: existingContacts, already_in_campaign: alreadyInCampaign, skipped, by_role: byRole, new_by_role: newByRole } });
   }
   for (const row of rows) {
     try {
@@ -121,21 +124,7 @@ export async function adminImportProspects(req, res) {
     const enrolled = !known && inCampaign;
     if (inCampaign) alreadyInCampaign += 1;
     if (known || enrolled) {
-      const patch = {};
-      if (!known?.consent_basis) patch.consent_basis = parsed.basis;
-      if (!known?.consent_at) patch.consent_at = parsed.consentAt;
-      if (parsed.first_name) patch.first_name = parsed.first_name;
-      if (parsed.last_name) patch.last_name = parsed.last_name;
-      if (parsed.phone) patch.phone = parsed.phone;
-      if (parsed.region) patch.region = parsed.region;
-      if (!known) {
-        patch.role = parsed.role;
-        patch.source = 'import';
-      }
-      if (!inCampaign) {
-        const target = await targetFor(parsed.role);
-        if (target?.campaign?.import_batch) patch.import_batch = target.campaign.import_batch;
-      }
+      const patch = existingImportPatch(parsed, known);
       if (Object.keys(patch).length) await ProspectContact.updateOne({ email: parsed.email }, { $set: patch }, { upsert: true });
       knownByEmail.set(parsed.email, { ...(known || {}), email: parsed.email, consent_basis: known?.consent_basis || parsed.basis, consent_at: known?.consent_at || parsed.consentAt });
       existingContacts += 1;
@@ -159,6 +148,7 @@ export async function adminImportProspects(req, res) {
       knownByEmail.set(parsed.email, { email: parsed.email, consent_basis: parsed.basis, consent_at: parsed.consentAt });
       target.contacts += 1;
       newContacts += 1;
+      newByRole[parsed.role] += 1;
     }
     const fullName = [parsed.first_name, parsed.last_name].filter(Boolean).join(' ');
     const existing = inquiryByEmail.get(parsed.email) || null;
@@ -195,15 +185,17 @@ export async function adminImportProspects(req, res) {
   }
   const campaigns = [];
   for (const target of targets.values()) {
-    if (!target.contacts && !target.campaign?.key) continue;
-    if (!target.contacts) continue;
+    if (!target.contacts) {
+      if (target.createdNow && target.campaign?.key) await CampaignRelease.deleteOne({ key: target.campaign.key, status: 'draft' });
+      continue;
+    }
     campaigns.push({ key: target.campaign.key, name: target.campaign.name, role: target.campaign.role, contacts: target.contacts, created: Boolean(target.createdNow) });
   }
   if (importId) {
     const campaign_keys = Object.fromEntries([...targets.entries()].map(([role, target]) => [role, target.campaign.key]));
     await mongoose.connection.collection('job_locks').updateOne({ _id: `import:${importId}` }, { $set: { campaign_keys, updated_at: new Date() } }, { upsert: true });
   }
-  return res.json({ success: true, data: { imported, linked, skipped, failed, received: rows.length, processed: rows.length, by_role: byRole, new_contacts: newContacts, added: newContacts, updated: existingContacts, existing: existingContacts, already_in_campaign: alreadyInCampaign, campaigns } });
+  return res.json({ success: true, data: { imported, linked, skipped, failed, received: rows.length, processed: rows.length, by_role: byRole, new_by_role: newByRole, new_contacts: newContacts, added: newContacts, updated: existingContacts, existing: existingContacts, already_in_campaign: alreadyInCampaign, campaigns } });
 }
 
 export async function adminCampaignFromContacts(req, res) {
@@ -212,12 +204,17 @@ export async function adminCampaignFromContacts(req, res) {
   if (limitMessage) return res.status(400).json({ success: false, message: limitMessage });
   const baseName = String(req.body?.name || '').trim().slice(0, 80);
   const allowedRoles = new Set(CAMPAIGNS.map((item) => item.role));
-  const [prospects, running] = await Promise.all([
-    ProspectContact.find({ email: { $in: emails } }).select('email role consent_basis consent_at').lean(),
+  const [prospects, running, enrollments, suppressedRows, optedOutRows] = await Promise.all([
+    ProspectContact.find({ email: { $in: emails } }).select('email role consent_basis consent_at first_name last_name phone').lean(),
     EmailCampaignEnrollment.find({ email: { $in: emails }, status: { $in: ACTIVE_STATUSES } }).select('email').lean(),
+    EmailCampaignEnrollment.find({ email: { $in: emails }, journey: 'acquisition' }).select('email role first_name createdAt').lean(),
+    EmailSuppression.find({ email: { $in: emails } }).select('email').lean(),
+    EnterpriseInquiry.find({ email: { $in: emails }, email_opted_out: true }).select('email').lean(),
   ]);
   const busy = new Set(running.map((row) => normalEmail(row.email)));
-  const { groups, skipped } = classifySelection(emails, prospects, busy, allowedRoles, consentIsCurrent);
+  const suppressed = new Set([...suppressedRows, ...optedOutRows].map((row) => normalEmail(row.email)));
+  const mappedProspects = prospectsForSelection(prospects, enrollments);
+  const { groups, skipped } = classifySelection(emails, mappedProspects, busy, allowedRoles, consentIsCurrent, Date.now(), suppressed);
   const previewCampaigns = [...groups.entries()].map(([role, list]) => ({ role, name: batchCampaignName(baseName, role, 'selection'), contacts: list.length }));
   if (req.body?.preview === true) {
     return res.json({ success: true, data: { campaigns: previewCampaigns, skipped } });
@@ -260,7 +257,25 @@ export async function adminCampaignFromContacts(req, res) {
         await locks.updateOne({ _id: lockId }, { $set: { progress } });
       }
       try {
-        await ProspectContact.updateMany({ email: { $in: list } }, { $set: { import_batch: fresh.import_batch } });
+        const selected = mappedProspects.filter((row) => list.includes(row.email));
+        for (const row of selected) {
+          await ProspectContact.updateOne(
+            { email: row.email },
+            {
+              $set: { import_batch: fresh.import_batch },
+              $setOnInsert: {
+                role,
+                first_name: row.first_name || '',
+                last_name: row.last_name || '',
+                phone: row.phone || '',
+                consent_basis: row.consent_basis || 'account',
+                consent_at: row.consent_at || new Date(),
+                source: 'selection',
+              },
+            },
+            { upsert: true },
+          );
+        }
       } catch (error) {
         await CampaignRelease.deleteOne({ key: fresh.key });
         delete progress[role];

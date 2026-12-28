@@ -7,6 +7,11 @@ import { RENEWAL_CAMPAIGN_KEY } from './renewalConstants.js';
 
 const BLOCKED_STATUSES = new Set(['suspended', 'blocked', 'banned', 'disabled', 'inactive']);
 
+export function isSignedUpAccount(user) {
+  if (!user?._id) return false;
+  return Boolean(String(user.email || '').trim());
+}
+
 export function isUserSuspendedOrBlocked(user) {
   if (!user) return true;
   if (user.is_active === false) return true;

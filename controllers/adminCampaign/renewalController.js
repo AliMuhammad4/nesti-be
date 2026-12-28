@@ -10,7 +10,6 @@ import {
   renewalContactCounts,
   renewalContactDetail,
   renewalContacts,
-  renewalListedPhase,
   renewalSentEmails,
   renewalTemplateFor,
   renderRenewalEmail,
@@ -20,44 +19,9 @@ import {
 import {
   cancelPendingRenewalEmails,
   pendingRenewalCount,
-  parseRenewalDeliveryKey,
 } from '../../services/campaign/renewalCampaign.js';
-import { STEP_PHASE } from '../../services/campaign/renewal/renewalConstants.js';
 
-const RENEWAL_PHASE_KEYS = ['phase1', 'phase2', 'phase3'];
 
-async function effectiveRenewalPhase(userId) {
-  return (await renewalListedPhase(userId)) || '';
-}
-
-async function dropQueuedRenewalEmailsOutsidePhase(userId, phaseKey, now) {
-  const target = Number(String(phaseKey || '').slice(-1));
-  if (!target) return;
-  const queued = await EmailDelivery.find({
-    source: 'campaign_journey',
-    status: 'queued',
-    idempotency_key: { $regex: `^renewal:[^:]+:[^:]+:${userId}:` },
-  }).select('idempotency_key').lean();
-  const ids = queued
-    .filter((delivery) => {
-      const parsed = parseRenewalDeliveryKey(delivery.idempotency_key);
-      return parsed && STEP_PHASE[parsed.step_id] && STEP_PHASE[parsed.step_id] !== target;
-    })
-    .map((delivery) => delivery._id);
-  if (!ids.length) return;
-  await EmailDelivery.updateMany(
-    { _id: { $in: ids }, status: 'queued' },
-    { $set: { status: 'failed', last_error: 'This contact was moved to another renewal phase by an admin.', lease_until: null, settled_at: now } },
-  );
-}
-
-async function writeRenewalPhaseOverride(user, phase, by, now) {
-  await CampaignRenewalState.findOneAndUpdate(
-    { user_id: user._id },
-    { $set: { email: String(user.email || '').toLowerCase(), phase_override: phase === 'auto' ? '' : phase, phase_override_at: phase === 'auto' ? null : now, phase_override_by: phase === 'auto' ? '' : by } },
-    { upsert: true },
-  );
-}
 
 export async function adminGetRenewalOverview(req, res) {
   const days = Math.min(90, Math.max(7, parseInt(req.query.days, 10) || 30));
@@ -211,34 +175,10 @@ export async function adminRenewalContactAction(req, res) {
   const userId = String(req.params.userId || '').trim();
   const action = String(req.body?.action || '');
   const holds = { pause: 'paused', resume: '', stop: 'stopped' };
-  if (!Object.hasOwn(holds, action) && action !== 'move' && action !== 'swap') return res.status(400).json({ success: false, message: 'Choose pause, resume, stop, move or swap.' });
+  if (!Object.hasOwn(holds, action)) return res.status(400).json({ success: false, message: 'Choose pause, resume or stop.' });
   const user = mongoose.Types.ObjectId.isValid(userId) ? await User.findById(userId).select('email').lean() : null;
   if (!user) return res.status(404).json({ success: false, message: 'Renewal contact not found.' });
   const now = new Date();
-  const by = String(req.user?.email || req.user?._id || '');
-  if (action === 'move') {
-    const phase = String(req.body?.phase || '').trim().toLowerCase();
-    if (phase !== 'auto' && !RENEWAL_PHASE_KEYS.includes(phase)) return res.status(400).json({ success: false, message: 'Choose Phase 1, Phase 2, Phase 3 or automatic.' });
-    if (!(await effectiveRenewalPhase(user._id))) return res.status(404).json({ success: false, message: 'Renewal contact not found.' });
-    await writeRenewalPhaseOverride(user, phase, by, now);
-    const phaseKey = await effectiveRenewalPhase(user._id);
-    await dropQueuedRenewalEmailsOutsidePhase(user._id, phaseKey, now);
-    return res.json({ success: true, data: { phase_override: phase === 'auto' ? '' : phase, phase_key: phaseKey } });
-  }
-  if (action === 'swap') {
-    const otherId = String(req.body?.other_user_id || '').trim();
-    if (!mongoose.Types.ObjectId.isValid(otherId) || otherId === String(user._id)) return res.status(400).json({ success: false, message: 'Choose another renewal contact to swap with.' });
-    const other = await User.findById(otherId).select('email').lean();
-    if (!other) return res.status(404).json({ success: false, message: 'The other renewal contact was not found.' });
-    const [phaseA, phaseB] = await Promise.all([effectiveRenewalPhase(user._id), effectiveRenewalPhase(other._id)]);
-    if (!phaseA || !phaseB) return res.status(404).json({ success: false, message: 'Both contacts must be in the subscription renewal campaign.' });
-    if (phaseA === phaseB) return res.status(400).json({ success: false, message: 'Both contacts are already in the same phase.' });
-    await writeRenewalPhaseOverride(user, phaseB, by, now);
-    await writeRenewalPhaseOverride(other, phaseA, by, now);
-    await dropQueuedRenewalEmailsOutsidePhase(user._id, phaseB, now);
-    await dropQueuedRenewalEmailsOutsidePhase(other._id, phaseA, now);
-    return res.json({ success: true, data: { phase_key: phaseB, other_phase_key: phaseA } });
-  }
   await CampaignRenewalState.findOneAndUpdate(
     { user_id: user._id },
     { $set: { email: String(user.email || '').toLowerCase(), hold: holds[action], hold_at: now, hold_by: String(req.user?.email || req.user?._id || '') } },

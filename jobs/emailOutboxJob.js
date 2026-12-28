@@ -19,6 +19,7 @@ import { absoluteAppUrl } from '../services/email/publicAppOrigin.js';
 import { isSuppressed, journeyCampaignOrigin, recordCampaignEvent } from '../services/campaign/campaignLedger.js';
 import { isRenewalDelivery, parseRenewalDeliveryKey, renewalDispatchState } from '../services/campaign/renewalCampaign.js';
 import { lifecycleDispatchState } from '../services/campaign/lifecycleAdmin/lifecycleControl.js';
+import { campaignHoldReason, pauseWaitNote, windowWaitNote } from '../services/campaign/campaignSendStatus.js';
 import { isNurtureSuppressed, salesLeadUnsubscribeUrl } from '../services/nurture/nurtureUnsubscribe.js';
 import { auditCollapsedNurtureKeys } from '../services/nurture/nurtureSendLog.js';
 import { recordLeadKpiEvent } from '../services/analytics/leadKpiService.js';
@@ -524,7 +525,7 @@ function heldAttempts(delivery) {
 }
 
 async function holdDelivery(delivery, until, message) {
-  const saved = await applyOutcome(delivery, { status: 'queued', next_attempt_at: until, attempt_count: heldAttempts(delivery), lease_until: null }, null);
+  const saved = await applyOutcome(delivery, { status: 'queued', next_attempt_at: until, attempt_count: heldAttempts(delivery), lease_until: null, last_error: String(message || '').slice(0, 220) }, null);
   if (saved) logger.info(`Email outbox held a campaign email. ${message} ${outboxLabel(delivery)}`);
   return saved ? 'retry' : 'lost';
 }
@@ -544,15 +545,15 @@ export async function deliverOutboxEmail(delivery) {
   const lifecycle = await lifecycleDispatchState(delivery);
   if (lifecycle === 'stopped') return dropDelivery(delivery, 'This campaign is stopped.');
   if (lifecycle === 'converted') return dropDelivery(delivery, 'The recipient is now on a paid plan.');
-  if (lifecycle === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), 'This campaign is paused.');
+  if (lifecycle === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), pauseWaitNote('campaign'));
   const releaseState = await campaignReleaseState(delivery);
   if (releaseState === 'ended') return dropDelivery(delivery, 'The campaign ended.');
   if (releaseState === 'missing') return dropDelivery(delivery, 'The campaign no longer exists.');
-  if (releaseState === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), 'The campaign is paused.');
+  if (releaseState === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), pauseWaitNote('campaign'));
   const contact = await campaignContactState(delivery);
   if (contact.state === 'replaced') return dropDelivery(delivery, 'The contact was enrolled again, so this older email was replaced.');
   if (contact.state === 'stopped') return dropDelivery(delivery, 'The contact was stopped.');
-  if (contact.state === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), 'The contact is paused.');
+  if (contact.state === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), pauseWaitNote('contact'));
   if (await recipientOptedOut(delivery)) {
     const saved = await applyOutcome(delivery, { status: 'failed', last_error: 'The recipient unsubscribed.', lease_until: null }, 'failed');
     if (saved) logger.info(`Email outbox did not send this email. The lead unsubscribed. ${outboxLabel(delivery)}`);
@@ -561,7 +562,14 @@ export async function deliverOutboxEmail(delivery) {
   if (CAMPAIGN_LANE_SOURCES.includes(delivery.source)) {
     const now = new Date();
     const openAt = nextWeekdayWindow(now, zoneForRegion(contact.region));
-    if (openAt.getTime() - now.getTime() > 60 * 1000) return holdDelivery(delivery, openAt, 'It is outside the weekday sending window.');
+    if (openAt.getTime() - now.getTime() > 60 * 1000) return holdDelivery(delivery, openAt, windowWaitNote());
+  }
+  if (MARKETING_SOURCES.includes(delivery.source)) {
+    const holdReason = await campaignHoldReason(delivery.recipient, new Date(), {
+      roleOverlap: delivery.source !== 'campaign',
+      excludeId: delivery._id,
+    });
+    if (holdReason) return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), holdReason);
   }
   if (delivery.source === RESET_SOURCE && await resetCodeSuperseded(delivery)) {
     const saved = await applyOutcome(delivery, { status: 'failed', last_error: 'A newer reset code replaced this one.', lease_until: null }, null);

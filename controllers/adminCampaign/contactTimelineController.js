@@ -8,9 +8,13 @@ import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import ProspectContact from '../../models/ProspectContact.js';
 import User from '../../models/User.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
+import ProfessionalProfile from '../../models/ProfessionalProfile.js';
+import ClientProfile from '../../models/ClientProfile.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import { parseCampaignDeliveryKey } from '../../services/campaign/campaignCore.js';
 import { campaignNotFound, normalEmail } from './helpers.js';
+import { loadContactIdentities, personRoleLabel } from '../../services/campaign/contactIdentity.js';
+import { loadSendStatus, roleSendNote } from '../../services/campaign/campaignSendStatus.js';
 
 const SALES_SOURCES = ['landing_chat', 'direct_inquiry'];
 
@@ -48,15 +52,21 @@ export async function adminCampaignContactTimeline(req, res) {
   const email = normalEmail(req.query.email);
   if (!email) return res.status(400).json({ success: false, message: 'Choose a contact.' });
   const [enrollment, events, deliveries, prospect, inquiry, account, salesLead] = await Promise.all([
-    EmailCampaignEnrollment.findOne({ campaign_key: campaign.key, email }).select('email first_name role region status step_index variant next_send_at clicked held createdAt user_id enrollment_cycle').lean(),
+    EmailCampaignEnrollment.findOne({ campaign_key: campaign.key, email }).select('email first_name role region status step_index variant next_send_at clicked held createdAt user_id enrollment_cycle stop_reason').lean(),
     CampaignEvent.find({ campaign_id: campaign.key, email }).select('step_id variant cycle kind occurred_at createdAt detail').lean(),
-    EmailDelivery.find({ source: 'campaign', recipient: email, idempotency_key: { $regex: `^campaign:${campaign.key}:` } }).select('idempotency_key status last_error createdAt updatedAt').lean(),
+    EmailDelivery.find({ recipient: email, $or: [{ source: 'campaign', idempotency_key: { $regex: `^campaign:${campaign.key}:` } }, { source: 'campaign_journey', idempotency_key: `click-followup:${campaign.key}:${email}` }] }).select('idempotency_key status last_error createdAt updatedAt').lean(),
     ProspectContact.findOne({ email }).select('first_name last_name phone role region consent_basis consent_at source createdAt').lean(),
-    EnterpriseInquiry.findOne({ email }).select('full_name phone company_name').lean(),
-    User.findOne({ email }).select('_id role profile_image cover_image cover_image_position cover_image_zoom').lean(),
+    EnterpriseInquiry.findOne({ email }).select('full_name phone company_name city').lean(),
+    User.findOne({ email }).select('_id email first_name last_name role phone profile_image cover_image cover_image_position cover_image_zoom').lean(),
     EnterpriseInquiry.findOne({ email, source: { $in: SALES_SOURCES } }).sort({ createdAt: -1 }).select('source status pipeline_stage close_outcome voice_outcome createdAt').lean(),
   ]);
   if (!enrollment && !prospect) return res.status(404).json({ success: false, message: 'Contact not found.' });
+  const profileUserId = account?._id || enrollment?.user_id || null;
+  const [professional, clientProfile] = profileUserId ? await Promise.all([
+    ProfessionalProfile.findOne({ user_id: profileUserId }).select('phone company_name location').lean(),
+    ClientProfile.findOne({ user_id: profileUserId }).select('preferred_location preferred_locations').lean(),
+  ]) : [null, null];
+  const clientLocation = clientProfile?.preferred_location || (clientProfile?.preferred_locations || []).filter(Boolean).join(', ');
   const steps = stepsFor(campaign);
   const dayOf = (stepId) => {
     const step = steps.find((item) => item.id === stepId);
@@ -107,7 +117,9 @@ export async function adminCampaignContactTimeline(req, res) {
   for (const row of other) timeline.push({ kind: row.kind, at: row.at });
   for (const row of paid) timeline.push({ kind: 'paid', at: row.paid_at || row.createdAt, amount_cents: row.amount_cents, billing_period: row.billing_period });
   timeline.sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
-  const prospectName = prospect ? [prospect.first_name, prospect.last_name].filter(Boolean).join(' ') : '';
+  const [identities, sendStatuses] = await Promise.all([loadContactIdentities([email]), loadSendStatus([email])]);
+  const identity = identities.get(email);
+  const sendStatus = sendStatuses.get(email);
   const step = enrollment ? steps[enrollment.step_index] : null;
   const currentCycle = Number(enrollment?.enrollment_cycle) || 0;
   const sentSteps = new Set([...sends.values()].filter((send) => (send.cycle || 0) === currentCycle && (send.sent_at || ['queued', 'sending'].includes(send.status))).map((send) => send.step_id));
@@ -117,11 +129,16 @@ export async function adminCampaignContactTimeline(req, res) {
     data: {
       contact: {
         email,
-        name: prospectName || inquiry?.full_name || enrollment?.first_name || '',
-        phone: prospect?.phone || inquiry?.phone || '',
-        company: inquiry?.company_name || '',
+        name: identity?.name || enrollment?.first_name || '',
+        phone: identity?.phone || professional?.phone || '',
+        company: inquiry?.company_name || professional?.company_name || '',
         role: account?.role || prospect?.role || enrollment?.role || campaign.role,
-        region: prospect?.region || enrollment?.region || '',
+        role_label: personRoleLabel(account?.role || prospect?.role || enrollment?.role || campaign.role),
+        campaigns: sendStatus?.campaigns || [],
+        marketing_week_count: sendStatus?.marketing_week_count || 0,
+        marketing_week_cap: sendStatus?.marketing_week_cap || 3,
+        status_note: roleSendNote({ status: enrollment?.status || 'new', stop_reason: enrollment?.stop_reason || '' }, sendStatus),
+        region: prospect?.region || enrollment?.region || professional?.location || clientLocation || inquiry?.city || '',
         consent_basis: prospect?.consent_basis || '',
         consent_at: prospect?.consent_at || null,
         added_at: prospect?.createdAt || enrollment?.createdAt || null,

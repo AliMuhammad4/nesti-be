@@ -18,7 +18,11 @@ const ROLE_LABELS = { agent: 'Realtors', mortgage_broker: 'Mortgage Brokers', la
 const RENEWAL_KEY = 'subscription_renewal';
 
 export function parseDeliveryKey(key) {
-  return parseCampaignDeliveryKey(key);
+  const parsed = parseCampaignDeliveryKey(key);
+  if (parsed) return parsed;
+  const follow = /^click-followup:([^:]+):(.+)$/.exec(String(key || ''));
+  if (!follow) return null;
+  return { campaign_id: follow[1], step_id: 'followup', email: follow[2].toLowerCase(), variant: 'a', cycle: 0 };
 }
 
 function sendKey(campaignId, stepId, email, variant, cycle = 0) {
@@ -205,10 +209,11 @@ export async function campaignStats(keys, {
     return Object.keys(cond).length ? { [field]: cond } : {};
   };
 
-  const pattern = ids.length ? `^campaign:(${ids.map((id) => id.replace(/[^a-z0-9_]/gi, '')).join('|')}):` : '^$';
+  const safeIds = ids.map((id) => id.replace(/[^a-z0-9_]/gi, '')).join('|');
+  const pattern = ids.length ? `^(campaign:(${safeIds}):|click-followup:(${safeIds}):)` : '^$';
   const [rawEvents, rawDeliveries, rawPayments, signups, contacts, recoveredCheckouts] = await Promise.all([
     ids.length ? CampaignEvent.find({ campaign_id: { $in: ids }, ...dateFilter('createdAt') }).select('campaign_id step_id variant cycle email kind message_id occurred_at detail link createdAt').lean() : [],
-    ids.length ? EmailDelivery.find({ source: 'campaign', idempotency_key: { $regex: pattern }, ...dateFilter('createdAt') }).select('idempotency_key status last_error provider_message_id createdAt updatedAt').lean() : [],
+    ids.length ? EmailDelivery.find({ source: { $in: ['campaign', 'campaign_journey'] }, idempotency_key: { $regex: pattern }, ...dateFilter('createdAt') }).select('idempotency_key status last_error provider_message_id createdAt updatedAt').lean() : [],
     ids.length ? SubscriptionPayment.find({ campaign_id: { $in: ids }, ...dateFilter('paid_at') }).select('campaign_id step_id variant link user_id amount_cents billing_period billing_reason revenue_kind plan_key paid_at createdAt').lean() : [],
     ids.length ? User.find({ 'acquisition.campaign_id': { $in: ids } }).select('email role acquisition.campaign_id acquisition.step_id acquisition.variant client_trial_started_at').lean() : [],
     ids.length ? EmailCampaignEnrollment.find({ campaign_key: { $in: ids } }).select('campaign_key email user_id variant status createdAt').lean() : [],
@@ -496,8 +501,9 @@ export async function campaignStats(keys, {
         opened_at: send.opened_at || null,
         clicked_at: send.clicked_at || null,
         clicks: send.clicks || 0,
-        error: send.status === 'failed' ? String(send.error || '').slice(0, 200) : '',
+        error: ['failed', 'queued', 'sending'].includes(send.status) ? String(send.error || '').slice(0, 200) : '',
       }))
     : [];
-  return { totals, roles, by_role: byRole, variants, daily, steps, history, history_total: historyTotal, total_sends: all.length };
+  const recipientEmails = [...new Set(all.filter((send) => ids.includes(send.campaign_id) && send.status === 'sent').map((send) => String(send.email || '').toLowerCase()).filter(Boolean))];
+  return { totals, roles, by_role: byRole, variants, daily, steps, history, history_total: historyTotal, total_sends: all.length, recipient_emails: recipientEmails };
 }

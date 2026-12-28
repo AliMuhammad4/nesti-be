@@ -4,10 +4,11 @@ import os from 'os';
 import logger from '../../utils/logger.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
-import { enqueueEmail } from '../email/emailDeliveryService.js';
+import { enqueueEmail, holdQueuedCampaignEmail } from '../email/emailDeliveryService.js';
+import { campaignHoldReason } from './campaignSendStatus.js';
 import { recordCampaignEvent } from './campaignLedger.js';
 import { campaignDeliveryKey } from './campaignCore.js';
-import { sendBlockReason, underDailyCap } from './campaignEligibility.js';
+import { sendBlockReason } from './campaignEligibility.js';
 import { preferenceAllows } from './emailPreferences.js';
 import { runScheduledCampaigns, runWeeklySchedule } from './weeklySchedule.js';
 import { runSubscriptionRenewal } from './subscriptionRenewal.js';
@@ -24,7 +25,7 @@ import { runCampaignLifecycle } from './campaignLifecycle.js';
 
 const DAILY_CAP = Number(process.env.CAMPAIGN_DAILY_CAP || 50);
 const LOCK_ID = 'campaign:runner';
-const LOCK_MS = 15 * 60 * 1000;
+export const LOCK_MS = 5 * 60 * 1000;
 const LIFECYCLE_MS = 10 * 60 * 1000;
 
 function reducedNext(index) {
@@ -122,7 +123,7 @@ export async function sendDueCampaignBatch(now = new Date()) {
       await row.save();
       continue;
     }
-    const blocked = await sendBlockReason({ email: row.email, userId: row.user_id });
+    const blocked = await sendBlockReason({ email: row.email, userId: row.user_id, campaignKey: row.campaign_key, allowUnpaidAccount: true });
     if (blocked) {
       row.status = 'stopped';
       row.stop_reason = blocked;
@@ -134,11 +135,7 @@ export async function sendDueCampaignBatch(now = new Date()) {
       await row.save();
       continue;
     }
-    if (!(await underDailyCap(row.email, now))) {
-      row.next_send_at = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-      await row.save();
-      continue;
-    }
+    const holdReason = await campaignHoldReason(row.email, now, { roleOverlap: false });
     const sales = await salesBlock(row, now);
     if (sales === 'stop') {
       row.status = 'stopped';
@@ -260,6 +257,7 @@ export async function sendDueCampaignBatch(now = new Date()) {
       await row.save();
       continue;
     }
+    if (result.queued && holdReason) await holdQueuedCampaignEmail(idempotencyKey, holdReason);
     if (result.alreadySent) {
       const sentDelivery = await EmailDelivery.findOne({ idempotency_key: idempotencyKey }).select('updatedAt').lean();
       advanceEnrollment(row, steps, sentDelivery?.updatedAt || now);
@@ -288,7 +286,7 @@ export async function claimCampaignTick(now = new Date()) {
       { upsert: true, returnDocument: 'after' },
     );
     const lock = result && Object.prototype.hasOwnProperty.call(result, 'ok') && Object.prototype.hasOwnProperty.call(result, 'value') ? result.value : result;
-    return lock ? { token, lifecycleAt: lock.lifecycle_at || null } : null;
+    return lock ? { token, lifecycleAt: lock.lifecycle_at || null, lifecycleStep: Number(lock.lifecycle_step) || 0 } : null;
   } catch (error) {
     if (error?.code === 11000) return null;
     throw error;
@@ -334,6 +332,7 @@ async function runCampaignTick() {
   if (!claim) return;
   const now = new Date();
   let lifecycleAt = claim.lifecycleAt;
+  let lifecycleStep = claim.lifecycleStep || 0;
   const renew = setInterval(() => {
     renewCampaignTick(claim.token).catch((error) => logger.warn('Campaign lock renew failed', { message: error?.message }));
   }, 60 * 1000);
@@ -344,8 +343,9 @@ async function runCampaignTick() {
     await runWeeklySchedule(now).catch((error) => logger.warn('Weekly schedule failed', { message: error?.message }));
     await runSubscriptionRenewal(now).catch((error) => logger.warn('Subscription renewal campaign failed', { message: error?.message }));
     if (!lifecycleAt || now.getTime() - new Date(lifecycleAt).getTime() >= LIFECYCLE_MS - 30 * 1000) {
-      await runCampaignLifecycle(now, Date.now() + 25 * 1000);
-      lifecycleAt = now;
+      const lifecycle = await runCampaignLifecycle(now, Date.now() + 25 * 1000, lifecycleStep);
+      lifecycleStep = lifecycle?.nextStep || 0;
+      lifecycleAt = lifecycleStep ? lifecycleAt : now;
       const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
       await mongoose.connection.collection('job_locks').deleteMany({
         $or: [
@@ -357,7 +357,7 @@ async function runCampaignTick() {
     }
   } finally {
     clearInterval(renew);
-    await releaseCampaignTick(claim.token, { lifecycle_at: lifecycleAt });
+    await releaseCampaignTick(claim.token, { lifecycle_at: lifecycleAt, lifecycle_step: lifecycleStep });
   }
 }
 

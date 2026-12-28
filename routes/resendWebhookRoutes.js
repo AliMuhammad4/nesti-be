@@ -34,23 +34,33 @@ function verifySignature(raw, req) {
   });
 }
 
+function addressOf(item) {
+  if (!item) return '';
+  if (typeof item === 'object') return String(item.email || item.address || '').trim().toLowerCase();
+  return String(item || '').trim().toLowerCase();
+}
+
 async function campaignSource(messageId) {
-  if (!messageId) return null;
+  if (!messageId) return { origin: null, recipient: '' };
   const delivery = await EmailDelivery.findOne({ provider_message_id: messageId }).select('idempotency_key source recipient').lean();
-  if (delivery?.source === 'campaign') return parseDeliveryKey(delivery.idempotency_key);
+  const recipient = String(delivery?.recipient || '').trim().toLowerCase();
+  if (delivery?.source === 'campaign') return { origin: parseDeliveryKey(delivery.idempotency_key), recipient };
   if (delivery?.source === 'campaign_journey' && String(delivery.idempotency_key || '').startsWith('renewal:')) {
     const { parseRenewalDeliveryKey } = await import('../services/campaign/renewalCampaign.js');
-    return parseRenewalDeliveryKey(delivery.idempotency_key);
+    return { origin: parseRenewalDeliveryKey(delivery.idempotency_key), recipient };
   }
-  if (delivery?.source === 'campaign_journey') return journeyCampaignOrigin(delivery).catch(() => null);
-  if (delivery) return null;
+  if (delivery?.source === 'campaign_journey') return { origin: await journeyCampaignOrigin(delivery).catch(() => null), recipient };
+  if (delivery) return { origin: null, recipient };
   const sent = await CampaignEvent.findOne({ message_id: messageId, kind: 'sent' }).select('campaign_id step_id variant email cycle').lean();
-  return sent ? { campaign_id: sent.campaign_id, step_id: sent.step_id, variant: sent.variant, email: sent.email, cycle: sent.cycle || 0 } : null;
+  return sent
+    ? { origin: { campaign_id: sent.campaign_id, step_id: sent.step_id, variant: sent.variant, email: sent.email, cycle: sent.cycle || 0 }, recipient: String(sent.email || '').trim().toLowerCase() }
+    : { origin: null, recipient: '' };
 }
 
 router.post('/', async (req, res) => {
   const raw = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
   if (!verifySignature(raw, req)) {
+    logger.warn('Resend webhook signature rejected');
     return res.status(401).json({ success: false, message: 'Invalid Resend signature' });
   }
   let body = {};
@@ -68,9 +78,12 @@ router.post('/', async (req, res) => {
   const addresses = []
     .concat(data.to || [])
     .concat(data.email || [])
-    .map((item) => String(item || '').trim().toLowerCase())
+    .map(addressOf)
     .filter(Boolean);
-  const source = await campaignSource(messageId);
+  const resolved = await campaignSource(messageId);
+  const source = resolved.origin;
+  if (!addresses.length && resolved.recipient) addresses.push(resolved.recipient);
+  if (!addresses.length && source?.email) addresses.push(String(source.email).trim().toLowerCase());
   const negative = kind === 'bounced' || kind === 'complained';
   let recorded = 0;
   for (const email of addresses) {

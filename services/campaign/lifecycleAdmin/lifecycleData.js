@@ -5,6 +5,7 @@ import ClientSubscription from '../../../models/ClientSubscription.js';
 import ProspectContact from '../../../models/ProspectContact.js';
 import NewsletterSubscriber from '../../../models/NewsletterSubscriber.js';
 import ProfessionalProfile from '../../../models/ProfessionalProfile.js';
+import ClientProfile from '../../../models/ClientProfile.js';
 import EmailDelivery from '../../../models/EmailDelivery.js';
 import CampaignEvent from '../../../models/CampaignEvent.js';
 import EmailSuppression from '../../../models/EmailSuppression.js';
@@ -15,7 +16,10 @@ import EmailPreference from '../../../models/EmailPreference.js';
 import EnterpriseInquiry from '../../../models/EnterpriseInquiry.js';
 import { consentIsCurrent } from '../campaignCore.js';
 import { OPEN_ENROLLMENT, PAID_STATUSES, loadFrequencyConfig } from '../campaignEligibility.js';
+import { loadContactIdentities, personRoleLabel } from '../contactIdentity.js';
+import { lifecycleSendNote, loadSendStatus } from '../campaignSendStatus.js';
 import { isUserSuspendedOrBlocked } from '../renewal/renewalAccountGuard.js';
+import { qualifyBehavioralUsers } from '../behavioralQualify.js';
 import { lifecycleStepDays, lifecycleStepsFor } from '../lifecycleTemplates.js';
 import {
   LIFECYCLE_ADMIN_NAMES,
@@ -29,11 +33,11 @@ import {
 const DAY = 24 * 60 * 60 * 1000;
 const TRIAL_TAIL_MS = 3 * DAY;
 const PREFERENCE_BY_KEY = { trial_sequence: ['behavioral'], free_profile: ['behavioral'], weekly_marketing: ['weekly'], behavioral_automation: ['behavioral', 'promotional'] };
-const ROLE_LABELS = { agent: 'Realtor', realtor: 'Realtor', mortgage_broker: 'Mortgage broker', lawyer: 'Lawyer', client: 'Client' };
+const ROLE_LABELS = { agent: 'Agent', realtor: 'Agent', mortgage_broker: 'Broker', lawyer: 'Lawyer', client: 'Client' };
 
 const SNAPSHOT_MS = 15 * 1000;
 const snapshots = new Map();
-const ROLE_CAMPAIGN_LABELS = { realtors: 'Realtor campaign', mortgage_brokers: 'Mortgage broker campaign', lawyers: 'Lawyer campaign', clients: 'Client campaign' };
+const ROLE_CAMPAIGN_LABELS = { realtors: 'Agents campaign', mortgage_brokers: 'Brokers campaign', lawyers: 'Lawyers campaign', clients: 'Clients campaign' };
 const CAMPAIGN_SOURCES = ['campaign', 'campaign_journey', 'trial_ending', 'trial_ended'];
 
 export function clearLifecycleSnapshots() {
@@ -70,7 +74,7 @@ function fullName(user) {
 }
 
 function roleLabel(role) {
-  return ROLE_LABELS[role] || (role ? String(role).replaceAll('_', ' ') : 'Member');
+  return personRoleLabel(role) || ROLE_LABELS[role] || (role ? String(role).replaceAll('_', ' ') : 'Member');
 }
 
 async function paidUserIds(ids) {
@@ -180,7 +184,7 @@ async function loadSent(key, email = '') {
       opened_at: eng.opened || null,
       clicked_at: eng.clicked || null,
       created_at: d.createdAt,
-      error: d.status === 'failed' || d.status === 'uncertain' ? String(d.last_error || '').slice(0, 220) : '',
+      error: ['failed', 'uncertain', 'queued', 'sending'].includes(d.status) ? String(d.last_error || '').slice(0, 220) : '',
     };
   });
   const byEmail = new Map();
@@ -207,6 +211,11 @@ function contactFromUser(user, source) {
     last_login_at: user.last_login_at || null,
     phone: user.phone || '',
   };
+}
+
+
+function behavioralQualifiedUsers(now, only = null) {
+  return qualifyBehavioralUsers(now, only);
 }
 
 async function audienceFor(key, now, only = null) {
@@ -256,16 +265,21 @@ async function audienceFor(key, now, only = null) {
   if (key === 'free_profile') {
     const [users, trialSubs] = await Promise.all([
       User.find({ ...userFilter, role: { $ne: 'admin' } }).select(userSelect).lean(),
-      Subscription.find({ ...ownerFilter, status: 'free_trial' }).select('user_id').lean(),
+      Subscription.find({ ...ownerFilter, status: 'free_trial', trial_end: { $gt: now } }).select('user_id').lean(),
     ]);
     const paid = await paidUserIds(users.map((u) => u._id));
     const trialIds = new Set(trialSubs.map((s) => String(s.user_id)));
     for (const user of users) {
       const id = String(user._id);
-      if (paid.has(id) || trialIds.has(id)) continue;
-      if (user.role === 'client' && user.client_trial_ends_at && new Date(user.client_trial_ends_at).getTime() + 3 * DAY > now.getTime()) continue;
+      const clientTrialOpen = user.role === 'client' && user.client_trial_ends_at && new Date(user.client_trial_ends_at).getTime() > now.getTime();
       const age = Math.floor((now.getTime() - new Date(user.createdAt || now).getTime()) / DAY);
-      add({ ...contactFromUser(user, 'account'), account_age_days: age, in_window: age <= 35 });
+      add({
+        ...contactFromUser(user, 'account'),
+        account_age_days: age,
+        in_window: age <= 35 && !paid.has(id) && !trialIds.has(id) && !clientTrialOpen,
+        client_trial_ends_at: user.client_trial_ends_at || null,
+        trial_status: paid.has(id) ? 'converted' : trialIds.has(id) || clientTrialOpen ? 'trial_active' : '',
+      });
     }
     return map;
   }
@@ -277,16 +291,21 @@ async function audienceFor(key, now, only = null) {
     ]);
     for (const user of users) add(contactFromUser(user, 'account'));
     const extra = [
-      ...prospects.filter((row) => consentIsCurrent(row)).map((row) => ({ email: normal(row.email), name: [row.first_name, row.last_name].filter(Boolean).join(' ').trim(), role: row.role || '', source: 'prospect' })),
-      ...subscribers.map((row) => ({ email: normal(row.email), name: '', role: '', source: 'newsletter' })),
+      ...prospects.filter((row) => consentIsCurrent(row)).map((row) => ({ email: normal(row.email), name: [row.first_name, row.last_name].filter(Boolean).join(' ').trim(), phone: row.phone || '', role: row.role || '', source: 'prospect' })),
+      ...subscribers.map((row) => ({ email: normal(row.email), name: '', phone: '', role: '', source: 'newsletter' })),
     ].filter((row) => row.email && !map.has(row.email));
     const accounts = extra.length ? await User.find({ email: { $in: extra.map((row) => row.email) }, role: { $ne: 'admin' } }).select(userSelect).lean() : [];
     const accountByEmail = new Map(accounts.map((u) => [normal(u.email), u]));
     for (const row of extra) {
       const account = accountByEmail.get(row.email);
       if (account) add(contactFromUser(account, 'account'));
-      else add({ contact_key: row.email, user_id: '', email: row.email, name: row.name, role: row.role, source: row.source, suspended: false, profile_image: '', created_at: null, last_login_at: null, phone: '' });
+      else add({ contact_key: row.email, user_id: '', email: row.email, name: row.name, role: row.role, source: row.source, suspended: false, profile_image: '', created_at: null, last_login_at: null, phone: row.phone || '' });
     }
+    return map;
+  }
+  if (key === 'behavioral_automation') {
+    const qualified = await behavioralQualifiedUsers(now, only);
+    for (const item of qualified.values()) add(contactFromUser(item.user, 'account'));
     return map;
   }
   const users = await User.find({ ...userFilter, role: { $ne: 'admin' } }).select(userSelect).lean();
@@ -318,14 +337,18 @@ async function waitingNotes(key, contacts, now) {
     const steps = await lifecycleStepDays(key, lifecycleStepsFor(key).map((s) => [s.id, s.day]));
     const windowDays = Math.max(35, (steps.length ? steps[steps.length - 1][1] : 0) + 5);
     const [trials, checkouts] = await Promise.all([
-      Subscription.find({ user_id: { $in: userIds }, status: { $in: ['free_trial', 'expired'] }, trial_end: { $gt: new Date(nowMs - TRIAL_TAIL_MS) } }).select('user_id').lean(),
+      Subscription.find({ user_id: { $in: userIds }, status: { $in: ['free_trial', 'expired'] }, trial_end: { $gt: new Date(nowMs - TRIAL_TAIL_MS - DAY) } }).select('user_id').lean(),
       CheckoutIntent.find({ user_id: { $in: userIds }, status: 'open' }).select('user_id').lean(),
     ]);
     const trialIds = new Set(trials.map((row) => String(row.user_id)));
     const checkoutIds = new Set(checkouts.map((row) => String(row.user_id)));
+    const paidIds = await paidUserIds(userIds);
     for (const c of contacts) {
-      if (c.account_age_days > windowDays) notes.set(c.email, 'Past the onboarding window');
-      else if (c.role !== 'client' && trialIds.has(c.user_id)) notes.set(c.email, 'Waiting until 3 days after the trial');
+      if (paidIds.has(c.user_id)) notes.set(c.email, 'On a paid plan, free profile emails stopped');
+      else if (c.account_age_days > windowDays) notes.set(c.email, 'Past the onboarding window');
+      else if (c.role !== 'client' && trialIds.has(c.user_id)) notes.set(c.email, 'Waiting until 4 days after the trial');
+      else if (c.role === 'client' && c.trial_status === 'trial_active') notes.set(c.email, 'Waiting until the trial ends');
+      else if (c.role === 'client' && c.client_trial_ends_at && nowMs < new Date(c.client_trial_ends_at).getTime() + TRIAL_TAIL_MS + DAY) notes.set(c.email, 'Waiting until 4 days after the trial');
       else if (checkoutIds.has(c.user_id)) notes.set(c.email, 'Waiting while a checkout is open');
     }
   }
@@ -334,17 +357,17 @@ async function waitingNotes(key, contacts, now) {
     if (cfg.overlap_exclusion_enabled) {
       const trialMs = cfg.trial_exclusion_days * DAY;
       const [enrolled, subs, users] = await Promise.all([
-        EmailCampaignEnrollment.find({ email: { $in: contacts.map((c) => c.email) }, status: { $in: OPEN_ENROLLMENT } }).select('email').lean(),
-        trialMs > 0 ? Subscription.find({ user_id: { $in: userIds }, $or: [{ status: 'free_trial' }, { trial_start: { $gte: new Date(nowMs - trialMs) } }] }).select('user_id').lean() : [],
+        EmailCampaignEnrollment.find({ email: { $in: contacts.map((c) => c.email) }, status: { $in: OPEN_ENROLLMENT } }).select('email campaign_key').lean(),
+        trialMs > 0 ? Subscription.find({ user_id: { $in: userIds }, $or: [{ status: 'free_trial', trial_end: { $gt: now } }, { trial_start: { $gte: new Date(nowMs - trialMs) } }] }).select('user_id').lean() : [],
         User.find({ _id: { $in: userIds } }).select('createdAt client_trial_started_at').lean(),
       ]);
-      const enrolledSet = new Set(enrolled.map((row) => normal(row.email)));
+      const enrolledBy = new Map(enrolled.map((row) => [normal(row.email), row.campaign_key]));
       const trialIds = new Set(subs.map((row) => String(row.user_id)));
       const userById = new Map(users.map((row) => [String(row._id), row]));
       const within = (value, ms) => ms > 0 && value && nowMs - new Date(value).getTime() <= ms;
       for (const c of contacts) {
         const user = userById.get(c.user_id);
-        if (enrolledSet.has(c.email)) notes.set(c.email, 'Waiting while in another campaign');
+        if (enrolledBy.has(c.email)) notes.set(c.email, lifecycleSendNote('weekly_marketing', c, { open_campaign_key: enrolledBy.get(c.email) }));
         else if (within(user?.createdAt, cfg.onboarding_exclusion_days * DAY)) notes.set(c.email, `Waiting until the account is over ${cfg.onboarding_exclusion_days} days old`);
         else if (trialIds.has(c.user_id) || within(user?.client_trial_started_at, trialMs)) notes.set(c.email, 'Waiting during the trial');
       }
@@ -373,6 +396,18 @@ async function buildContacts(key, now, only = null) {
     }
   }
   const contacts = [...audience.values()];
+  const [identities, sendStatuses] = await Promise.all([
+    loadContactIdentities(contacts.map((contact) => contact.email)),
+    loadSendStatus(contacts.map((contact) => contact.email), now),
+  ]);
+  for (const contact of contacts) {
+    const identity = identities.get(contact.email);
+    if (!identity) continue;
+    if (identity.name) contact.name = identity.name;
+    if (identity.phone) contact.phone = identity.phone;
+    if (!contact.role && identity.role) contact.role = identity.role;
+    contact.email = identity.email || contact.email;
+  }
   const [holds, suppressed, optedOut, notes] = await Promise.all([
     CampaignLifecycleHold.find({ campaign_key: key, hold: { $in: ['paused', 'stopped'] } }).select('contact_key email hold hold_at').lean(),
     EmailSuppression.find({ email: { $in: contacts.map((c) => c.email) } }).select('email').lean().catch(() => []),
@@ -385,7 +420,7 @@ async function buildContacts(key, now, only = null) {
     if (hold.email) holdByKey.set(normal(hold.email), hold);
   }
   const suppressedSet = new Set(suppressed.map((row) => normal(row.email)));
-  const rows = contacts.map((contact) => {
+  let rows = contacts.map((contact) => {
     const history = sent.byEmail.get(contact.email) || [];
     const hold = holdByKey.get(contact.contact_key) || holdByKey.get(contact.email) || null;
     const last = history[0] || null;
@@ -398,14 +433,20 @@ async function buildContacts(key, now, only = null) {
     else if (contact.suspended) status = 'suspended';
     else if (!sentCount) status = 'not_emailed';
     let note = '';
-    if (status === 'active' || status === 'not_emailed') {
+    const queued = history.find((row) => (row.delivery_status === 'queued' || row.delivery_status === 'sending') && row.error);
+    if (status === 'paused') note = 'Waiting because campaign emails are paused for this contact.';
+    else if (status === 'active' || status === 'not_emailed') {
       if (contact.history_only) note = 'No longer in this audience';
-      else if (history.some((row) => row.delivery_status === 'queued' || row.delivery_status === 'sending')) note = 'An email is waiting to send';
-      else note = notes.get(contact.email) || (!sentCount && history.length ? 'Last email was not sent' : '');
+      else if (queued?.error) note = queued.error;
+      else note = notes.get(contact.email) || lifecycleSendNote(key, { status }, sendStatuses.get(contact.email)) || (history.some((row) => row.delivery_status === 'queued' || row.delivery_status === 'sending') ? 'An email is waiting to send' : '') || (!sentCount && history.length ? 'Last email was not sent' : '');
     }
+    const sendStatus = sendStatuses.get(contact.email) || null;
     return {
       ...contact,
       role_label: roleLabel(contact.role),
+      campaigns: sendStatus?.campaigns || [],
+      marketing_week_count: sendStatus?.marketing_week_count || 0,
+      marketing_week_cap: sendStatus?.marketing_week_cap || 3,
       hold: hold?.hold || '',
       hold_at: hold?.hold_at || null,
       unsubscribed,
@@ -422,6 +463,23 @@ async function buildContacts(key, now, only = null) {
   return { contacts: rows, sent };
 }
 
+function qualifiedLifecycleRows(key, rows) {
+  if (key === 'trial_sequence') {
+    return rows.filter((row) => row.trial_status === 'trial_active' && !['paused', 'stopped', 'unsubscribed', 'suspended'].includes(row.status));
+  }
+  if (key === 'free_profile') {
+    return rows.filter((row) => row.in_window && !['paused', 'stopped', 'unsubscribed', 'suspended'].includes(row.status) && !['Waiting until 4 days after the trial', 'Waiting until the trial ends', 'Waiting while a checkout is open'].includes(row.status_note));
+  }
+  return rows.filter((row) => !row.history_only && !['unsubscribed', 'suspended'].includes(row.status));
+}
+
+function listedLifecycleRows(key, rows) {
+  if (key === 'weekly_marketing' || key === 'behavioral_automation') {
+    return rows.filter((row) => !row.history_only);
+  }
+  return qualifiedLifecycleRows(key, rows);
+}
+
 function statusCounts(rows) {
   const counts = { all: rows.length, active: 0, not_emailed: 0, paused: 0, stopped: 0, unsubscribed: 0, suspended: 0 };
   for (const row of rows) {
@@ -436,11 +494,17 @@ function statusCounts(rows) {
 
 export async function lifecycleContacts(key, { search = '', filter = 'all', role = 'all', page = 1, limit = 25 } = {}, now = new Date()) {
   const rows = await allContacts(key, now);
-  const counts = statusCounts(rows);
+  const qualified = qualifiedLifecycleRows(key, rows);
+  const listed = listedLifecycleRows(key, rows);
+  const counts = statusCounts(qualified);
+  counts.unsubscribed = rows.filter((row) => row.status === 'unsubscribed' && !row.history_only).length;
+  counts.suspended = rows.filter((row) => row.status === 'suspended' && !row.history_only).length;
+  counts.paused = rows.filter((row) => row.status === 'paused' && !row.history_only).length;
+  counts.stopped = rows.filter((row) => row.status === 'stopped' && !row.history_only).length;
   const term = String(search || '').trim().toLowerCase();
   const statusFilter = String(filter || 'all');
   const roleFilter = String(role || 'all');
-  const filtered = rows.filter((row) => {
+  const filtered = listed.filter((row) => {
     if (term && !(row.email.includes(term) || String(row.name || '').toLowerCase().includes(term))) return false;
     if (roleFilter !== 'all') {
       const r = row.role === 'realtor' ? 'agent' : row.role;
@@ -475,7 +539,12 @@ export async function lifecycleContacts(key, { search = '', filter = 'all', role
 
 export async function lifecycleContactCounts(key, now = new Date()) {
   const rows = await allContacts(key, now);
-  return statusCounts(rows);
+  return statusCounts(qualifiedLifecycleRows(key, rows));
+}
+
+export async function lifecycleCurrentEmails(key, now = new Date()) {
+  const rows = await allContacts(key, now);
+  return qualifiedLifecycleRows(key, rows).map((row) => String(row.email || '').trim().toLowerCase()).filter(Boolean);
 }
 
 async function resolveContact(contactId) {
@@ -501,10 +570,11 @@ export async function lifecycleContactDetail(key, contactId, now = new Date()) {
   const only = await resolveContact(contactId);
   if (!only) return null;
   const { userId, email } = only;
-  const [found, user, professional, prospect, inquiry, deliveries] = await Promise.all([
+  const [found, user, professional, clientProfile, prospect, inquiry, deliveries] = await Promise.all([
     findContact(key, only, now),
     userId ? User.findById(userId).select('email first_name last_name phone role is_active suspended_at suspended_reason profile_image cover_image cover_image_position cover_image_zoom createdAt last_login_at client_trial_ends_at').lean() : null,
     userId ? ProfessionalProfile.findOne({ user_id: userId }).select('phone company_name location').lean() : null,
+    userId ? ClientProfile.findOne({ user_id: userId }).select('preferred_location preferred_locations').lean() : null,
     ProspectContact.findOne({ email }).select('phone').lean(),
     EnterpriseInquiry.findOne({ email }).sort({ createdAt: -1 }).select('phone company_name city').lean(),
     EmailDelivery.find({ recipient: email, source: { $in: CAMPAIGN_SOURCES } })
@@ -544,11 +614,11 @@ export async function lifecycleContactDetail(key, contactId, now = new Date()) {
       user_id: contact.user_id,
       first_name: user?.first_name || '',
       last_name: user?.last_name || '',
-      name: contact.name,
-      email: contact.email,
-      phone: user?.phone || professional?.phone || contact.phone || prospect?.phone || inquiry?.phone || '',
+      name: contact.name || [user?.first_name, user?.last_name].filter(Boolean).join(' ').trim(),
+      email: contact.email || email,
+      phone: contact.phone || user?.phone || professional?.phone || prospect?.phone || inquiry?.phone || '',
       company: professional?.company_name || inquiry?.company_name || '',
-      location: professional?.location || inquiry?.city || '',
+      location: professional?.location || clientProfile?.preferred_location || (clientProfile?.preferred_locations || []).filter(Boolean).join(', ') || inquiry?.city || '',
       role: contact.role,
       role_label: contact.role_label,
       source: contact.source,
@@ -565,6 +635,9 @@ export async function lifecycleContactDetail(key, contactId, now = new Date()) {
     campaign: {
       status: contact.status,
       status_note: contact.status_note,
+      campaigns: contact.campaigns || [],
+      marketing_week_count: contact.marketing_week_count || 0,
+      marketing_week_cap: contact.marketing_week_cap || 3,
       hold: contact.hold,
       hold_at: contact.hold_at,
       trial_status: contact.trial_status || '',
@@ -642,6 +715,54 @@ export async function lifecycleSentEmails(key, { page = 1, limit = 25, search = 
 function dayKey(value) {
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+}
+
+export async function lifecycleChartStats(key, { days = 30, startDate = null, endDate = null, profession = '' } = {}, now = new Date()) {
+  const explicitStart = startDate ? new Date(startDate) : null;
+  const explicitEnd = endDate ? new Date(endDate) : null;
+  const range = Math.min(90, Math.max(1, parseInt(days, 10) || 30));
+  const start = explicitStart && !Number.isNaN(explicitStart.getTime()) ? explicitStart : new Date(now.getTime() - (range - 1) * DAY);
+  start.setUTCHours(0, 0, 0, 0);
+  const end = explicitEnd && !Number.isNaN(explicitEnd.getTime()) ? explicitEnd : now;
+  const sent = await sentByEmail(key);
+  const span = Math.min(90, Math.max(1, Math.ceil((end.getTime() - start.getTime()) / DAY) + 1));
+  const daily = new Map();
+  for (let i = 0; i < span; i += 1) {
+    const date = dayKey(new Date(start.getTime() + i * DAY));
+    daily.set(date, { date, sent: 0, queued: 0, failed: 0, clicks: 0, conversions: 0 });
+  }
+  let rows = sent.rows.filter((row) => {
+    const at = new Date(row.created_at).getTime();
+    return at >= start.getTime() && at <= end.getTime();
+  });
+  const role = String(profession || '').trim();
+  if (role && role !== 'all') {
+    const wanted = role === 'realtor' ? 'agent' : role;
+    const emails = [...new Set(rows.map((row) => row.email).filter(Boolean))];
+    const users = emails.length ? await User.find({ email: { $in: emails } }).select('email role').lean() : [];
+    const roleBy = new Map(users.map((user) => [normal(user.email), user.role === 'realtor' ? 'agent' : user.role]));
+    rows = rows.filter((row) => roleBy.get(row.email) === wanted);
+  }
+  const totals = { key, sent: 0, queued: 0, failed: 0, bounced: 0, delivered: 0, clickers: 0, opened: 0, signups: 0, conversions: 0, recipients: 0 };
+  const recipients = new Set();
+  const clickers = new Set();
+  const opened = new Set();
+  for (const row of rows) {
+    const bucket = row.delivery_status === 'sent' ? 'sent' : row.delivery_status === 'queued' || row.delivery_status === 'sending' ? 'queued' : 'failed';
+    totals[bucket] += 1;
+    if (bucket === 'sent') recipients.add(row.email);
+    if (row.delivered_at) totals.delivered += 1;
+    if (row.clicked_at) clickers.add(row.email);
+    if (row.opened_at) opened.add(row.email);
+    const day = daily.get(dayKey(row.created_at));
+    if (!day) continue;
+    day[bucket] += 1;
+    if (row.clicked_at) day.clicks += 1;
+  }
+  totals.recipients = recipients.size;
+  totals.clickers = clickers.size;
+  totals.opened = opened.size;
+  return { totals, daily: [...daily.values()], emails: [...recipients] };
 }
 
 export async function lifecycleAnalytics(key, { days = 30 } = {}, now = new Date()) {

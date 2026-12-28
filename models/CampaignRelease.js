@@ -11,6 +11,7 @@ const campaignReleaseSchema = new mongoose.Schema({
   role: { type: String, default: '' },
   import_batch: { type: String, default: '' },
   duplicated_from: { type: String, default: '' },
+  last_launch_error: { type: String, default: '' },
   schedule: {
     enabled: { type: Boolean, default: false },
     mode: { type: String, enum: ['once', 'weekly'], default: 'once' },

@@ -10,24 +10,22 @@ import ChatMessage from '../../models/ChatMessage.js';
 import ProfessionalCall from '../../models/ProfessionalCall.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
-import { enqueueEmail } from '../email/emailDeliveryService.js';
+import { enqueueEmail, holdQueuedCampaignEmail } from '../email/emailDeliveryService.js';
+import { campaignHoldReason } from './campaignSendStatus.js';
 import { absoluteAppUrl } from '../email/publicAppOrigin.js';
 import { renderBrandedContentEmail } from './campaignMail.js';
 import { isUserSuspendedOrBlocked } from './renewal/renewalAccountGuard.js';
 import { lifecycleCustomPath, lifecycleTemplateFor, renderLifecycleBrandedEmail } from './lifecycleTemplates.js';
-import { evaluateProfessionalProfileSetup } from '../../utils/professionalProfileSetup.js';
-import { getClientProfileCompleteness } from '../matching/clientProfileMapper.js';
 import { MATCHING_ALLOWANCES, getPlanLimitsForSubscription } from '../billing/entitlements.js';
 import { BILLING_PLANS } from '../billing/plans.js';
 import { countCapturedLeads, countNurtureSends, countChatbotConversations } from '../billing/planQuota.js';
 import { clickUrl, ctaButton, postalFooter, preferencesUrlFor, unsubscribeUrlFor } from './campaignCore.js';
 import { isSuppressed, recordCampaignEvent } from './campaignLedger.js';
-import { underDailyCap, inOnboardingOrTrialOverlap } from './campaignEligibility.js';
+import { BEHAVIORAL_WINDOWS, DAY, PAID_STATUSES, profileIsIncomplete } from './behavioralQualify.js';
 import { preferenceAllows } from './emailPreferences.js';
 import { lifecycleSendAllowed } from './lifecycleAdmin/lifecycleControl.js';
+import logger from '../../utils/logger.js';
 
-const DAY = 24 * 60 * 60 * 1000;
-const PAID_STATUSES = ['active', 'past_due', 'trialing', 'unpaid', 'incomplete'];
 
 function escapeHtml(value) {
   return String(value || '')
@@ -68,7 +66,7 @@ async function alreadySent(key) {
   return Boolean(await CampaignEvent.exists({ kind: 'queued', detail: key }));
 }
 
-async function sendBehavioral({ user, campaignId, stepId, subject, bodyHtml, text, key, path = '', category = 'behavioral', checkOverlap = false, skipCap = false, now = new Date() }) {
+async function sendBehavioral({ user, campaignId, stepId, subject, bodyHtml, text, key, path = '', category = 'behavioral', checkOverlap = false, now = new Date() }) {
   if (isUserSuspendedOrBlocked(user) || user.role === 'admin') return false;
   const email = String(user?.email || '').trim().toLowerCase();
   if (!email) return false;
@@ -76,8 +74,7 @@ async function sendBehavioral({ user, campaignId, stepId, subject, bodyHtml, tex
   if (await alreadySent(key)) return false;
   if (await isSuppressed(email)) return false;
   if (category && !(await preferenceAllows(email, category))) return false;
-  if (checkOverlap && await inOnboardingOrTrialOverlap(email, user._id, now)) return false;
-  if (!skipCap && !(await underDailyCap(email, now))) return false;
+  const holdReason = await campaignHoldReason(email, now, { roleOverlap: true, onboardingOverlap: checkOverlap, userId: user._id });
   const mappedStep = behavioralStepKey(campaignId, stepId);
   const saved = mappedStep ? await lifecycleTemplateFor('behavioral_automation', mappedStep) : null;
   const persona = personaFromRole(user?.role);
@@ -126,6 +123,7 @@ async function sendBehavioral({ user, campaignId, stepId, subject, bodyHtml, tex
     idempotencyKey: key,
   });
   if (!result?.queued || result?.duplicate) return false;
+  if (holdReason) await holdQueuedCampaignEmail(key, holdReason);
   await recordCampaignEvent({
     campaign_id: campaignId,
     step_id: stepId,
@@ -141,22 +139,20 @@ async function sendBehavioral({ user, campaignId, stepId, subject, bodyHtml, tex
 export async function triggerIncompleteProfiles(now = new Date()) {
   const users = await User.find({
     is_active: { $ne: false },
-    role: { $ne: 'admin' },
-    createdAt: { $gte: new Date(now.getTime() - 30 * DAY), $lte: new Date(now.getTime() - 3 * DAY) },
+    role: { $in: ['agent', 'mortgage_broker', 'lawyer', 'client'] },
+    createdAt: { $gte: new Date(now.getTime() - BEHAVIORAL_WINDOWS.incompleteWithinDays * DAY), $lte: new Date(now.getTime() - BEHAVIORAL_WINDOWS.incompleteAfterDays * DAY) },
   }).sort({ createdAt: -1 }).limit(300).select('email first_name last_name role phone is_active suspended_at status').lean();
+  const clientIds = users.filter((user) => user.role === 'client').map((user) => user._id);
+  const professionalIds = users.filter((user) => user.role !== 'client').map((user) => user._id);
+  const [clientProfiles, professionalProfiles] = await Promise.all([
+    clientIds.length ? ClientProfile.find({ user_id: { $in: clientIds } }).lean() : [],
+    professionalIds.length ? ProfessionalProfile.find({ user_id: { $in: professionalIds } }).lean() : [],
+  ]);
+  const clientBy = new Map(clientProfiles.map((row) => [String(row.user_id), row]));
+  const professionalBy = new Map(professionalProfiles.map((row) => [String(row.user_id), row]));
   let sent = 0;
   for (const user of users) {
-    if (!['agent', 'mortgage_broker', 'lawyer', 'client'].includes(user.role)) continue;
-    let incomplete = false;
-    if (user.role === 'client') {
-      const profile = await ClientProfile.findOne({ user_id: user._id }).lean();
-      incomplete = getClientProfileCompleteness(profile || {}).percentage < 100;
-    } else {
-      const profile = await ProfessionalProfile.findOne({ user_id: user._id }).lean();
-      const setup = evaluateProfessionalProfileSetup(user, profile || {});
-      incomplete = !(setup.personal_complete && setup.business_complete);
-    }
-    if (!incomplete) continue;
+    if (!profileIsIncomplete(user, clientBy.get(String(user._id)), professionalBy.get(String(user._id)))) continue;
     const path = user.role === 'client' ? '/client-dashboard' : '/profile';
     const link = clickUrl({ email: user.email, campaign_id: 'behavioral', step_id: 'incomplete_profile' }, path);
     const subject = 'Finish your Nesti profile to unlock better matches';
@@ -178,7 +174,7 @@ export async function triggerIncompleteProfiles(now = new Date()) {
 }
 
 export async function triggerNewPotentialMatches(now = new Date()) {
-  const since = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const since = new Date(now.getTime() - BEHAVIORAL_WINDOWS.matchLookbackMs);
   const matches = await LeadMatch.find({ createdAt: { $gte: since } }).sort({ createdAt: -1 }).limit(100).select('_id user_id lead_type match_score').lean();
   let sent = 0;
   for (const match of matches) {
@@ -365,7 +361,7 @@ export async function triggerMatchingAllowanceAndLimits(now = new Date()) {
 }
 
 export async function triggerPremiumStorefrontViewed(now = new Date()) {
-  const since = new Date(now.getTime() - 2 * DAY);
+  const since = new Date(now.getTime() - BEHAVIORAL_WINDOWS.storefrontDays * DAY);
   const views = await ProfileViewEvent.find({
     event_type: 'profile_view',
     visitor_user_id: { $ne: null },
@@ -426,7 +422,7 @@ export async function recordStorefrontViewBehavioral(userId, now = new Date()) {
 }
 
 export async function triggerFrequentRaviUsage(now = new Date()) {
-  const since = new Date(now.getTime() - 7 * DAY);
+  const since = new Date(now.getTime() - BEHAVIORAL_WINDOWS.raviDays * DAY);
   const monthTag = now.toISOString().slice(0, 7);
   const convRows = await ChatConversation.aggregate([
     { $match: { last_interaction_at: { $gte: since } } },
@@ -472,7 +468,7 @@ export async function triggerFrequentRaviUsage(now = new Date()) {
 
 export async function triggerInactive14And30Days(now = new Date()) {
   const users = await User.find({
-    last_login_at: { $gte: new Date(now.getTime() - 90 * DAY), $lte: new Date(now.getTime() - 14 * DAY) },
+    last_login_at: { $gte: new Date(now.getTime() - BEHAVIORAL_WINDOWS.inactiveWithinDays * DAY), $lte: new Date(now.getTime() - BEHAVIORAL_WINDOWS.inactiveAfterDays * DAY) },
     is_active: { $ne: false },
     role: { $ne: 'admin' },
   }).sort({ last_login_at: 1 }).limit(150).select('email first_name role last_login_at is_active suspended_at status').lean();
@@ -484,7 +480,7 @@ export async function triggerInactive14And30Days(now = new Date()) {
     const idleDays = Math.floor((now.getTime() - sinceMs) / DAY);
     const home = user.role === 'client' ? '/client-dashboard' : '/dashboard';
 
-    if (idleDays >= 30) {
+    if (idleDays >= BEHAVIORAL_WINDOWS.inactiveLongDays) {
       const [matches, chats] = await Promise.all([
         LeadMatch.countDocuments({ user_id: user._id }),
         ChatConversation.countDocuments({ user_id: user._id }),
@@ -545,18 +541,25 @@ export async function recordSubscriptionCancellationBehavioral(userId, subscript
     text: '',
     path: '/contact',
     key: `behavior:cancellation:${userId}:${subscriptionId}`,
-    skipCap: true,
     now,
   });
 }
 
 export async function runBehavioralTriggers(now = new Date()) {
   const results = {};
-  results.incomplete_profile = await triggerIncompleteProfiles(now).catch(() => 0);
-  results.new_potential_match = await triggerNewPotentialMatches(now).catch(() => 0);
-  results.allowance_and_limits = await triggerMatchingAllowanceAndLimits(now).catch(() => 0);
-  results.premium_storefront_viewed = await triggerPremiumStorefrontViewed(now).catch(() => 0);
-  results.frequent_ravi_usage = await triggerFrequentRaviUsage(now).catch(() => 0);
-  results.inactive_14_30 = await triggerInactive14And30Days(now).catch(() => 0);
+  const run = async (name, fn) => {
+    try {
+      return await fn();
+    } catch (error) {
+      logger.warn(`Behavioral ${name} skipped`, { error: error?.message });
+      return 0;
+    }
+  };
+  results.incomplete_profile = await run('incomplete profile', () => triggerIncompleteProfiles(now));
+  results.new_potential_match = await run('new match', () => triggerNewPotentialMatches(now));
+  results.allowance_and_limits = await run('allowance', () => triggerMatchingAllowanceAndLimits(now));
+  results.premium_storefront_viewed = await run('storefront', () => triggerPremiumStorefrontViewed(now));
+  results.frequent_ravi_usage = await run('ravi', () => triggerFrequentRaviUsage(now));
+  results.inactive_14_30 = await run('inactive', () => triggerInactive14And30Days(now));
   return results;
 }

@@ -27,6 +27,7 @@ export async function renewalAnalytics({
   historyLimit = 25,
   historySearch = '',
   historyStatus = 'all',
+  profession = '',
 } = {}, now = new Date()) {
   const rangeEnd = endDate ? new Date(endDate) : now;
   const rangeStart = startDate ? new Date(startDate) : new Date(rangeEnd.getTime() - (days - 1) * DAY);
@@ -53,14 +54,14 @@ export async function renewalAnalytics({
 
   const activeSteps = activeRenewalSteps();
   const activeStepIds = new Set([...activeSteps.map((step) => step.id), 'retired_upgrade']);
-  const events = rawEvents.map((e) => (LEGACY_STEPS[e.step_id] ? { ...e, step_id: LEGACY_STEPS[e.step_id] } : e));
+  let events = rawEvents.map((e) => (LEGACY_STEPS[e.step_id] ? { ...e, step_id: LEGACY_STEPS[e.step_id] } : e));
   const legacySteps = await legacyUpgradeSteps(deliveries);
   const stepOf = (d) => legacySteps.get(String(d.idempotency_key)) || parseRenewalStep(d.idempotency_key);
   const sentDeliveries = deliveries.filter((d) => d.status === 'sent' && activeStepIds.has(stepOf(d)));
   const failedDeliveries = deliveries.filter((d) => ['failed', 'uncertain'].includes(d.status) && activeStepIds.has(stepOf(d)));
   const queuedDeliveries = deliveries.filter((d) => ['queued', 'sending'].includes(d.status) && activeStepIds.has(stepOf(d)));
   const deliveryKeys = new Set(sentDeliveries.map((d) => String(d.idempotency_key)));
-  const sentRows = [
+  let sentRows = [
     ...sentDeliveries.map((d) => ({
       step_id: stepOf(d),
       email: String(d.recipient || '').toLowerCase(),
@@ -77,6 +78,16 @@ export async function renewalAnalytics({
       })),
   ];
 
+  const wantedRole = String(profession || '').trim();
+  if (wantedRole && wantedRole !== 'all') {
+    const wanted = wantedRole === 'realtor' ? 'agent' : wantedRole;
+    const emails = [...new Set([...sentRows, ...events].map((row) => String(row.email || '').toLowerCase()).filter(Boolean))];
+    const people = emails.length ? await User.find({ email: { $in: emails } }).select('email role').lean() : [];
+    const roleBy = new Map(people.map((person) => [String(person.email || '').toLowerCase(), person.role === 'realtor' ? 'agent' : person.role]));
+    const matches = (email) => roleBy.get(String(email || '').toLowerCase()) === wanted;
+    sentRows = sentRows.filter((row) => matches(row.email));
+    events = events.filter((row) => matches(row.email));
+  }
   const sentCount = sentRows.length;
   const deliveredEvents = events.filter((e) => e.kind === 'delivered');
   const openedEvents = events.filter((e) => e.kind === 'opened');
@@ -293,6 +304,7 @@ export async function renewalAnalytics({
     steps,
     daily,
     phase_daily: Object.fromEntries(Object.entries(phaseDaily).map(([key, map]) => [key, [...map.values()]])),
+    emails: [...recipients],
     history: sentPage.items,
     history_total: sentPage.total,
     history_page: sentPage.page,

@@ -23,6 +23,7 @@ const campaignRenewalStateSchema = new mongoose.Schema({
   phase_override: { type: String, enum: ['', 'phase1', 'phase2', 'phase3'], default: '' },
   phase_override_at: { type: Date, default: null },
   phase_override_by: { type: String, default: '' },
+  phase_override_from: { type: String, default: '' },
 }, { timestamps: true });
 
 campaignRenewalStateSchema.index({ audience: 1, last_status: 1 });

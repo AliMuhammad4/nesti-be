@@ -23,21 +23,23 @@ import {
   phaseMetaFor,
   stepLabelFor,
 } from './renewalConstants.js';
-import { activeUserFilter, isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
+import { activeUserFilter, isSignedUpAccount, isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
+import { loadContactIdentities } from '../contactIdentity.js';
+import { loadSendStatus, renewalSendNote } from '../campaignSendStatus.js';
 import { loadRenewalConfig, trialWinbackDays } from './renewalConfig.js';
 import {
   daysLeftUntil,
   isPaidRenewalMail,
   membershipEndAt,
   nextRenewalAction,
+  isCurrentPhaseMember,
+  pendingRenewalStep,
+  hasPaidPlanRecord,
   paidHistory,
   paidRenewalFilter,
   parseRenewalDeliveryKey,
-  applyPhaseOverride,
   phaseForEntry,
-  phaseOverrideKey,
   resolveRenewalMembership,
-  stepForPhase,
   thresholdPassed,
   trialWinbackDue,
 } from './renewalMembership.js';
@@ -59,6 +61,7 @@ function nurtureStageFor(entry, state, cfg, now) {
     if (state?.last_step === step) return `Upgrade sent · ${stepLabelFor(step)}`;
     return `Phase 3 · ${stepLabelFor(step)}`;
   }
+  if (kind === 'active_paid') return 'Active paid member';
   if (kind === 'trial_active') {
     const endDay = shortDay(entry.expires_at);
     return endDay ? `Free trial ends ${endDay}` : 'Free trial active';
@@ -79,12 +82,13 @@ function nurtureStageFor(entry, state, cfg, now) {
     return 'Expiring soon';
   }
   if (kind === 'expired') {
-    if (state?.last_step === 'cancellation_winback') return 'Win-back sent';
-    const next = nextRenewalAction(entry, cfg, now);
+    if (entry.winback_sent || state?.last_step === 'cancellation_winback') return 'Win-back sent';
+    const expiredSent = Boolean(entry.expired_sent || state?.last_step === 'renewal_expired');
+    const next = nextRenewalAction({ ...entry, expired_sent: expiredSent }, cfg, now);
+    if (!expiredSent) return next ? 'Expired note ready' : 'No email due';
     if (next === 'cancellation_winback') return 'Win-back ready';
     if (next === 'cancellation_feedback') return state?.last_step === 'cancellation_feedback' ? 'Feedback email sent' : 'Cancellation feedback ready';
-    if (state?.last_step === 'renewal_expired') return 'Expired note sent';
-    return 'Expired note ready';
+    return 'Expired note sent';
   }
   return 'In renewal flow';
 }
@@ -122,7 +126,7 @@ export function lastPlanFor({ audience, sub, payment, state } = {}) {
   if (sub?.stripe_subscription_id) {
     return { plan: subTier, billing_period: sub?.billing_period || '', paid_at: null, amount: null, source: subTier ? 'subscription' : '' };
   }
-  if (paidHistory(sub) && subTier && subTier !== 'basic' && subTier !== 'trial') {
+  if (paidHistory(sub) && subTier && subTier !== 'trial') {
     return { plan: subTier, billing_period: sub?.billing_period || '', paid_at: null, amount: null, source: 'subscription' };
   }
   return null;
@@ -132,7 +136,7 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
   const cfg = await loadRenewalConfig();
   const paidFilter = paidRenewalFilter(now, history
     ? { includeAllPhases: true }
-    : { sendWindow: true, winbackDays: cfg.winback_days });
+    : { sendWindow: true });
   const horizon = new Date(now.getTime() + 7 * DAY);
   const trialFloor = new Date(now.getTime() - (trialWinbackDays(cfg) + 7) * DAY);
   const trialProFilter = {
@@ -153,16 +157,16 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
       { current_period_end: { $lte: now } },
       { 'last_purchase.plan_key': { $nin: [null, ''] } },
       { 'last_purchase.tier': { $nin: [null, ''] } },
-      { plan_key: { $in: ['standard', 'enterprise'] } },
-      { tier: { $in: ['plus', 'premium', 'pro', 'standard'] } },
+      { plan_key: { $in: ['basic', 'standard', 'enterprise'] } },
+      { tier: { $in: ['essential', 'plus', 'premium', 'pro', 'standard', 'basic'] } },
     ],
   };
 
   const [paidProSubs, paidClientSubs, expiredProSubs, expiredClientSubs, trialProSubs, trialClientUsers, paidMail] = await Promise.all([
     Subscription.find(paidFilter).select(PRO_SUB_FIELDS).lean(),
     ClientSubscription.find(paidFilter).select(CLIENT_SUB_FIELDS).lean(),
-    history ? Subscription.find(expiredPaidFilter).select(PRO_SUB_FIELDS).lean() : Promise.resolve([]),
-    history ? ClientSubscription.find(expiredPaidFilter).select(CLIENT_SUB_FIELDS).lean() : Promise.resolve([]),
+    Subscription.find(expiredPaidFilter).select(PRO_SUB_FIELDS).lean(),
+    ClientSubscription.find(expiredPaidFilter).select(CLIENT_SUB_FIELDS).lean(),
     Subscription.find(trialProFilter).select(PRO_SUB_FIELDS).lean(),
     User.find(trialClientUserFilter).select('_id').lean(),
     history
@@ -202,12 +206,12 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
   const entries = [];
 
   for (const user of users) {
-    if (isUserSuspendedOrBlocked(user)) continue;
+    if (!isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) continue;
     const uid = String(user._id);
     const proSub = proByUser.get(uid) || null;
     const clientSub = clientByUser.get(uid) || null;
     let entry = resolveRenewalMembership(user, proSub, clientSub, now, { includeAllPhases: true });
-    if ((!entry || TRIAL_KINDS.includes(entry.kind)) && paidMailUsers.has(uid)) {
+    if ((!entry || TRIAL_KINDS.includes(entry.kind)) && paidMailUsers.has(uid) && (paidHistory(proSub) || paidHistory(clientSub) || hasPaidPlanRecord(proSub, clientSub))) {
       const audience = user.role === 'client' && clientSub ? 'client' : (entry?.audience || (user.role === 'client' ? 'client' : 'professional'));
       const sub = audience === 'client' ? clientSub : proSub;
       const end = membershipEndAt(sub) || entry?.expires_at || null;
@@ -233,10 +237,93 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
       clientSub,
     });
   }
+  if (history) {
+    const listed = new Set(entries.map((entry) => String(entry.user._id)));
+    const endedClients = await User.find({
+      ...activeUserFilter(),
+      role: 'client',
+      client_trial_ends_at: { $lte: now },
+    }).select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at profile_image createdAt').lean();
+    const extraIds = endedClients.filter((user) => !listed.has(String(user._id)) && !isUserSuspendedOrBlocked(user)).map((user) => user._id);
+    const extraSubs = extraIds.length
+      ? await ClientSubscription.find({ user_id: { $in: extraIds } }).select(CLIENT_SUB_FIELDS).lean()
+      : [];
+    const extraByUser = new Map(extraSubs.map((sub) => [String(sub.user_id), sub]));
+    for (const user of endedClients) {
+      const uid = String(user._id);
+      if (listed.has(uid) || !isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) continue;
+      const clientSub = extraByUser.get(uid) || null;
+      if (paidHistory(clientSub) || ['active', 'trialing', 'past_due', 'unpaid', 'incomplete'].includes(String(clientSub?.status || ''))) continue;
+      const end = user.client_trial_ends_at ? new Date(user.client_trial_ends_at) : null;
+      if (!end || Number.isNaN(end.getTime())) continue;
+      entries.push({
+        audience: 'client',
+        status: 'client_trial',
+        tier: 'trial',
+        billing_period: '',
+        cancel_at_period_end: false,
+        expires_at: end,
+        trial_started_at: user.client_trial_started_at || null,
+        subscription_id: '',
+        paid: false,
+        kind: 'trial_ended',
+        days_left: daysLeftUntil(end, now),
+        display_only: true,
+        user,
+        sub: clientSub,
+        proSub: null,
+        clientSub,
+      });
+    }
+    const listedAfterClients = new Set(entries.map((entry) => String(entry.user._id)));
+    const endedClientSubs = await Subscription.find({
+      ...NO_STRIPE_SUBSCRIPTION,
+      status: { $in: ['free_trial', 'trialing', 'expired'] },
+      trial_end: { $lte: now },
+    }).select(PRO_SUB_FIELDS).lean();
+    const endedClientIds = endedClientSubs.map((sub) => sub.user_id).filter((id) => id && !listedAfterClients.has(String(id)));
+    const endedClientUsers = endedClientIds.length
+      ? await User.find({ ...activeUserFilter(), _id: { $in: endedClientIds }, role: 'client' })
+        .select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at profile_image createdAt')
+        .lean()
+      : [];
+    const endedClientSubBy = new Map(endedClientSubs.map((sub) => [String(sub.user_id), sub]));
+    const endedClientPaid = endedClientUsers.length
+      ? await ClientSubscription.find({ user_id: { $in: endedClientUsers.map((user) => user._id) } }).select(CLIENT_SUB_FIELDS).lean()
+      : [];
+    const endedClientPaidBy = new Map(endedClientPaid.map((sub) => [String(sub.user_id), sub]));
+    for (const user of endedClientUsers) {
+      const uid = String(user._id);
+      if (listedAfterClients.has(uid) || !isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) continue;
+      const proSub = endedClientSubBy.get(uid) || null;
+      const clientSub = endedClientPaidBy.get(uid) || null;
+      if (paidHistory(proSub) || paidHistory(clientSub) || ['active', 'trialing', 'past_due', 'unpaid', 'incomplete'].includes(String(clientSub?.status || ''))) continue;
+      const end = proSub?.trial_end ? new Date(proSub.trial_end) : null;
+      if (!end || Number.isNaN(end.getTime()) || end.getTime() > now.getTime()) continue;
+      entries.push({
+        audience: 'client',
+        status: String(proSub.status || 'expired'),
+        tier: 'trial',
+        billing_period: '',
+        cancel_at_period_end: false,
+        expires_at: end,
+        trial_started_at: proSub.trial_start || null,
+        subscription_id: '',
+        paid: false,
+        kind: 'trial_ended',
+        days_left: daysLeftUntil(end, now),
+        display_only: true,
+        user,
+        sub: proSub,
+        proSub,
+        clientSub,
+      });
+    }
+  }
   return entries;
 }
 
-export function countKinds(entries) {
+export function countKinds(entries, cfg = {}) {
   const counts = {
     all: entries.length,
     renewing: 0,
@@ -245,6 +332,7 @@ export function countKinds(entries) {
     trial_active: 0,
     trial_ended: 0,
     active_upgrade: 0,
+    active_paid: 0,
     phase1: 0,
     phase2: 0,
     phase3: 0,
@@ -257,7 +345,7 @@ export function countKinds(entries) {
   for (const row of entries) {
     if (counts[row.kind] !== undefined) counts[row.kind] += 1;
     const pm = row.phase_key ? { key: row.phase_key } : phaseForEntry(row, row.next_action || '');
-    if (counts[pm.key] !== undefined) counts[pm.key] += 1;
+    if (counts[pm.key] !== undefined && isCurrentPhaseMember(row, cfg)) counts[pm.key] += 1;
     if (row.sent_count > 0) counts.history += 1;
     const roleKey = row.role === 'realtor' ? 'agent' : row.role;
     if (counts[roleKey] !== undefined) counts[roleKey] += 1;
@@ -283,7 +371,12 @@ export async function renewalContactCounts(now = new Date()) {
   return data.counts;
 }
 
-export async function renewalContacts({ search = '', filter = 'all', phase = 'all', role = 'all', page = 1, limit = 25 } = {}, now = new Date()) {
+export async function renewalCurrentEmails(now = new Date()) {
+  const data = await renewalContacts({ filter: 'all', page: 1, limit: 100, emails_only: true }, now);
+  return data.emails || [];
+}
+
+export async function renewalContacts({ search = '', filter = 'all', phase = 'all', role = 'all', page = 1, limit = 25, emails_only = false } = {}, now = new Date()) {
   const [cfg, entries] = await Promise.all([loadRenewalConfig(), loadEligibleRenewalEntries(now, { history: true })]);
   const userIds = entries.map((e) => e.user._id);
   const states = userIds.length ? await CampaignRenewalState.find({ user_id: { $in: userIds } }).lean() : [];
@@ -300,9 +393,9 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
     const last = trial ? null : lastPlanFor({ audience: entry.audience, sub: entry.sub, payment: null, state });
     const daysLeft = entry.expires_at ? daysLeftUntil(entry.expires_at, now) : entry.days_left;
     const autoAction = nextRenewalAction({ ...entry, days_left: daysLeft }, cfg, now);
-    const override = phaseOverrideKey(state);
-    const nextAction = override ? stepForPhase(override, { ...entry, days_left: daysLeft }, cfg, now, autoAction) : autoAction;
-    const phaseMeta = applyPhaseOverride(phaseForEntry({ ...entry, days_left: daysLeft }, autoAction || state?.last_step || ''), state);
+    const autoPhase = phaseForEntry({ ...entry, days_left: daysLeft }, autoAction || state?.last_step || '');
+    const phaseMeta = autoPhase;
+    const nextAction = pendingRenewalStep(autoAction, state?.last_step);
     const trialStart = entry.audience === 'client' ? user.client_trial_started_at : entry.sub?.trial_start || null;
     const trialEnd = entry.audience === 'client' ? user.client_trial_ends_at : entry.sub?.trial_end || null;
     return {
@@ -313,7 +406,7 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
       role_label: ROLE_LABELS[user.role] || user.role || 'Member',
       audience: entry.audience,
       kind: entry.kind,
-      status: entry.status,
+      status: entry.kind === 'expired' ? 'expired' : entry.status,
       phase: phaseMeta.phase,
       phase_key: phaseMeta.key,
       phase_label: phaseMeta.label,
@@ -330,8 +423,8 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
       expires_at: entry.expires_at || (!trial && entry.sub?.last_period_end) || state?.paid_period_end || null,
       days_left: daysLeft,
       hold: state?.hold || '',
-      phase_override: override,
-      auto_phase_key: phaseForEntry({ ...entry, days_left: daysLeft }, autoAction || state?.last_step || '').key,
+      last_step: state?.last_step || '',
+      display_only: Boolean(entry.display_only),
       nurture_stage: state?.hold ? HOLD_LABELS[state.hold] : nurtureStageFor({ ...entry, days_left: daysLeft }, state, cfg, now),
       next_action: state?.hold ? null : nextAction,
       next_action_label: !state?.hold && nextAction ? stepLabelFor(nextAction) : '',
@@ -340,6 +433,7 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
       last_sent_at: null,
       signed_up_at: user.createdAt || null,
       profile_image: user.profile_image || '',
+      phone: user.phone || '',
     };
   });
 
@@ -350,17 +444,79 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
     row.last_sent_at = sentInfo.last_at;
   }
 
-  const counts = countKinds(rows);
+  const suppressedRenewal = rows.length
+    ? new Set((await EmailSuppression.find({ email: { $in: rows.map((row) => row.email).filter(Boolean) } }).select('email').lean()).map((row) => String(row.email || '').trim().toLowerCase()))
+    : new Set();
+  const winbackRows = rows.length
+    ? await EmailDelivery.find({
+      idempotency_key: { $regex: '^renewal:winback:' },
+      status: { $in: ['queued', 'sending', 'sent'] },
+    }).select('idempotency_key').lean()
+    : [];
+  const expiredRows = rows.length
+    ? await EmailDelivery.find({
+      idempotency_key: { $regex: '^renewal:expired:' },
+      status: { $in: ['queued', 'sending', 'sent'] },
+    }).select('idempotency_key status').lean()
+    : [];
+  const winbackUsers = new Set();
+  for (const delivery of winbackRows) {
+    const userId = String(delivery.idempotency_key || '').split(':')[3] || '';
+    if (userId) winbackUsers.add(userId);
+  }
+  const expiredUsers = new Set();
+  const expiredSentUsers = new Set();
+  for (const delivery of expiredRows) {
+    const userId = String(delivery.idempotency_key || '').split(':')[3] || '';
+    if (!userId) continue;
+    expiredUsers.add(userId);
+    if (delivery.status === 'sent') expiredSentUsers.add(userId);
+  }
+  for (const row of rows) {
+    const entry = entryByUser.get(row.user_id);
+    const state = stateByUser.get(row.user_id) || null;
+    if (entry) {
+      entry.winback_sent = winbackUsers.has(row.user_id);
+      entry.expired_sent = expiredSentUsers.has(row.user_id) || state?.last_step === 'renewal_expired';
+      entry.last_step = state?.last_step || '';
+      const nextAction = pendingRenewalStep(nextRenewalAction({ ...entry, days_left: row.days_left }, cfg, now), state?.last_step);
+      row.next_action = nextAction;
+      row.next_action_label = nextAction ? stepLabelFor(nextAction) : '';
+    }
+    if (row.hold === 'paused') row.nurture_stage = 'Paused';
+    else if (row.hold === 'stopped') row.nurture_stage = 'Stopped';
+    else if (suppressedRenewal.has(row.email)) row.nurture_stage = 'Unsubscribed';
+    else if (entry?.winback_sent && row.kind === 'expired') row.nurture_stage = 'Win-back sent';
+    else if (entry?.display_only) row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left }, state, cfg, now);
+    else row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left, winback_sent: entry?.winback_sent, expired_sent: entry?.expired_sent }, state, cfg, now);
+    if (row.hold || suppressedRenewal.has(row.email) || entry?.winback_sent || entry?.display_only) {
+      row.next_action = null;
+      row.next_action_label = '';
+    }
+    if (!isCurrentPhaseMember(row, cfg)) {
+      row.phase = 0;
+      row.phase_key = '';
+      row.phase_label = row.nurture_stage === 'Trial ended before tracking' ? 'Trial ended before tracking' : 'Not in a send phase';
+    }
+  }
+  const counts = countKinds(rows, cfg);
+  const qualified = (row) => ['phase1', 'phase2', 'phase3'].includes(row.phase_key) && row.kind !== 'trial_active' && !row.display_only && isCurrentPhaseMember(row, cfg);
+  const qualifiedRows = rows.filter(qualified);
+  const historyCount = counts.history;
+  Object.assign(counts, countKinds(qualifiedRows, cfg), { history: historyCount });
   if (filter === 'history') {
     rows = rows.filter((r) => r.sent_count > 0);
-  } else if (filter && filter !== 'all') {
+  } else {
+    rows = rows.filter(qualified);
+    if (filter && filter !== 'all') {
     rows = filter === 'canceled' || filter === 'expired'
       ? rows.filter((r) => r.kind === 'expired')
       : rows.filter((r) => r.kind === filter);
+    }
   }
   const phaseFilter = String(phase || 'all').trim().toLowerCase();
   if (phaseFilter && phaseFilter !== 'all') {
-    rows = rows.filter((r) => r.phase_key === phaseFilter || String(r.phase) === phaseFilter);
+    rows = rows.filter((r) => (r.phase_key === phaseFilter || String(r.phase) === phaseFilter) && r.kind !== 'trial_active' && isCurrentPhaseMember(r, cfg));
   }
   const roleFilter = String(role || 'all').trim().toLowerCase();
   if (roleFilter && roleFilter !== 'all') {
@@ -378,6 +534,14 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
   });
 
   const total = rows.length;
+  if (emails_only) {
+    return {
+      campaign_key: RENEWAL_CAMPAIGN_KEY,
+      emails: rows.map((row) => String(row.email || '').trim().toLowerCase()).filter(Boolean),
+      counts,
+      total,
+    };
+  }
   const size = Math.max(1, Math.min(100, parseInt(limit, 10) || 25));
   const totalPages = Math.max(1, Math.ceil(total / size));
   const current = Math.min(totalPages, Math.max(1, parseInt(page, 10) || 1));
@@ -406,6 +570,18 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
     row.last_amount = last?.amount ?? null;
     row.last_plan_source = last?.source || '';
   }
+  const pageEmails = pageRows.map((row) => row.email).filter(Boolean);
+  const [identities, sendStatuses] = await Promise.all([loadContactIdentities(pageEmails), loadSendStatus(pageEmails, now)]);
+  for (const row of pageRows) {
+    const identity = identities.get(String(row.email || '').trim().toLowerCase());
+    const sendStatus = sendStatuses.get(String(row.email || '').trim().toLowerCase());
+    if (identity?.name) row.name = identity.name;
+    if (identity?.phone) row.phone = identity.phone;
+    row.campaigns = sendStatus?.campaigns || [];
+    row.marketing_week_count = sendStatus?.marketing_week_count || 0;
+    row.marketing_week_cap = sendStatus?.marketing_week_cap || 3;
+    row.status_note = renewalSendNote(row, sendStatus);
+  }
 
   return {
     campaign_key: RENEWAL_CAMPAIGN_KEY,
@@ -425,13 +601,13 @@ export async function renewalContactDetail(userId, now = new Date()) {
   const user = await User.findById(userId)
     .select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at last_login_at profile_image cover_image cover_image_position cover_image_zoom createdAt updatedAt')
     .lean();
-  if (!user) return null;
+  if (!isSignedUpAccount(user)) return null;
 
   const email = String(user.email || '').trim().toLowerCase();
   const idText = String(user._id);
   const idRegex = new RegExp('^renewal:[^:]+:[^:]+:' + idText.replace(/[.*+?^$()|[\]\\]/g, '\\$&') + ':');
 
-  const [cfg, proSub, clientSub, state, payments, deliveries, events, pref, suppression, professionalProfile] = await Promise.all([
+  const [cfg, proSub, clientSub, state, payments, deliveries, events, pref, suppression, professionalProfile, identities, sendStatuses] = await Promise.all([
     loadRenewalConfig(),
     Subscription.findOne({ user_id: user._id }).lean(),
     ClientSubscription.findOne({ user_id: user._id }).lean(),
@@ -450,19 +626,28 @@ export async function renewalContactDetail(userId, now = new Date()) {
     email ? EmailPreference.findOne({ email }).lean().catch(() => null) : Promise.resolve(null),
     email ? EmailSuppression.findOne({ email }).lean().catch(() => null) : Promise.resolve(null),
     user.phone ? Promise.resolve(null) : ProfessionalProfile.findOne({ user_id: user._id }).select('phone').lean().catch(() => null),
+    loadContactIdentities([email]),
+    loadSendStatus([email], now),
   ]);
 
   const suspended = isUserSuspendedOrBlocked(user);
-  const entry = suspended ? null : resolveRenewalMembership(user, proSub, clientSub, now, { includeAllPhases: true });
+  const listed = suspended ? null : (await loadEligibleRenewalEntries(now, { history: true })).find((item) => String(item.user._id) === idText) || null;
+  const entry = listed;
   const audience = entry?.audience || (user.role === 'client' ? 'client' : 'professional');
   const activeSub = audience === 'client' ? clientSub : proSub;
   const latestPayment = payments.find((p) => Number(p.amount_cents || 0) > 0) || null;
   const lastPlan = lastPlanFor({ audience, sub: activeSub, payment: latestPayment, state }) || { plan: '', billing_period: '', paid_at: null, amount: null, source: '' };
+  if (entry) {
+    entry.last_step = state?.last_step || '';
+    entry.expired_sent = state?.last_step === 'renewal_expired' || deliveries.some((row) => String(row.idempotency_key || '').startsWith('renewal:expired:') && row.status === 'sent');
+  }
   const autoAction = entry ? nextRenewalAction(entry, cfg, now) : null;
-  const override = phaseOverrideKey(state);
-  const nextAction = override && entry ? stepForPhase(override, entry, cfg, now, autoAction) : autoAction;
   const autoPhase = entry ? phaseForEntry(entry, autoAction || state?.last_step || '') : phaseMetaFor(state?.last_step || 1);
-  const phaseMeta = applyPhaseOverride(autoPhase, state);
+  const nextAction = pendingRenewalStep(autoAction, state?.last_step);
+  let phaseMeta = autoPhase;
+  if (entry && !isCurrentPhaseMember({ ...entry, last_step: state?.last_step || '', display_only: Boolean(entry.display_only) }, cfg)) {
+    phaseMeta = { phase: 0, key: '', label: entry.kind === 'trial_ended' ? 'Trial ended before tracking' : 'Not in a send phase' };
+  }
 
   const legacySteps = await legacyUpgradeSteps(deliveries);
   const sentEmails = deliveries.map((d) => {
@@ -527,9 +712,9 @@ export async function renewalContactDetail(userId, now = new Date()) {
       user_id: idText,
       first_name: user.first_name || '',
       last_name: user.last_name || '',
-      name: [user.first_name, user.last_name].filter(Boolean).join(' ').trim(),
+      name: identities.get(email)?.name || [user.first_name, user.last_name].filter(Boolean).join(' ').trim(),
       email,
-      phone: user.phone || professionalProfile?.phone || '',
+      phone: identities.get(email)?.phone || user.phone || professionalProfile?.phone || '',
       role: user.role || '',
       role_label: ROLE_LABELS[user.role] || user.role || 'Member',
       is_active: user.is_active !== false,
@@ -547,7 +732,7 @@ export async function renewalContactDetail(userId, now = new Date()) {
     },
     subscription: {
       audience,
-      status: activeSub?.status || (trialEnd ? 'free_trial' : 'none'),
+      status: entry?.kind === 'expired' ? 'expired' : (activeSub?.status || (trialEnd ? 'free_trial' : 'none')),
       tier: entry?.tier || lastPlan.plan || '',
       billing_period: activeSub?.billing_period || lastPlan.billing_period || '',
       cancel_at_period_end: Boolean(activeSub?.cancel_at_period_end),
@@ -574,13 +759,13 @@ export async function renewalContactDetail(userId, now = new Date()) {
       phase_label: phaseMeta.label,
       days_left: entry?.expires_at ? daysLeftUntil(entry.expires_at, now) : null,
       hold: state?.hold || '',
-      phase_override: override,
-      phase_override_at: override ? state?.phase_override_at || null : null,
-      auto_phase_key: autoPhase.key,
-      auto_phase_label: autoPhase.label,
       nurture_stage: suspended ? 'Removed (account suspended)' : (state?.hold ? HOLD_LABELS[state.hold] : (entry ? nurtureStageFor(entry, state, cfg, now) : 'Not currently enrolled')),
       next_action: suspended || state?.hold ? null : nextAction,
       next_action_label: suspended || state?.hold || !nextAction ? '' : stepLabelFor(nextAction),
+      status_note: renewalSendNote({ hold: state?.hold || '' }, sendStatuses.get(email)),
+      campaigns: sendStatuses.get(email)?.campaigns || [],
+      marketing_week_count: sendStatuses.get(email)?.marketing_week_count || 0,
+      marketing_week_cap: sendStatuses.get(email)?.marketing_week_cap || 3,
       current_stage: state?.current_stage || '',
       last_step: state?.last_step || '',
       exited_at: state?.exited_at || null,
@@ -593,13 +778,3 @@ export async function renewalContactDetail(userId, now = new Date()) {
   };
 }
 
-export async function renewalListedPhase(userId, now = new Date()) {
-  const id = String(userId || '');
-  const [cfg, entries] = await Promise.all([loadRenewalConfig(), loadEligibleRenewalEntries(now, { history: true })]);
-  const entry = entries.find((item) => String(item.user._id) === id);
-  if (!entry) return null;
-  const state = await CampaignRenewalState.findOne({ user_id: entry.user._id }).lean();
-  const daysLeft = entry.expires_at ? daysLeftUntil(entry.expires_at, now) : entry.days_left;
-  const autoAction = nextRenewalAction({ ...entry, days_left: daysLeft }, cfg, now);
-  return applyPhaseOverride(phaseForEntry({ ...entry, days_left: daysLeft }, autoAction || state?.last_step || ''), state).key;
-}

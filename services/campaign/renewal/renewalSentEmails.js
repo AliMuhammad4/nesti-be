@@ -186,7 +186,7 @@ export async function renewalSentEmails({
       opened_at: eng.opened || null,
       clicked_at: eng.clicked || null,
       created_at: d.createdAt,
-      error: d.status === 'failed' || d.status === 'uncertain' ? String(d.last_error || '').slice(0, 220) : '',
+      error: ['failed', 'uncertain', 'queued', 'sending'].includes(d.status) ? String(d.last_error || '').slice(0, 220) : '',
     });
   }
 

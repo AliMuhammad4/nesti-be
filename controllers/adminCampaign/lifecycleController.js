@@ -4,7 +4,6 @@ import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import { postalFooter } from '../../services/campaign/campaignCore.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
-import User from '../../models/User.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import { sendBlockReasons } from '../../services/campaign/campaignEligibility.js';
@@ -77,8 +76,6 @@ async function restartEligibility(campaign, scope) {
   const emails = [];
   const counts = { blocked: 0, signed_up: 0, paid: 0, no_consent: 0, in_other_campaign: 0, stopped_by_admin: 0 };
   const addresses = [...new Set(rows.map((row) => String(row.email || '').toLowerCase()).filter(Boolean))];
-  const accounts = addresses.length ? await User.find({ email: { $in: addresses } }).select('email').lean() : [];
-  const signedUp = new Set(accounts.map((row) => String(row.email || '').toLowerCase()));
   for (const row of rows) {
     if (row.stopped_by_admin) {
       counts.stopped_by_admin += 1;
@@ -88,13 +85,9 @@ async function restartEligibility(campaign, scope) {
       counts.blocked += 1;
       continue;
     }
-    if (signedUp.has(String(row.email || '').toLowerCase())) {
-      counts.signed_up += 1;
-      continue;
-    }
   }
-  const remaining = rows.filter((row) => !row.stopped_by_admin && !blocked.has(row.email) && !signedUp.has(String(row.email || '').toLowerCase()));
-  const reasons = await sendBlockReasons(remaining.map((row) => ({ email: row.email, userId: row.user_id })), { campaignKey: campaign.key, elsewhere: true });
+  const remaining = rows.filter((row) => !row.stopped_by_admin && !blocked.has(row.email));
+  const reasons = await sendBlockReasons(remaining.map((row) => ({ email: row.email, userId: row.user_id })), { campaignKey: campaign.key, elsewhere: true, allowUnpaidAccount: true });
   for (const row of remaining) {
     const reason = reasons.get(String(row.email || '').trim().toLowerCase()) || '';
     if (reason) {
@@ -142,6 +135,16 @@ export async function adminCampaignRestart(req, res) {
   return res.json({ success: true, data: { restarted: result.modifiedCount || 0, skipped: preview.skipped, eligible: emails.length, ...preview.counts, status } });
 }
 
+async function rememberLaunchError(key, message) {
+  if (!key) return;
+  await CampaignRelease.updateOne({ key }, { $set: { last_launch_error: String(message || '').slice(0, 240) } }).catch(() => null);
+}
+
+async function clearLaunchError(key) {
+  if (!key) return;
+  await CampaignRelease.updateOne({ key }, { $set: { last_launch_error: '' } }).catch(() => null);
+}
+
 export async function launchCampaign(campaign) {
   const existing = await CampaignRelease.findOne({ key: campaign.key }).select('status ended').lean();
   if (existing?.status === 'live' && existing.ended) {
@@ -184,20 +187,26 @@ export async function launchCampaign(campaign) {
   if (founder.html.includes('/images/ravinna-report.jpg') && preview.html.includes('/logo/logo.png') && ravi.html.includes('/ravi/hello.webp')) checks.push('absolute_images');
   const required = ['eleven_steps', 'unsubscribe', 'postal', 'tracked_links', 'name_fallback', 'annual_terms', 'absolute_images'];
   const missing = required.filter((id) => !checks.includes(id));
-  if (missing.length) return { ok: false, status: 400, message: 'Launch checks failed.', data: { checks, missing } };
+  if (missing.length) {
+    await rememberLaunchError(campaign.key, 'Launch checks failed.');
+    return { ok: false, status: 400, message: 'Launch checks failed.', data: { checks, missing } };
+  }
   const release = await CampaignRelease.findOneAndUpdate(
     { key: campaign.key },
-    { $set: { status: 'live', paused: false, checks, launched_at: new Date() } },
+    { $set: { status: 'live', paused: false, checks, launched_at: new Date(), last_launch_error: '' } },
     { upsert: true, new: true },
   );
   if (campaign.import_batch) {
     try {
       const enrollment = await enrollCampaignContacts(campaign, release);
+      await clearLaunchError(campaign.key);
       return { ok: true, release, enrollment };
     } catch {
+      await rememberLaunchError(campaign.key, 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.');
       return { ok: false, status: 409, message: 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.', data: { enrollment_incomplete: true } };
     }
   }
+  await clearLaunchError(campaign.key);
   return { ok: true, release };
 }
 

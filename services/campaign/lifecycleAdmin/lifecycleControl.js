@@ -17,7 +17,7 @@ const DELIVERY_PATTERNS = {
   trial_sequence: /^trial-(pro|client|ended|ending)-/,
   free_profile: /^onboarding:/,
   weekly_marketing: /^weekly:/,
-  behavioral_automation: /^(behavior:|checkout-recovery:)/,
+  behavioral_automation: /^(behavior:|checkout-recovery:|inactive(-return)?:)/,
 };
 
 export function lifecycleDeliveryFilter(key) {
@@ -35,7 +35,7 @@ export function lifecycleEventCampaignIds(key) {
   if (k === 'trial_sequence') return ['trial_sequence'];
   if (k === 'free_profile') return ['free_profile'];
   if (k === 'weekly_marketing') return ['weekly_monday', 'weekly_wednesday', 'weekly_friday', 'weekly_founder', 'weekly_marketing'];
-  if (k === 'behavioral_automation') return ['behavioral', 'checkout_recovery', 'behavioral_automation'];
+  if (k === 'behavioral_automation') return ['behavioral', 'checkout_recovery', 'behavioral_automation', 'inactive'];
   return [];
 }
 
@@ -59,6 +59,7 @@ export function lifecycleStepFromKey(key, idempotencyKey, eventStep = '') {
   }
   if (k === 'behavioral_automation') {
     if (parts[0] === 'checkout-recovery') return 'abandoned_checkout';
+    if (parts[0] === 'inactive' || parts[0] === 'inactive-return') return 'inactive_14d';
     const text = String(parts[1] || eventStep || '').toLowerCase();
     if (text.includes('incomplete')) return 'incomplete_profile';
     if (text.includes('new_match')) return 'new_potential_match';

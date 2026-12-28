@@ -8,6 +8,23 @@ import { supportEmail } from '../constants/support.js';
 const EMAIL_ICON_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../frontend/public/email');
 const EMAIL_ICONS = ['home', 'message', 'calendar', 'chart', 'check'];
 
+const ICON_DATA_URIS = Object.fromEntries(await Promise.all(EMAIL_ICONS.map(async (name) => {
+  try {
+    return [name, `data:image/png;base64,${(await readFile(path.join(EMAIL_ICON_DIR, `icon-${name}.png`))).toString('base64')}`];
+  } catch {
+    return [name, ''];
+  }
+})));
+
+function withInlineIconSources(html) {
+  let out = String(html || '');
+  for (const name of EMAIL_ICONS) {
+    out = out.replace(new RegExp(`src="(?:https?://[^"/]+)?/email/icon-${name}\\.png"`, 'g'), `src="cid:nesti-icon-${name}"`);
+    if (ICON_DATA_URIS[name]) out = out.replaceAll(`src="${ICON_DATA_URIS[name]}"`, `src="cid:nesti-icon-${name}"`);
+  }
+  return out;
+}
+
 async function inlineIconAttachments(html) {
   const needed = EMAIL_ICONS.filter((name) => String(html || '').includes(`cid:nesti-icon-${name}`));
   return Promise.all(needed.map(async (name) => ({
@@ -119,7 +136,7 @@ const sendEmail = async (options) => {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const controller = idempotencyKey ? new AbortController() : null;
-        const html = options.htmlMessage || `<p>${escapeHtml(options.message)}</p>`;
+        const html = withInlineIconSources(options.htmlMessage || `<p>${escapeHtml(options.message)}</p>`);
         const attachments = await inlineIconAttachments(html);
         const payload = {
           from: getFromAddress(),

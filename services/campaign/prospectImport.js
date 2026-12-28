@@ -16,6 +16,7 @@ const ROLE_ALIASES = {
   investor: 'client',
   buyer: 'client',
   home_buyer: 'client',
+  seller: 'client',
 };
 
 export function normalizeImportRow(row = {}, now = Date.now()) {

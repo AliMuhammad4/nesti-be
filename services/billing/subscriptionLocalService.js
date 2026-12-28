@@ -16,10 +16,19 @@ import {
 export const FREE_TRIAL_DAYS = 3;
 
 export async function markSubscriptionStripeStateExpired(userId) {
+  // Keep the plan and end date that just finished, so renewal Contacts can still show the last subscription.
+  const previous = await Subscription.findOne({ user_id: userId }).select('plan_key billing_period current_period_end last_purchase').lean();
+  const keep = {};
+  if (previous?.current_period_end) keep.last_period_end = previous.current_period_end;
+  if (previous?.plan_key && !previous?.last_purchase?.plan_key) {
+    keep['last_purchase.plan_key'] = previous.plan_key;
+    keep['last_purchase.billing_period'] = previous.billing_period || '';
+  }
   return Subscription.findOneAndUpdate(
     { user_id: userId },
     {
       $set: {
+        ...keep,
         stripe_customer_id: '',
         stripe_subscription_id: '',
         stripe_price_id: '',

@@ -4,6 +4,7 @@ import ClientSubscription from '../../models/ClientSubscription.js';
 import SubscriptionPayment from '../../models/SubscriptionPayment.js';
 import CheckoutIntent from '../../models/CheckoutIntent.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
+import CampaignEvent from '../../models/CampaignEvent.js';
 import { readCampaignToken } from './campaignCore.js';
 
 const ID_PATTERN = /^[a-f0-9]{24}$/i;
@@ -78,7 +79,46 @@ async function touchForUser(userId, before, meta = {}) {
   return { campaign_id: acquisition.campaign_id, step_id: acquisition.step_id || '', variant: acquisition.variant || '', link: acquisition.link || '' };
 }
 
+const RENEWAL_ATTRIBUTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+async function recentRenewalTouch(userId, before) {
+  if (!userId) return null;
+  const end = new Date(before);
+  if (Number.isNaN(end.getTime())) return null;
+  const user = await User.findById(userId).select('email').lean();
+  const email = String(user?.email || '').trim().toLowerCase();
+  if (!email) return null;
+  const since = new Date(end.getTime() - RENEWAL_ATTRIBUTION_MS);
+  const event = await CampaignEvent.findOne({
+    campaign_id: 'subscription_renewal',
+    email,
+    kind: { $in: ['sent', 'clicked', 'queued'] },
+    createdAt: { $gte: since, $lte: end },
+  }).sort({ createdAt: -1 }).select('step_id variant createdAt occurred_at').lean();
+  if (!event) return null;
+  return { step_id: event.step_id || '', variant: event.variant || 'a', at: new Date(event.createdAt || event.occurred_at) };
+}
+
+async function paymentTouch(userId, before, meta = {}) {
+  const renewal = await recentRenewalTouch(userId, before);
+  if (renewal) {
+    const intent = userId
+      ? await CheckoutIntent.findOne({ user_id: userId, campaign_id: { $gt: '' }, createdAt: { $lte: before } })
+        .sort({ updatedAt: -1 })
+        .select('campaign_id updatedAt createdAt')
+        .lean()
+      : null;
+    const intentAt = intent ? new Date(intent.updatedAt || intent.createdAt || 0).getTime() : 0;
+    const fresherAcquisition = intent && intent.campaign_id !== 'subscription_renewal' && intentAt > renewal.at.getTime();
+    if (!fresherAcquisition) {
+      return { campaign_id: 'subscription_renewal', step_id: renewal.step_id, variant: renewal.variant, link: '' };
+    }
+  }
+  return touchForUser(userId, before, meta);
+}
+
 async function settlePaidUser(userId, amountCents) {
+
   if (!userId) return;
   await CheckoutIntent.updateMany({ user_id: userId, status: 'open' }, { $set: { status: amountCents > 0 ? 'paid' : 'closed' } });
   if (amountCents <= 0) return;
@@ -103,7 +143,7 @@ export async function recordPaidInvoice(invoice) {
   const paidAt = new Date();
   const amountCents = Number(invoice.amount_paid || 0);
   const billingReason = String(invoice.billing_reason || '');
-  const touch = await touchForUser(userId, paidAt, meta);
+  const touch = await paymentTouch(userId, paidAt, meta);
   const audience = professional ? 'professional' : client ? 'client' : meta.audience === 'client' || meta.tier ? 'client' : meta.plan_key ? 'professional' : 'client';
   const row = await SubscriptionPayment.findOneAndUpdate(
     { stripe_invoice_id: invoiceId },
@@ -163,7 +203,7 @@ export async function backfillPaymentAttribution({ customerId = '', limit = 50 }
       if (payer?.professional) set.audience = 'professional';
     }
     if (!row.campaign_id) {
-      const touch = await touchForUser(userId, row.paid_at || row.createdAt || new Date());
+      const touch = await paymentTouch(userId, row.paid_at || row.createdAt || new Date());
       if (touch) Object.assign(set, { campaign_id: touch.campaign_id, step_id: touch.step_id, variant: touch.variant, link: touch.link });
     }
     if (!row.revenue_kind) set.revenue_kind = await revenueKind(userId, Number(row.amount_cents || 0), row.billing_reason || '', row.paid_at || row.createdAt || new Date());

@@ -1,6 +1,6 @@
 import { normalizeEmailStyle, publishedContent } from '../../services/campaign/campaignMail.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
-import { isSuppressed } from '../../services/campaign/campaignLedger.js';
+import EmailSuppression from '../../models/EmailSuppression.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
 import CampaignTemplate from '../../models/CampaignTemplate.js';
 import { defaultCampaignContent } from '../../services/campaign/campaignCopy.js';
@@ -48,9 +48,9 @@ export async function blockedEmails(emails) {
   if (!emails.length) return blocked;
   const [events, suppressions] = await Promise.all([
     CampaignEvent.find({ email: { $in: emails }, kind: { $in: ['unsubscribed', 'bounced', 'complained'] } }).select('email').lean(),
-    Promise.all(emails.map(async (email) => ((await isSuppressed(email)) ? email : ''))),
+    EmailSuppression.find({ email: { $in: emails.map((email) => String(email || '').toLowerCase()) } }).select('email').lean(),
   ]);
   for (const row of events) blocked.add(String(row.email || '').toLowerCase());
-  for (const email of suppressions) if (email) blocked.add(email);
+  for (const row of suppressions) if (row.email) blocked.add(String(row.email).toLowerCase());
   return blocked;
 }

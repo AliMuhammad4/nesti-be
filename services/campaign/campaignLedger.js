@@ -58,7 +58,41 @@ export async function optOutMarketingEmail(email, source = 'campaign') {
   return true;
 }
 
+export async function journeyCampaignOrigin(delivery) {
+  if (delivery?.source !== 'campaign_journey') return null;
+  const key = String(delivery.idempotency_key || '');
+  if (!key || key.startsWith('renewal:')) return null;
+  const fields = 'campaign_id step_id variant cycle';
+  const email = String(delivery.recipient || '').trim().toLowerCase();
+  let queued = await CampaignEvent.findOne({ kind: 'queued', detail: key }).sort({ createdAt: -1 }).select(fields).lean();
+  if (!queued && email && (key.startsWith('inactive:') || key.startsWith('inactive-return:'))) {
+    queued = await CampaignEvent.findOne({
+      kind: 'queued',
+      email,
+      campaign_id: 'inactive',
+      step_id: key.startsWith('inactive-return:') ? 'inactive_return' : 'inactive',
+    }).sort({ createdAt: -1 }).select(fields).lean();
+  }
+  if (!queued?.campaign_id) return null;
+  let cycle = Number(queued.cycle) || 0;
+  if (!cycle) {
+    const parts = key.split(':');
+    const stamp = [...parts].reverse().find((part) => /^\d{10,}$/.test(part));
+    const day = parts.find((part) => /^\d{4}-\d{2}(-\d{2})?$/.test(part));
+    if (stamp) cycle = Number(stamp);
+    else if (day) cycle = Number(day.replace(/-/g, ''));
+  }
+  return {
+    campaign_id: queued.campaign_id,
+    step_id: queued.step_id || '',
+    variant: queued.variant || 'a',
+    cycle,
+    email,
+  };
+}
+
 export async function recordCampaignEvent(fields) {
+
   try {
     return await CampaignEvent.create({
       campaign_id: fields.campaign_id || '',

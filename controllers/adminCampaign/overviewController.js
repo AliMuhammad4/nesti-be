@@ -169,17 +169,45 @@ export async function adminCampaignAnalytics(req, res) {
   if (!campaign) return campaignNotFound(res);
   const keys = all ? known.map((item) => item.key) : [campaign.key];
   const paged = ['page', 'limit', 'search', 'status'].some((name) => req.query[name] !== undefined);
+  const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 30));
+  const filters = {
+    days,
+    startDate: req.query.start_date || null,
+    endDate: req.query.end_date || null,
+    profession: String(req.query.profession || '').trim(),
+    subscriptionTier: String(req.query.subscription_tier || '').trim(),
+    accountType: String(req.query.account_type || '').trim(),
+  };
+  const pageLimit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+  const pageNumber = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const search = String(req.query.search || '').trim().slice(0, 80).toLowerCase();
+  const statusFilter = ['sent', 'queued', 'not_sent', 'invalid'].includes(req.query.status) ? req.query.status : 'all';
+  const nameMatch = search ? { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } : null;
+  const namedEmails = nameMatch
+    ? [...new Set((await Promise.all([
+      User.find({ $or: [{ first_name: nameMatch }, { last_name: nameMatch }, { email: nameMatch }] }).select('email').limit(200).lean(),
+      ProspectContact.find({ $or: [{ first_name: nameMatch }, { last_name: nameMatch }, { email: nameMatch }] }).select('email').limit(200).lean(),
+      EnterpriseInquiry.find({ $or: [{ full_name: nameMatch }, { email: nameMatch }] }).select('email').limit(200).lean(),
+      EmailCampaignEnrollment.find({ campaign_key: { $in: keys }, $or: [{ first_name: nameMatch }, { email: nameMatch }] }).select('email').limit(200).lean(),
+    ])).flat().map((row) => String(row.email || '').toLowerCase()).filter(Boolean))]
+    : [];
   const [stats, events] = await Promise.all([
-    campaignStats(keys, { historyLimit: paged ? Number.MAX_SAFE_INTEGER : 100, known }),
+    campaignStats(keys, {
+      historyLimit: paged ? pageLimit : 100,
+      historyPage: paged ? pageNumber : 1,
+      historySearch: paged ? search : '',
+      historyEmails: paged ? namedEmails : [],
+      historyStatus: paged && statusFilter !== 'invalid' ? statusFilter : 'all',
+      known,
+      ...filters,
+    }),
     CampaignEvent.aggregate([
       { $match: { campaign_id: { $in: keys } } },
       { $group: { _id: { step: '$step_id', variant: '$variant', kind: '$kind' }, count: { $sum: 1 } } },
     ]),
   ]);
   if (!paged) return res.json({ success: true, data: { events, totals: stats.totals, roles: stats.roles, by_role: stats.by_role, variants: stats.variants, steps: stats.steps, daily: stats.daily, history: stats.history, total_sends: stats.total_sends } });
-  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
-  const search = String(req.query.search || '').trim().slice(0, 80).toLowerCase();
-  const statusFilter = ['sent', 'queued', 'not_sent', 'invalid'].includes(req.query.status) ? req.query.status : 'all';
+  const limit = pageLimit;
   const emailSyntaxOk = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(value || '').trim());
   const isInvalidSend = (row) => {
     if (!emailSyntaxOk(row.email)) return true;
@@ -188,18 +216,10 @@ export async function adminCampaignAnalytics(req, res) {
     return row.status === 'failed' && /(invalid|syntax|recipient|no such|does not exist|not found|undeliverable|unknown user|mailbox|domain|bad email|rejected|bounce)/i.test(err);
   };
   const annotated = stats.history.map((row) => ({ ...row, invalid_email: isInvalidSend(row) }));
-  const statusFiltered = statusFilter === 'all'
-    ? annotated
-    : statusFilter === 'not_sent'
-      ? annotated.filter((row) => row.status === 'failed' || row.status === 'bounced' || row.invalid_email)
-      : statusFilter === 'invalid'
-        ? annotated.filter((row) => row.invalid_email)
-        : annotated.filter((row) => row.status === statusFilter);
+  const statusFiltered = statusFilter === 'invalid' ? annotated.filter((row) => row.invalid_email) : annotated;
   const notSentEmails = [...new Set(annotated.filter((row) => row.status === 'failed' || row.status === 'bounced' || row.invalid_email).map((row) => String(row.email || '').toLowerCase()).filter(Boolean))];
   const invalidEmails = [...new Set(annotated.filter((row) => row.invalid_email).map((row) => String(row.email || '').toLowerCase()).filter(Boolean))];
-  const pagesBefore = Math.max(1, Math.ceil(statusFiltered.length / limit));
-  const pageBefore = Math.min(pagesBefore, Math.max(1, parseInt(req.query.page, 10) || 1));
-  const sliceForLookup = search ? statusFiltered : statusFiltered.slice((pageBefore - 1) * limit, pageBefore * limit);
+  const sliceForLookup = statusFiltered;
   const emails = [...new Set(sliceForLookup.map((row) => String(row.email || '').toLowerCase()))];
   const [enrollments, prospects, inquiries, accountsByEmail] = emails.length ? await Promise.all([
     EmailCampaignEnrollment.find({ campaign_key: { $in: keys }, email: { $in: emails } }).select('campaign_key email first_name user_id').lean(),
@@ -225,11 +245,10 @@ export async function adminCampaignAnalytics(req, res) {
     const name = (prospect ? [prospect.first_name, prospect.last_name].filter(Boolean).join(' ') : '') || (inquiryBy.get(email) && inquiryBy.get(email).full_name) || (enrollment && enrollment.first_name) || (account ? [account.first_name, account.last_name].filter(Boolean).join(' ') : '');
     return { ...row, name };
   });
-  const matched = search ? named.filter((row) => String(row.email || '').toLowerCase().includes(search) || String(row.name || '').toLowerCase().includes(search)) : named;
-  const totalMatched = search ? matched.length : statusFiltered.length;
+  const history = search ? named.filter((row) => String(row.email || '').toLowerCase().includes(search) || String(row.name || '').toLowerCase().includes(search)) : named;
+  const totalMatched = stats.history_total ?? history.length;
   const pages = Math.max(1, Math.ceil(totalMatched / limit));
-  const page = Math.min(pages, Math.max(1, parseInt(req.query.page, 10) || 1));
-  const history = search ? matched.slice((page - 1) * limit, page * limit) : named;
+  const page = Math.min(pages, pageNumber);
   return res.json({ success: true, data: { events, totals: stats.totals, roles: stats.roles, by_role: stats.by_role, variants: stats.variants, steps: stats.steps, daily: stats.daily, history, total_sends: stats.total_sends, history_total: totalMatched, history_page: page, history_pages: pages, history_limit: limit, not_sent_emails: notSentEmails, invalid_emails: invalidEmails } });
 }
 

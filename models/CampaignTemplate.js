@@ -10,12 +10,16 @@ const campaignTemplateSchema = new mongoose.Schema({
   preheader: { type: String, default: '' },
   body: { type: String, default: '' },
   cta: { type: String, default: '' },
+  cta_path: { type: String, default: '' },
+  schedule_days: { type: Number, default: null },
+  schedule_note: { type: String, default: '' },
   style: {
     heading_font: { type: String, default: 'sans' },
     heading_size: { type: Number, default: 32 },
     body_size: { type: Number, default: 15 },
     accent: { type: String, default: 'forest' },
     header: { type: String, default: 'band' },
+    image_url: { type: String, default: '' },
   },
 }, { timestamps: true });
 

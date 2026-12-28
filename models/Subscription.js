@@ -67,6 +67,10 @@ const subscriptionSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    last_period_end: {
+      type: Date,
+      default: null,
+    },
     cancel_at_period_end: {
       type: Boolean,
       default: false,

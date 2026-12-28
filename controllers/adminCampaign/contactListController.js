@@ -8,7 +8,7 @@ import SubscriptionPayment from '../../models/SubscriptionPayment.js';
 async function enrichAccountFlags(items) {
   const emails = [...new Set(items.map((row) => normalEmail(row.email)).filter(Boolean))];
   if (!emails.length) return items;
-  const users = await User.find({ email: { $in: emails } }).select('_id email').lean();
+  const users = await User.find({ email: { $in: emails } }).select('_id email profile_image').lean();
   const userByEmail = new Map(users.map((row) => [normalEmail(row.email), row]));
   const userIds = users.map((row) => row._id);
   const paidIds = userIds.length
@@ -18,7 +18,7 @@ async function enrichAccountFlags(items) {
     const account = userByEmail.get(normalEmail(row.email));
     const paying = Boolean((account && paidIds.has(String(account._id))) || row.stop_reason === 'paid');
     const signedUp = Boolean(account || paying || row.stop_reason === 'signed_up');
-    return { ...row, signed_up: signedUp, paying };
+    return { ...row, signed_up: signedUp, paying, profile_image: account?.profile_image || '' };
   });
 }
 import EmailDelivery from '../../models/EmailDelivery.js';

@@ -16,7 +16,9 @@ import logger from '../utils/logger.js';
 import { CAMPAIGN_LANE_SOURCES, MARKETING_SOURCES, parseCampaignDeliveryKey, unsubscribeToken } from '../services/campaign/campaignCore.js';
 import { nextWeekdayWindow, zoneForRegion } from '../services/campaign/campaignSchedule.js';
 import { absoluteAppUrl } from '../services/email/publicAppOrigin.js';
-import { isSuppressed } from '../services/campaign/campaignLedger.js';
+import { isSuppressed, journeyCampaignOrigin, recordCampaignEvent } from '../services/campaign/campaignLedger.js';
+import { isRenewalDelivery, parseRenewalDeliveryKey, renewalDispatchState } from '../services/campaign/renewalCampaign.js';
+import { lifecycleDispatchState } from '../services/campaign/lifecycleAdmin/lifecycleControl.js';
 import { isNurtureSuppressed, salesLeadUnsubscribeUrl } from '../services/nurture/nurtureUnsubscribe.js';
 import { auditCollapsedNurtureKeys } from '../services/nurture/nurtureSendLog.js';
 import { recordLeadKpiEvent } from '../services/analytics/leadKpiService.js';
@@ -534,6 +536,15 @@ async function dropDelivery(delivery, reason) {
 }
 
 export async function deliverOutboxEmail(delivery) {
+  if (isRenewalDelivery(delivery)) {
+    const renewal = await renewalDispatchState(delivery);
+    if (renewal.state === 'stopped' || renewal.state === 'stale') return dropDelivery(delivery, renewal.reason);
+    if (renewal.state === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), renewal.reason);
+  }
+  const lifecycle = await lifecycleDispatchState(delivery);
+  if (lifecycle === 'stopped') return dropDelivery(delivery, 'This campaign is stopped.');
+  if (lifecycle === 'converted') return dropDelivery(delivery, 'The recipient is now on a paid plan.');
+  if (lifecycle === 'paused') return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), 'This campaign is paused.');
   const releaseState = await campaignReleaseState(delivery);
   if (releaseState === 'ended') return dropDelivery(delivery, 'The campaign ended.');
   if (releaseState === 'missing') return dropDelivery(delivery, 'The campaign no longer exists.');
@@ -578,7 +589,29 @@ export async function deliverOutboxEmail(delivery) {
   }
   if (result?.success) {
     const saved = await applyOutcome(delivery, { status: 'sent', provider_message_id: String(result.id || ''), last_error: '', lease_until: null }, 'sent');
-    if (saved) logger.info(`Email outbox sent this email. ${outboxLabel(delivery)} Attempt ${Number(delivery.attempt_count || 1)}.`);
+    if (saved) {
+      logger.info(`Email outbox sent this email. ${outboxLabel(delivery)} Attempt ${Number(delivery.attempt_count || 1)}.`);
+      const origin = delivery.source === 'campaign'
+        ? parseCampaignDeliveryKey(delivery.idempotency_key)
+        : isRenewalDelivery(delivery)
+          ? parseRenewalDeliveryKey(delivery.idempotency_key)
+          : delivery.source === 'campaign_journey'
+            ? await journeyCampaignOrigin(delivery).catch(() => null)
+            : null;
+      if (origin?.campaign_id) {
+        await recordCampaignEvent({
+          campaign_id: origin.campaign_id,
+          step_id: origin.step_id || '',
+          variant: origin.variant || 'a',
+          email: delivery.recipient,
+          kind: 'sent',
+          message_id: String(result.id || ''),
+          detail: delivery.idempotency_key,
+          occurred_at: new Date(),
+          cycle: origin.cycle || 0,
+        }).catch(() => null);
+      }
+    }
     return saved ? 'sent' : 'lost';
   }
   const retryUntilExpired = delivery.source === RESET_SOURCE;

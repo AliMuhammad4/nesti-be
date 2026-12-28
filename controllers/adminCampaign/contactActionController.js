@@ -22,7 +22,7 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
   const eligible = prospects.filter((row) => consentIsCurrent(row, now));
   const emails = eligible.map((row) => normalEmail(row.email)).filter(Boolean);
   const [existing, users, optedOut, inquiries, blocked, elsewhere] = emails.length ? await Promise.all([
-    EmailCampaignEnrollment.find({ campaign_key: campaign.key, email: { $in: emails } }).select('email').lean(),
+    EmailCampaignEnrollment.find({ campaign_key: campaign.key, email: { $in: emails } }).select('email status stop_reason').lean(),
     User.find({ email: { $in: emails } }).select('email').lean(),
     EnterpriseInquiry.find({ email: { $in: emails }, email_opted_out: true }).select('email').lean(),
     EnterpriseInquiry.find({ email: { $in: emails } }).select('email _id').lean(),
@@ -30,7 +30,8 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
     EmailCampaignEnrollment.find({ campaign_key: { $ne: campaign.key }, email: { $in: emails }, status: { $in: OPEN_ENROLLMENT } }).select('email').lean(),
   ]) : [[], [], [], [], new Set(), []];
   const elsewhereSet = new Set(elsewhere.map((row) => String(row.email || '').toLowerCase()));
-  const enrolledSet = new Set(existing.map((row) => row.email));
+  const enrolledSet = new Set(existing.filter((row) => !(row.status === 'stopped' && row.stop_reason === 'campaign_ended')).map((row) => row.email));
+  const endedSet = new Set(existing.filter((row) => row.status === 'stopped' && row.stop_reason === 'campaign_ended').map((row) => normalEmail(row.email)));
   const userSet = new Set(users.map((row) => String(row.email || '').toLowerCase()));
   const optedOutSet = new Set(optedOut.map((row) => String(row.email || '').toLowerCase()));
   const inquiryBy = new Map(inquiries.map((row) => [String(row.email || '').toLowerCase(), row._id]));
@@ -43,6 +44,10 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
     const email = normalEmail(row.email);
     if (!email || seen.has(email)) continue;
     seen.add(email);
+    if (endedSet.has(email)) {
+      skipped.already_in_campaign += 1;
+      continue;
+    }
     if (enrolledSet.has(email)) {
       skipped.already_in_campaign += 1;
       continue;
@@ -257,19 +262,28 @@ function escapeRegex(value) {
 
 export async function adminRemoveInvalidContacts(req, res) {
   const raw = Array.isArray(req.body?.emails) ? req.body.emails : req.body?.email ? [req.body.email] : [];
-  const emails = [...new Set(raw.map((item) => normalEmail(item)).filter(Boolean))].slice(0, 500);
+  const emails = [...new Set(raw.map((item) => normalEmail(item)).filter(Boolean))];
   if (!emails.length) {
     return res.status(400).json({ success: false, message: 'Provide at least one contact email to remove.' });
   }
-  const ci = { $in: emails.map((email) => new RegExp(`^${escapeRegex(email)}$`, 'i')) };
-  const keyMatch = { $regex: `^campaign:[^:]+:[^:]+:(${emails.map(escapeRegex).join('|')}):[^:]+`, $options: 'i' };
-  const accounts = new Set((await User.find({ email: ci }).select('email').lean()).map((row) => normalEmail(row.email)));
-  const [enrollmentRes, prospectRes, deliveryRes, eventRes] = await Promise.all([
-    EmailCampaignEnrollment.deleteMany({ email: ci }),
-    ProspectContact.deleteMany({ email: ci }),
-    EmailDelivery.deleteMany({ $or: [{ recipient: ci, source: 'campaign' }, { idempotency_key: keyMatch }] }),
-    CampaignEvent.deleteMany({ email: ci }),
-  ]);
+  const totals = { enrollments: 0, prospects: 0, deliveries: 0, events: 0 };
+  const accounts = new Set();
+  for (let offset = 0; offset < emails.length; offset += 500) {
+    const chunk = emails.slice(offset, offset + 500);
+    const ci = { $in: chunk.map((email) => new RegExp(`^${escapeRegex(email)}$`, 'i')) };
+    const keyMatch = { $regex: `^campaign:[^:]+:[^:]+:(${chunk.map(escapeRegex).join('|')}):[^:]+`, $options: 'i' };
+    for (const row of await User.find({ email: ci }).select('email').lean()) accounts.add(normalEmail(row.email));
+    const [enrollmentRes, prospectRes, deliveryRes, eventRes] = await Promise.all([
+      EmailCampaignEnrollment.deleteMany({ email: ci }),
+      ProspectContact.deleteMany({ email: ci }),
+      EmailDelivery.deleteMany({ $or: [{ recipient: ci, source: 'campaign' }, { idempotency_key: keyMatch }] }),
+      CampaignEvent.deleteMany({ email: ci }),
+    ]);
+    totals.enrollments += enrollmentRes.deletedCount || 0;
+    totals.prospects += prospectRes.deletedCount || 0;
+    totals.deliveries += deliveryRes.deletedCount || 0;
+    totals.events += eventRes.deletedCount || 0;
+  }
   let suppressed = 0;
   for (const email of emails) {
     const result = await EmailSuppression.updateOne(
@@ -283,10 +297,10 @@ export async function adminRemoveInvalidContacts(req, res) {
     success: true,
     data: {
       removed: emails.length,
-      enrollments_removed: enrollmentRes.deletedCount || 0,
-      prospects_removed: prospectRes.deletedCount || 0,
-      deliveries_removed: deliveryRes.deletedCount || 0,
-      events_removed: eventRes.deletedCount || 0,
+      enrollments_removed: totals.enrollments,
+      prospects_removed: totals.prospects,
+      deliveries_removed: totals.deliveries,
+      events_removed: totals.events,
       suppressed,
       accounts_kept: accounts.size,
     },

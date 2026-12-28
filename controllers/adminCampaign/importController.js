@@ -79,6 +79,7 @@ export async function adminImportProspects(req, res) {
   let failed = 0;
   const skipped = { email: 0, suppressed: 0, role: 0, consent: 0 };
   const byRole = { agent: 0, mortgage_broker: 0, lawyer: 0, client: 0 };
+  const seenInRequest = new Set();
   if (previewOnly) {
     const seen = new Set();
     for (const row of rows) {
@@ -114,6 +115,8 @@ export async function adminImportProspects(req, res) {
       continue;
     }
     const known = knownByEmail.get(parsed.email) || null;
+    if (seenInRequest.has(parsed.email)) continue;
+    seenInRequest.add(parsed.email);
     const inCampaign = activeSet.has(parsed.email);
     const enrolled = !known && inCampaign;
     if (inCampaign) alreadyInCampaign += 1;
@@ -128,6 +131,10 @@ export async function adminImportProspects(req, res) {
       if (!known) {
         patch.role = parsed.role;
         patch.source = 'import';
+      }
+      if (!inCampaign) {
+        const target = await targetFor(parsed.role);
+        if (target?.campaign?.import_batch) patch.import_batch = target.campaign.import_batch;
       }
       if (Object.keys(patch).length) await ProspectContact.updateOne({ email: parsed.email }, { $set: patch }, { upsert: true });
       knownByEmail.set(parsed.email, { ...(known || {}), email: parsed.email, consent_basis: known?.consent_basis || parsed.basis, consent_at: known?.consent_at || parsed.consentAt });

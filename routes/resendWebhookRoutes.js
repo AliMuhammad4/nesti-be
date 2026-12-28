@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import express from 'express';
-import { suppressEmail, recordCampaignEvent } from '../services/campaign/campaignLedger.js';
+import { suppressEmail, journeyCampaignOrigin, recordCampaignEvent } from '../services/campaign/campaignLedger.js';
 import { parseDeliveryKey } from '../services/campaign/campaignStats.js';
 import CampaignEvent from '../models/CampaignEvent.js';
 import EmailDelivery from '../models/EmailDelivery.js';
@@ -36,8 +36,13 @@ function verifySignature(raw, req) {
 
 async function campaignSource(messageId) {
   if (!messageId) return null;
-  const delivery = await EmailDelivery.findOne({ provider_message_id: messageId }).select('idempotency_key source').lean();
+  const delivery = await EmailDelivery.findOne({ provider_message_id: messageId }).select('idempotency_key source recipient').lean();
   if (delivery?.source === 'campaign') return parseDeliveryKey(delivery.idempotency_key);
+  if (delivery?.source === 'campaign_journey' && String(delivery.idempotency_key || '').startsWith('renewal:')) {
+    const { parseRenewalDeliveryKey } = await import('../services/campaign/renewalCampaign.js');
+    return parseRenewalDeliveryKey(delivery.idempotency_key);
+  }
+  if (delivery?.source === 'campaign_journey') return journeyCampaignOrigin(delivery).catch(() => null);
   if (delivery) return null;
   const sent = await CampaignEvent.findOne({ message_id: messageId, kind: 'sent' }).select('campaign_id step_id variant email cycle').lean();
   return sent ? { campaign_id: sent.campaign_id, step_id: sent.step_id, variant: sent.variant, email: sent.email, cycle: sent.cycle || 0 } : null;
@@ -70,11 +75,7 @@ router.post('/', async (req, res) => {
   let recorded = 0;
   for (const email of addresses) {
     if (negative) await suppressEmail(email, kind === 'complained' ? 'complaint' : 'bounce', 'resend');
-    let origin = source;
-    if (!origin && negative) {
-      const last = await CampaignEvent.findOne({ email, kind: 'queued', campaign_id: { $ne: '' } }).sort({ createdAt: -1 }).select('campaign_id step_id variant').lean();
-      origin = last || { campaign_id: '', step_id: '', variant: 'a' };
-    }
+    const origin = source || (negative ? { campaign_id: '', step_id: '', variant: 'a' } : null);
     if (!origin) continue;
     if (messageId && await CampaignEvent.exists({ message_id: messageId, kind, email })) continue;
     await recordCampaignEvent({

@@ -56,14 +56,22 @@ export function unsubscribeUrlFor(email) {
   return absoluteAppUrl(`/unsubscribe?token=${encodeURIComponent(unsubscribeToken(email))}`);
 }
 
-export function postalFooter({ unsubscribeUrl = '' } = {}) {
+export function preferencesUrlFor(email) {
+  return absoluteAppUrl(`/email-preferences?token=${encodeURIComponent(unsubscribeToken(email))}`);
+}
+
+export function postalFooter({ unsubscribeUrl = '', preferencesUrl = '' } = {}) {
   const address = String(process.env.NESTI_POSTAL_ADDRESS || '').trim();
   const addressLine = address ? `${address}<br/>` : '';
   const sender = String(process.env.RESEND_FROM_NAME || 'Nesti').trim();
   const unsub = unsubscribeUrl
     ? `<a href="${unsubscribeUrl}" style="color:#1F5A33;text-decoration:underline;">Unsubscribe</a>`
     : '';
-  return `<p style="margin:0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#6B7A6E;">${sender}<br/>${addressLine}<a href="${absoluteAppUrl('/contact')}" style="color:#1F5A33;text-decoration:underline;">nesti.ca/contact</a>${unsub ? `<br/>${unsub}` : ''}</p>`;
+  const prefs = preferencesUrl
+    ? `<a href="${preferencesUrl}" style="color:#1F5A33;text-decoration:underline;">Manage preferences</a>`
+    : '';
+  const links = [prefs, unsub].filter(Boolean).join(' &middot; ');
+  return `<p style="margin:0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#6B7A6E;">${sender}<br/>${addressLine}<a href="${absoluteAppUrl('/contact')}" style="color:#1F5A33;text-decoration:underline;">nesti.ca/contact</a>${links ? `<br/>${links}` : ''}</p>`;
 }
 
 export const CAMPAIGN_COLORS = {

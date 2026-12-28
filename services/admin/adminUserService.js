@@ -8,8 +8,8 @@ import {
   notifyUserAccountSuspended,
 } from './accountStatusNotifications.js';
 import { disconnectUserSessions } from '../realtime/sessionSockets.js';
+import { stopRenewalForSuspendedUser } from '../campaign/renewal/renewalAccountGuard.js';
 
-/** Sends a suspend/reinstate notice without holding the request, then records the outcome. */
 function sendStatusNoticeInBackground(userId, kind, send) {
   Promise.resolve()
     .then(send)
@@ -44,9 +44,8 @@ export async function suspendAdminUserService(actor, userId, { reason = '' } = {
   user.is_active = false;
   user.suspended_at = new Date();
   user.suspended_reason = reasonText;
-  await user.save();
-  // Live sockets end now; HTTP requests are refused on the next call (is_active check).
-  disconnectUserSessions(user._id);
+  await user.save();  disconnectUserSessions(user._id);
+  await stopRenewalForSuspendedUser(user._id, { email: user.email, reason: reasonText || 'account_suspended_or_blocked' }).catch(() => null);
 
   const recipient = {
     email: String(user.email || '').trim().toLowerCase(),
@@ -58,11 +57,7 @@ export async function suspendAdminUserService(actor, userId, { reason = '' } = {
     user_id: String(user._id),
     email: recipient.email,
     has_reason: Boolean(reasonText),
-  });
-
-  // The notice goes out in the background so the admin's click returns straight away;
-  // the result is stored on the account (account_status_email) once it is known.
-  sendStatusNoticeInBackground(user._id, 'suspended', () => notifyUserAccountSuspended(recipient, { reason: reasonText }));
+  });  sendStatusNoticeInBackground(user._id, 'suspended', () => notifyUserAccountSuspended(recipient, { reason: reasonText }));
 
   return ok({
     user: serializeUser(user.toObject()),

@@ -53,7 +53,7 @@ export async function adminCampaignContactTimeline(req, res) {
     EmailDelivery.find({ source: 'campaign', recipient: email, idempotency_key: { $regex: `^campaign:${campaign.key}:` } }).select('idempotency_key status last_error createdAt updatedAt').lean(),
     ProspectContact.findOne({ email }).select('first_name last_name phone role region consent_basis consent_at source createdAt').lean(),
     EnterpriseInquiry.findOne({ email }).select('full_name phone company_name').lean(),
-    User.findOne({ email }).select('_id').lean(),
+    User.findOne({ email }).select('_id role profile_image cover_image cover_image_position cover_image_zoom').lean(),
     EnterpriseInquiry.findOne({ email, source: { $in: SALES_SOURCES } }).sort({ createdAt: -1 }).select('source status pipeline_stage close_outcome voice_outcome createdAt').lean(),
   ]);
   if (!enrollment && !prospect) return res.status(404).json({ success: false, message: 'Contact not found.' });
@@ -120,7 +120,7 @@ export async function adminCampaignContactTimeline(req, res) {
         name: prospectName || inquiry?.full_name || enrollment?.first_name || '',
         phone: prospect?.phone || inquiry?.phone || '',
         company: inquiry?.company_name || '',
-        role: prospect?.role || enrollment?.role || campaign.role,
+        role: account?.role || prospect?.role || enrollment?.role || campaign.role,
         region: prospect?.region || enrollment?.region || '',
         consent_basis: prospect?.consent_basis || '',
         consent_at: prospect?.consent_at || null,
@@ -133,6 +133,10 @@ export async function adminCampaignContactTimeline(req, res) {
         joined_at: enrollment?.createdAt || null,
         next_send_at: enrollment?.status === 'active' ? enrollment.next_send_at : null,
         signed_up: Boolean(user),
+        profile_image: account?.profile_image || '',
+        cover_image: account?.cover_image || '',
+        cover_image_position: account?.cover_image_position || { x: 50, y: 50 },
+        cover_image_zoom: account?.cover_image_zoom || 1,
       },
       sales_lead: salesLead ? {
         id: String(salesLead._id),

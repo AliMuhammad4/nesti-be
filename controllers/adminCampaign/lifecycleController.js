@@ -7,7 +7,7 @@ import CampaignRelease from '../../models/CampaignRelease.js';
 import User from '../../models/User.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
-import { sendBlockReason } from '../../services/campaign/campaignEligibility.js';
+import { sendBlockReasons } from '../../services/campaign/campaignEligibility.js';
 import { campaignNotFound, blockedEmails } from './helpers.js';
 import { enrollCampaignContacts } from './contactActionController.js';
 
@@ -71,22 +71,32 @@ export async function cancelQueuedCampaignEmails(key) {
   return result.modifiedCount || 0;
 }
 
-export async function adminCampaignRestart(req, res) {
-  const campaign = await resolveCampaign(req.params.key);
-  if (!campaign) return campaignNotFound(res);
-  const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
-  if (!release || release.status !== 'live') return res.status(400).json({ success: false, message: 'Launch the campaign before restarting contacts.' });
-  const scope = req.body?.scope === 'completed' ? ['completed'] : ['completed', 'stopped'];
-  const rows = await EmailCampaignEnrollment.find({ campaign_key: campaign.key, status: { $in: scope }, journey: 'acquisition' }).select('email user_id stopped_by_admin').lean();
+async function restartEligibility(campaign, scope) {
+  const rows = await EmailCampaignEnrollment.find({ campaign_key: campaign.key, status: { $in: scope }, journey: 'acquisition' }).select('email user_id stopped_by_admin stop_reason').lean();
   const blocked = await blockedEmails(rows.map((row) => row.email));
   const emails = [];
-  const counts = { blocked: 0, signed_up: 0, paid: 0, no_consent: 0, in_other_campaign: 0 };
+  const counts = { blocked: 0, signed_up: 0, paid: 0, no_consent: 0, in_other_campaign: 0, stopped_by_admin: 0 };
+  const addresses = [...new Set(rows.map((row) => String(row.email || '').toLowerCase()).filter(Boolean))];
+  const accounts = addresses.length ? await User.find({ email: { $in: addresses } }).select('email').lean() : [];
+  const signedUp = new Set(accounts.map((row) => String(row.email || '').toLowerCase()));
   for (const row of rows) {
+    if (row.stopped_by_admin) {
+      counts.stopped_by_admin += 1;
+      continue;
+    }
     if (blocked.has(row.email)) {
       counts.blocked += 1;
       continue;
     }
-    const reason = await sendBlockReason({ email: row.email, userId: row.user_id, campaignKey: campaign.key, elsewhere: true });
+    if (signedUp.has(String(row.email || '').toLowerCase())) {
+      counts.signed_up += 1;
+      continue;
+    }
+  }
+  const remaining = rows.filter((row) => !row.stopped_by_admin && !blocked.has(row.email) && !signedUp.has(String(row.email || '').toLowerCase()));
+  const reasons = await sendBlockReasons(remaining.map((row) => ({ email: row.email, userId: row.user_id })), { campaignKey: campaign.key, elsewhere: true });
+  for (const row of remaining) {
+    const reason = reasons.get(String(row.email || '').trim().toLowerCase()) || '';
     if (reason) {
       const bucket = ['suppressed', 'opted_out', 'invalid'].includes(reason) ? 'blocked' : reason;
       counts[bucket] = (counts[bucket] || 0) + 1;
@@ -94,6 +104,27 @@ export async function adminCampaignRestart(req, res) {
     }
     emails.push(row.email);
   }
+  return { rows, emails, counts, skipped: rows.length - emails.length };
+}
+
+export async function adminCampaignRestartPreview(req, res) {
+  const campaign = await resolveCampaign(req.params.key);
+  if (!campaign) return campaignNotFound(res);
+  const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
+  if (!release || release.status !== 'live') return res.status(400).json({ success: false, message: 'Launch the campaign before restarting contacts.' });
+  const scope = req.query?.scope === 'completed' ? ['completed'] : ['completed', 'stopped'];
+  const preview = await restartEligibility(campaign, scope);
+  return res.json({ success: true, data: { eligible: preview.emails.length, skipped: preview.skipped, ...preview.counts } });
+}
+
+export async function adminCampaignRestart(req, res) {
+  const campaign = await resolveCampaign(req.params.key);
+  if (!campaign) return campaignNotFound(res);
+  const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
+  if (!release || release.status !== 'live') return res.status(400).json({ success: false, message: 'Launch the campaign before restarting contacts.' });
+  const scope = req.body?.scope === 'completed' ? ['completed'] : ['completed', 'stopped'];
+  const preview = await restartEligibility(campaign, scope);
+  const emails = preview.emails;
   const status = release.paused || release.ended ? 'paused' : 'active';
   const result = emails.length
     ? await EmailCampaignEnrollment.updateMany(
@@ -103,8 +134,12 @@ export async function adminCampaignRestart(req, res) {
     : { modifiedCount: 0 };
   if (emails.length) {
     await CampaignEvent.insertMany(emails.map((email) => ({ campaign_id: campaign.key, email: String(email).toLowerCase(), kind: 'restarted', detail: 'admin' })), { ordered: false }).catch(() => {});
+    await EnterpriseInquiry.updateMany(
+      { email: { $in: emails }, campaign_id: campaign.key },
+      { $set: { campaign_status: status } },
+    ).catch(() => null);
   }
-  return res.json({ success: true, data: { restarted: result.modifiedCount || 0, skipped: rows.length - emails.length, ...counts, status } });
+  return res.json({ success: true, data: { restarted: result.modifiedCount || 0, skipped: preview.skipped, eligible: emails.length, ...preview.counts, status } });
 }
 
 export async function launchCampaign(campaign) {
@@ -112,7 +147,8 @@ export async function launchCampaign(campaign) {
   if (existing?.status === 'live' && existing.ended) {
     const release = await CampaignRelease.findOneAndUpdate({ key: campaign.key }, { $set: { ended: false, paused: false } }, { new: true });
     await EmailCampaignEnrollment.updateMany({ campaign_key: campaign.key, status: 'paused', held: { $ne: true } }, { $set: { status: 'active' } });
-    if (!campaign.import_batch) return { ok: true, release };
+    const stoppedRemaining = await EmailCampaignEnrollment.countDocuments({ campaign_key: campaign.key, status: 'stopped', stop_reason: 'campaign_ended' });
+    if (!campaign.import_batch) return { ok: true, release, stopped_remaining: stoppedRemaining };
     try {
       const enrollment = await enrollCampaignContacts(campaign, release);
       return { ok: true, release, enrollment };

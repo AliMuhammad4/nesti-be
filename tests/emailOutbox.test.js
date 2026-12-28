@@ -1122,3 +1122,10 @@ test('an accepted trial notice records the sent time', async () => {
     restores.reverse().forEach((restore) => restore());
   }
 });
+
+test('renewal delivery keys stay distinct from acquisition campaign keys', async () => {
+  const { isRenewalDelivery, parseRenewalDeliveryKey } = await import('../services/campaign/renewalCampaign.js');
+  assert.equal(isRenewalDelivery({ source: 'campaign_journey', idempotency_key: 'renewal:1d:client:abc:2026-12-22' }), true);
+  assert.equal(isRenewalDelivery({ source: 'campaign', idempotency_key: 'campaign:realtors:d1:a@nesti.ca:a' }), false);
+  assert.equal(parseRenewalDeliveryKey('renewal:winback:pro:abc:2026-12-01')?.campaign_id, 'subscription_renewal');
+});

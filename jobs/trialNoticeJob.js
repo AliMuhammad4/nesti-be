@@ -7,8 +7,10 @@ import { BILLING_PLANS } from '../services/billing/plans.js';
 import { CLIENT_PLANS } from '../services/client/plans.js';
 import { queueDirectEmail } from '../services/email/emailDeliveryService.js';
 import { appBaseUrl, renderTrialNoticeEmail } from '../services/email/userLifecycleEmails.js';
+import { lifecycleSendAllowed } from '../services/campaign/lifecycleAdmin/lifecycleControl.js';
 import EmailDelivery from '../models/EmailDelivery.js';
 import { MARKETING_SOURCES } from '../services/campaign/campaignCore.js';
+import { isUserSuspendedOrBlocked } from '../services/campaign/renewal/renewalAccountGuard.js';
 
 export const trialNoticeDeps = { queueDirectEmail };
 
@@ -73,10 +75,10 @@ async function sendNotice({ user, role, endsAt, kind }) {
   return false;
 }
 
-const USER_FIELDS = '_id email first_name role is_active trial_notices client_trial_ends_at';
+const USER_FIELDS = '_id email first_name role is_active suspended_at status trial_notices client_trial_ends_at';
 
 function eligible(user, kind) {
-  if (!user || user.is_active === false || !String(user.email || '').trim()) return false;
+  if (!user || isUserSuspendedOrBlocked(user) || !String(user.email || '').trim()) return false;
   const sentAt = kind === 'ending' ? user.trial_notices?.ending_sent_at : user.trial_notices?.ended_sent_at;
   const queuedAt = kind === 'ending' ? user.trial_notices?.ending_queued_at : user.trial_notices?.ended_queued_at;
   return !sentAt && !queuedAt;
@@ -98,6 +100,7 @@ async function clientNotices(now) {
     const kind = noticeKind(user.client_trial_ends_at, now);
     if (!kind || !eligible(user, kind)) continue;
     if (paidUsers.has(String(user._id))) continue;
+    if (!(await lifecycleSendAllowed('trial_sequence', { userId: user._id, email: user.email, stepId: 'day3' }))) continue;
     if (await sendNotice({ user, role: 'client', endsAt: user.client_trial_ends_at, kind })) sent += 1;
   }
   return sent;

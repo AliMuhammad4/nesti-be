@@ -278,6 +278,36 @@ router.get('/email/unsubscribe', handleEmailUnsubscribe);
 
 router.post('/email/unsubscribe', handleEmailUnsubscribe);
 
+router.get('/email/preferences', async (req, res, next) => {
+  try {
+    const { publicGetEmailPreferences } = await import('../controllers/emailPreferencesController.js');
+    await publicGetEmailPreferences(req, res);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/email/preferences', async (req, res, next) => {
+  try {
+    const { publicSaveEmailPreferences } = await import('../controllers/emailPreferencesController.js');
+    await publicSaveEmailPreferences(req, res);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/email/storefront-view', optionalAuth, async (req, res) => {
+  try {
+    const userId = req.user?._id || req.user?.id || null;
+    if (!userId) return res.json({ success: true, data: { tracked: false } });
+    const { recordStorefrontViewBehavioral } = await import('../services/campaign/behavioralTriggers.js');
+    const sent = await recordStorefrontViewBehavioral(userId);
+    return res.json({ success: true, data: { tracked: true, sent: Boolean(sent) } });
+  } catch {
+    return res.json({ success: true, data: { tracked: false } });
+  }
+});
+
 router.get('/email/contact', async (req, res) => {
   const { readCampaignToken } = await import('../services/campaign/campaignCore.js');
   const { tokenEmail } = await import('../services/campaign/campaignEligibility.js');

@@ -347,6 +347,39 @@ const AGENT_SOLARA_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const AGENT_GROVE_TEMPLATE_ID = 'agent-grove';
+const AGENT_GROVE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'services',
+  'expertise',
+  'featured-listings',
+  'mortgage-calculator',
+  'guidance',
+  'role-details',
+  'seller-performance',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const AGENT_PAPER_SEAL_TEMPLATE_ID = 'agent-paper-seal';
+const AGENT_PAPER_SEAL_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'seller-performance',
+  'services',
+  'featured-listings',
+  'mortgage-calculator',
+  'about',
+  'testimonials',
+  'cta',
+  'expertise',
+  'role-details',
+  'guidance',
+  'faq',
+  'seller-sold-results',
+  'footer',
+]);
 const AGENT_FRESH_START_TEMPLATE_ID = 'agent-fresh-start';
 const AGENT_FRESH_START_BLOCK_TYPES = Object.freeze([
   'hero',
@@ -377,6 +410,22 @@ const AGENT_BRICKLINE_BLOCK_TYPES = Object.freeze([
   'footer',
 ]);
 const AGENT_HALCYON_TEMPLATE_ID = 'agent-halcyon';
+const AGENT_PALOMA_TEMPLATE_ID = 'agent-paloma';
+const AGENT_PALOMA_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'role-details',
+  'featured-listings',
+  'seller-performance',
+  'credentials',
+  'guidance',
+  'expertise',
+  'services',
+  'about',
+  'faq',
+  'testimonials',
+  'cta',
+  'footer',
+]);
 const AGENT_HALCYON_BLOCK_TYPES = Object.freeze([
   'hero',
   'featured-listings',
@@ -512,6 +561,20 @@ const BROKER_POSTMARK_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const BROKER_TEMPO_TEMPLATE_ID = 'mortgage_broker-tempo';
+const BROKER_TEMPO_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'services',
+  'mortgage-programs',
+  'credentials',
+  'mortgage-calculator',
+  'guidance',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
 const LAWYER_SOLENNE_TEMPLATE_ID = 'lawyer-solenne';
 const LAWYER_SOLENNE_BLOCK_TYPES = Object.freeze([
   'hero',
@@ -536,6 +599,97 @@ const LAWYER_JUSTICA_BLOCK_TYPES = Object.freeze([
   'services',
   'testimonials',
   'guidance',
+  'footer',
+]);
+const LAWYER_BROOKS_TEMPLATE_ID = 'lawyer-brooks';
+const LAWYER_BROOKS_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'practice-areas',
+  'guidance',
+  'about',
+  'testimonials',
+  'services',
+  'document-checklist',
+  'credentials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const LAWYER_HALSTEAD_TEMPLATE_ID = 'lawyer-halstead';
+const LAWYER_STRATA_TEMPLATE_ID = 'lawyer-strata';
+const LAWYER_STRATA_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'document-checklist',
+  'guidance',
+  'credentials',
+  'services',
+  'about',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const LAWYER_HALVORSEN_TEMPLATE_ID = 'lawyer-halvorsen';
+const LAWYER_HALVORSEN_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'practice-areas',
+  'guidance',
+  'about',
+  'services',
+  'document-checklist',
+  'testimonials',
+  'faq',
+  'credentials',
+  'cta',
+  'footer',
+]);
+const LAWYER_SOLIS_TEMPLATE_ID = 'lawyer-solis';
+const LAWYER_SOLIS_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'document-checklist',
+  'guidance',
+  'about',
+  'services',
+  'cta',
+  'footer',
+]);
+const LAWYER_HALSTEAD_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'practice-areas',
+  'services',
+  'about',
+  'testimonials',
+  'guidance',
+  'document-checklist',
+  'credentials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const LAWYER_LIN_TEMPLATE_ID = 'lawyer-lin';
+const LAWYER_LIN_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'about',
+  'guidance',
+  'services',
+  'document-checklist',
+  'credentials',
+  'testimonials',
+  'faq',
+  'cta',
+  'footer',
+]);
+const LAWYER_MERCER_TEMPLATE_ID = 'lawyer-mercer';
+const LAWYER_MERCER_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'practice-areas',
+  'about',
+  'testimonials',
+  'services',
+  'cta',
+  'guidance',
+  'faq',
+  'role-details',
   'footer',
 ]);
 const AGENT_ATELIER_BLOCK_TYPES = Object.freeze([
@@ -905,7 +1059,16 @@ const storefrontBrandKitSchema = Joi.object({
   business_name: Joi.string().trim().max(160).allow(null, '').optional(),
   button_shape: Joi.string().valid('square', 'rounded', 'pill').allow(null, '').optional(),
   image_style: Joi.string().trim().max(80).allow(null, '').optional(),
-  essentials: Joi.object().unknown(true).max(20).optional(),
+  tagline: Joi.string().trim().max(200).allow(null, '').optional(),
+  favicon_url: Joi.string().uri({ scheme: ['http', 'https'] }).max(MAX_URL_LENGTH).allow(null, '').optional(),
+  ember_theme: Joi.string().trim().max(80).allow(null, '').optional(),
+  ember_muted_color: Joi.string().pattern(COLOR_VALUE_PATTERN).allow(null, '').optional(),
+  ember_surface_color: Joi.string().pattern(COLOR_VALUE_PATTERN).allow(null, '').optional(),
+  ember_band_color: Joi.string().pattern(COLOR_VALUE_PATTERN).allow(null, '').optional(),
+  ember_outline_color: Joi.string().pattern(COLOR_VALUE_PATTERN).allow(null, '').optional(),
+  ember_highlight_color: Joi.string().pattern(COLOR_VALUE_PATTERN).allow(null, '').optional(),
+  ember_heading_style: Joi.string().trim().max(80).allow(null, '').optional(),
+  essentials: Joi.object().unknown(true).max(40).optional(),
   show_chatbot: Joi.boolean().optional(),
 }).unknown(false);
 
@@ -1124,6 +1287,12 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     return [...BROKER_POSTMARK_BLOCK_TYPES];
   }
   if (
+    role === 'mortgage_broker'
+    && templateId === BROKER_TEMPO_TEMPLATE_ID
+  ) {
+    return [...BROKER_TEMPO_BLOCK_TYPES];
+  }
+  if (
     role === PROFESSIONAL_TYPE.AGENT
     && templateId === AGENT_REALEST_PRIME_TEMPLATE_ID
   ) {
@@ -1209,6 +1378,18 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
   }
   if (
     role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_PAPER_SEAL_TEMPLATE_ID
+  ) {
+    return [...AGENT_PAPER_SEAL_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_GROVE_TEMPLATE_ID
+  ) {
+    return [...AGENT_GROVE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
     && templateId === AGENT_BRICKLINE_TEMPLATE_ID
   ) {
     return [...AGENT_BRICKLINE_BLOCK_TYPES];
@@ -1218,6 +1399,12 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === AGENT_HALCYON_TEMPLATE_ID
   ) {
     return [...AGENT_HALCYON_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.AGENT
+    && templateId === AGENT_PALOMA_TEMPLATE_ID
+  ) {
+    return [...AGENT_PALOMA_BLOCK_TYPES];
   }
   if (
     role === PROFESSIONAL_TYPE.AGENT
@@ -1242,6 +1429,48 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === LAWYER_JUSTICA_TEMPLATE_ID
   ) {
     return [...LAWYER_JUSTICA_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_MERCER_TEMPLATE_ID
+  ) {
+    return [...LAWYER_MERCER_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_BROOKS_TEMPLATE_ID
+  ) {
+    return [...LAWYER_BROOKS_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_LIN_TEMPLATE_ID
+  ) {
+    return [...LAWYER_LIN_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_HALSTEAD_TEMPLATE_ID
+  ) {
+    return [...LAWYER_HALSTEAD_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_STRATA_TEMPLATE_ID
+  ) {
+    return [...LAWYER_STRATA_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_HALVORSEN_TEMPLATE_ID
+  ) {
+    return [...LAWYER_HALVORSEN_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_SOLIS_TEMPLATE_ID
+  ) {
+    return [...LAWYER_SOLIS_BLOCK_TYPES];
   }
   return [
     ...SHARED_BLOCK_TYPES,

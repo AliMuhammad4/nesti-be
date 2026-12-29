@@ -314,9 +314,10 @@ export function renderRenewalEmail(template, person = {}, preview = false) {
   const defaultStep = renewalStepById(template.id);
   const defaultBody = String(defaultStep?.body || '').trim();
   const untouched = !rawBody || rawBody === defaultBody || rawBody === 'Hi {{name}},\n\n' + defaultBody;
+  const dateValue = person.expires_at ? new Date(person.expires_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : (preview ? 'Jan 15, 2027' : '');
   if ((template.id === 'renewal_upcoming_7d' || template.id === 'renewal_upcoming_1d') && untouched) {
     body = cancelAtEnd
-      ? `Hi {{name}},\n\nYour Nesti membership is scheduled to end ${template.id === 'renewal_upcoming_1d' ? 'tomorrow' : 'in 7 days'}.\n\nYou can review your current plan and billing details before that date.`
+      ? `Hi {{name}},\n\nYour Nesti membership is scheduled to end ${dateValue || (template.id === 'renewal_upcoming_1d' ? 'tomorrow' : 'in 7 days')}.\n\nYou can review your current plan and billing details before that date.`
       : body;
   }
   const roleLine = untouched && person.role ? rolePersonalizationFor(person) : '';
@@ -332,7 +333,9 @@ export function renderRenewalEmail(template, person = {}, preview = false) {
         : null;
   const plan = planCardFor(audience, upgradeTargetPlan || person.plan || person.tier || '');
   const period = person.billing_period === 'year' ? 'year' : 'month';
-  const dateValue = person.expires_at ? new Date(person.expires_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : (preview ? 'Jan 15, 2027' : '');
+  if ((template.id === 'renewal_upcoming_7d' || template.id === 'renewal_upcoming_1d') && untouched && dateValue && !cancelAtEnd) {
+    body = body.replace(/in 7 days/g, `on ${dateValue}`).replace(/tomorrow/g, `on ${dateValue}`);
+  }
   const dateLabel = template.id === 'renewal_expired' || template.id === 'cancellation_winback' || template.id === 'cancellation_feedback' ? 'Ended' : (cancelAtEnd ? 'Ends' : 'Renews');
   const t = emailThemeFor(template.style);
   t.embedIcons = !preview;

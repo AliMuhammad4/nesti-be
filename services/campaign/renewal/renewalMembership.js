@@ -18,6 +18,7 @@ import {
   phaseMetaFor,
 } from './renewalConstants.js';
 import { reminderSwitches, renewalStatusOf, trialWinbackDays } from './renewalConfig.js';
+import { prefixRange } from '../deliveryKeyRange.js';
 import { isSignedUpAccount, isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
 
 export function billingPathFor(audience) {
@@ -58,11 +59,18 @@ export function renewalPeriodTag(entry, fallback = '') {
   return tagged || String(fallback || entry?.subscription_id || 'undated');
 }
 
+async function renewalEmailForUser(userId) {
+  const user = await User.findById(userId).select('email').lean();
+  return String(user?.email || '').trim().toLowerCase();
+}
+
 export async function renewalAnyWinbackDelivered(userId) {
-  const id = String(userId || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (!id) return false;
+  if (!userId) return false;
+  const email = await renewalEmailForUser(userId);
+  if (!email) return false;
   return Boolean(await EmailDelivery.exists({
-    idempotency_key: { $regex: `^renewal:winback:[^:]+:${id}:` },
+    recipient: email,
+    ...prefixRange('renewal:winback:'),
     status: { $in: ['queued', 'sending', 'sent'] },
   }));
 }
@@ -75,10 +83,12 @@ export async function renewalExpiredDelivered(audienceKey, userId, tag) {
 }
 
 export async function renewalAnyExpiredDelivered(userId) {
-  const id = String(userId || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (!id) return false;
+  if (!userId) return false;
+  const email = await renewalEmailForUser(userId);
+  if (!email) return false;
   return Boolean(await EmailDelivery.exists({
-    idempotency_key: { $regex: `^renewal:expired:[^:]+:${id}:` },
+    recipient: email,
+    ...prefixRange('renewal:expired:'),
     status: { $in: ['queued', 'sending', 'sent'] },
   }));
 }
@@ -321,6 +331,20 @@ export function pendingRenewalStep(stepId, lastStep) {
   return lastStep && lastStep === stepId ? null : stepId;
 }
 
+function torontoWeekday(date) {
+  return new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto', weekday: 'short' }).format(date);
+}
+
+export function oneDayReminderDue(entry, now = new Date()) {
+  const left = Number(entry?.days_left);
+  if (left === 0 || left === 1) return true;
+  if (torontoWeekday(now) !== 'Fri' || !entry?.expires_at) return false;
+  const end = new Date(entry.expires_at);
+  const reminderDay = new Date(end.getTime() - DAY);
+  const day = torontoWeekday(reminderDay);
+  return day === 'Sat' || day === 'Sun';
+}
+
 export function nextRenewalAction(entry, cfg, now = new Date()) {
   if (!entry) return null;
   const switches = reminderSwitches(cfg);
@@ -328,8 +352,8 @@ export function nextRenewalAction(entry, cfg, now = new Date()) {
     return cfg?.past_due_enabled === false ? null : 'renewal_past_due';
   }
   if (entry.kind === 'renewing') {
-    if (switches.seven && entry.days_left <= 7 && entry.days_left >= 6) return 'renewal_upcoming_7d';
-    if (switches.one && entry.days_left <= 1 && entry.days_left >= 0) return 'renewal_upcoming_1d';
+    if (switches.seven && entry.days_left <= 7 && entry.days_left >= 5) return 'renewal_upcoming_7d';
+    if (switches.one && oneDayReminderDue(entry, now)) return 'renewal_upcoming_1d';
     return null;
   }
   if (entry.kind === 'expired') {
@@ -354,7 +378,7 @@ export function nextRenewalAction(entry, cfg, now = new Date()) {
     const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
     if (!endedMs) return null;
     const cutoffMs = cfg?.trial_cutoff ? new Date(cfg.trial_cutoff).getTime() : NaN;
-    if (!Number.isFinite(cutoffMs) || endedMs < cutoffMs) return null;
+    if (!Number.isFinite(cutoffMs) || (endedMs < cutoffMs && !entry.display_only)) return null;
     return 'trial_winback';
   }
   if (entry.kind === 'active_upgrade') {
@@ -389,7 +413,7 @@ export function isCurrentPhaseMember(entry, cfg = {}) {
   if (entry.phase_override) return true;
   if (entry.kind !== 'trial_ended') return true;
   if (entry.last_step === 'trial_winback' || entry.trial_winback_sent) return true;
-  if (entry.display_only) return false;
+  if (entry.display_only) return entry.kind === 'trial_ended';
   const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
   const cutoffMs = cfg?.trial_cutoff ? new Date(cfg.trial_cutoff).getTime() : NaN;
   return Boolean(endedMs) && Number.isFinite(cutoffMs) && endedMs >= cutoffMs;
@@ -431,7 +455,7 @@ export async function pendingRenewalCount() {
   return EmailDelivery.countDocuments({
     source: 'campaign_journey',
     status: { $in: ['queued', 'sending'] },
-    idempotency_key: { $regex: '^renewal:' },
+    ...prefixRange('renewal:'),
   });
 }
 
@@ -440,7 +464,7 @@ export async function cancelPendingRenewalEmails({ reason = 'The renewal campaig
     {
       source: 'campaign_journey',
       status: 'queued',
-      idempotency_key: { $regex: '^renewal:' },
+      ...prefixRange('renewal:'),
     },
     { $set: { status: 'failed', last_error: reason, lease_until: null, settled_at: now } },
   );
@@ -511,15 +535,17 @@ export async function renewalDispatchState(delivery, now = new Date()) {
   const held = await CampaignRenewalState.findOne({ user_id: parsed.user_id }).select('hold last_step').lean();
   if (held?.hold === 'stopped') return { state: 'stopped', reason: 'Renewal emails are stopped for this contact.' };
   if (held?.hold === 'paused') return { state: 'paused', reason: 'Renewal emails are paused for this contact.' };
-  const entry = loaded.entry;
+  let entry = loaded.entry;
+  if (!entry && parsed.step_id === 'trial_winback') {
+    const { loadRenewalEntryForUser } = await import('./renewalContacts.js');
+    const fallback = await loadRenewalEntryForUser(loaded.user, now);
+    if (fallback?.display_only && fallback.kind === 'trial_ended') entry = fallback;
+  }
   if (!entry) return { state: 'stale', reason: 'This member is no longer eligible for renewal emails.' };
   entry.last_step = held?.last_step || entry.last_step || '';
   entry.expired_sent = Boolean(
     entry.last_step === 'renewal_expired'
-    || await EmailDelivery.exists({
-      idempotency_key: { $regex: `^renewal:expired:[^:]+:${String(parsed.user_id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:` },
-      status: 'sent',
-    }),
+    || await renewalAnyExpiredDelivered(parsed.user_id),
   );
   if (parsed.step_id === 'trial_winback') {
     if (hasPaidPlanRecord(loaded.pro, loaded.client)) return { state: 'stale', reason: 'This member already subscribed to a paid plan.' };
@@ -549,10 +575,10 @@ export async function renewalDispatchState(delivery, now = new Date()) {
     return { state: 'stale', reason: 'This renewal email belongs to an earlier paid period.' };
   }
   const action = nextRenewalAction(entry, cfg || {}, now);
-  if (parsed.step_id === 'renewal_upcoming_7d' && !(entry.kind === 'renewing' && entry.days_left <= 7 && entry.days_left >= 6)) {
+  if (parsed.step_id === 'renewal_upcoming_7d' && !(entry.kind === 'renewing' && entry.days_left <= 7 && entry.days_left >= 5)) {
     return { state: 'stale', reason: 'The 7-day reminder window has closed.' };
   }
-  if (parsed.step_id === 'renewal_upcoming_1d' && !(entry.kind === 'renewing' && entry.days_left <= 1 && entry.days_left >= 0)) {
+  if (parsed.step_id === 'renewal_upcoming_1d' && !(entry.kind === 'renewing' && oneDayReminderDue(entry, now))) {
     return { state: 'stale', reason: 'The 1-day reminder window has closed.' };
   }
   if (parsed.step_id === 'renewal_expired' && entry.kind !== 'expired') {

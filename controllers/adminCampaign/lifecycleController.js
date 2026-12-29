@@ -4,11 +4,16 @@ import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import { postalFooter } from '../../services/campaign/campaignCore.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
+import CampaignTemplate from '../../models/CampaignTemplate.js';
+import CampaignAbTest from '../../models/CampaignAbTest.js';
+import ProspectContact from '../../models/ProspectContact.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import { sendBlockReasons } from '../../services/campaign/campaignEligibility.js';
 import { campaignNotFound, blockedEmails } from './helpers.js';
+import { prefixRange } from '../../services/campaign/deliveryKeyRange.js';
 import { enrollCampaignContacts } from './contactActionController.js';
+import { clearCampaignStatsCache } from '../../services/campaign/campaignStats.js';
 
 export async function adminCampaignPause(req, res) {
   const campaign = await resolveCampaign(req.params.key);
@@ -36,6 +41,7 @@ export async function adminCampaignPause(req, res) {
     { campaign_id: campaign.key, campaign_status: from },
     { $set: { campaign_status: status } },
   );
+  clearCampaignStatsCache();
   return res.json({ success: true, data: { matched: result.matchedCount || 0, status, paused: pausedFlag } });
 }
 
@@ -57,6 +63,7 @@ export async function adminCampaignEnd(req, res) {
     { $set: { campaign_status: 'stopped' } },
   );
   const cancelled = await cancelQueuedCampaignEmails(campaign.key);
+  clearCampaignStatsCache();
   return res.json({ success: true, data: { ended: true, stopped: stopped.modifiedCount || 0, cancelled } });
 }
 
@@ -64,7 +71,7 @@ export async function cancelQueuedCampaignEmails(key) {
   const safe = String(key || '').replace(/[^a-z0-9_]/gi, '');
   if (!safe) return 0;
   const result = await EmailDelivery.updateMany(
-    { source: 'campaign', status: 'queued', idempotency_key: { $regex: `^campaign:${safe}:` } },
+    { source: 'campaign', status: 'queued', ...prefixRange(`campaign:${safe}:`) },
     { $set: { status: 'failed', last_error: 'The campaign ended.', lease_until: null, settled_at: new Date() } },
   );
   return result.modifiedCount || 0;
@@ -132,6 +139,7 @@ export async function adminCampaignRestart(req, res) {
       { $set: { campaign_status: status } },
     ).catch(() => null);
   }
+  clearCampaignStatsCache();
   return res.json({ success: true, data: { restarted: result.modifiedCount || 0, skipped: preview.skipped, eligible: emails.length, ...preview.counts, status } });
 }
 
@@ -148,14 +156,16 @@ async function clearLaunchError(key) {
 export async function launchCampaign(campaign) {
   const existing = await CampaignRelease.findOne({ key: campaign.key }).select('status ended').lean();
   if (existing?.status === 'live' && existing.ended) {
-    const release = await CampaignRelease.findOneAndUpdate({ key: campaign.key }, { $set: { ended: false, paused: false } }, { new: true });
+    const release = await CampaignRelease.findOneAndUpdate({ key: campaign.key }, { $set: { ended: false, paused: false, last_launch_error: '' } }, { new: true });
     await EmailCampaignEnrollment.updateMany({ campaign_key: campaign.key, status: 'paused', held: { $ne: true } }, { $set: { status: 'active' } });
     const stoppedRemaining = await EmailCampaignEnrollment.countDocuments({ campaign_key: campaign.key, status: 'stopped', stop_reason: 'campaign_ended' });
     if (!campaign.import_batch) return { ok: true, release, stopped_remaining: stoppedRemaining };
     try {
       const enrollment = await enrollCampaignContacts(campaign, release);
+      await clearLaunchError(campaign.key);
       return { ok: true, release, enrollment };
     } catch {
+      await rememberLaunchError(campaign.key, 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.');
       return { ok: false, status: 409, message: 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.', data: { enrollment_incomplete: true } };
     }
   }
@@ -163,8 +173,10 @@ export async function launchCampaign(campaign) {
     const release = await CampaignRelease.findOne({ key: campaign.key });
     try {
       const enrollment = await enrollCampaignContacts(campaign, release);
+      await clearLaunchError(campaign.key);
       return { ok: true, release, enrollment, continued: true };
     } catch {
+      await rememberLaunchError(campaign.key, 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.');
       return { ok: false, status: 409, message: 'This campaign is live, but enrollment did not finish. Retry to continue the same batch.', data: { enrollment_incomplete: true } };
     }
   }
@@ -223,7 +235,30 @@ export async function adminCampaignLaunch(req, res) {
   if (!campaign) return campaignNotFound(res);
   const outcome = await launchCampaign(campaign);
   if (!outcome.ok) return res.status(outcome.status).json({ success: false, message: outcome.message, ...(outcome.data ? { data: outcome.data } : {}) });
+  clearCampaignStatsCache();
   if (!outcome.enrollment) return res.json({ success: true, data: outcome.release });
   const data = typeof outcome.release.toObject === 'function' ? outcome.release.toObject() : { ...outcome.release };
   return res.json({ success: true, data: { ...data, enrollment: outcome.enrollment } });
+}
+
+export async function adminCampaignDeleteDraft(req, res) {
+  const key = String(req.params.key || '').trim();
+  if (!/^(imp|sel|dup)_[a-f0-9]+$/.test(key)) {
+    return res.status(400).json({ success: false, message: 'Only custom draft campaigns can be deleted.' });
+  }
+  const release = await CampaignRelease.findOne({ key }).lean();
+  if (!release) return campaignNotFound(res);
+  if (release.status !== 'draft') {
+    return res.status(409).json({ success: false, message: 'Only draft campaigns can be deleted.' });
+  }
+  if (await EmailCampaignEnrollment.exists({ campaign_key: key })) {
+    return res.status(409).json({ success: false, message: 'Campaigns with enrolled contacts cannot be deleted.' });
+  }
+  await CampaignRelease.deleteOne({ key, status: 'draft' });
+  if (release.import_batch) {
+    await ProspectContact.updateMany({ import_batch: release.import_batch }, { $set: { import_batch: '' } });
+  }
+  await CampaignTemplate.deleteMany({ campaign_key: key });
+  await CampaignAbTest.deleteMany({ campaign_key: key });
+  return res.json({ success: true, data: { key, deleted: true } });
 }

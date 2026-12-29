@@ -20,6 +20,7 @@ import { isSuppressed, journeyCampaignOrigin, recordCampaignEvent } from '../ser
 import { isRenewalDelivery, parseRenewalDeliveryKey, renewalDispatchState } from '../services/campaign/renewalCampaign.js';
 import { lifecycleDispatchState } from '../services/campaign/lifecycleAdmin/lifecycleControl.js';
 import { campaignHoldReason, pauseWaitNote, windowWaitNote } from '../services/campaign/campaignSendStatus.js';
+import { preferenceAllows } from '../services/campaign/emailPreferences.js';
 import { isNurtureSuppressed, salesLeadUnsubscribeUrl } from '../services/nurture/nurtureUnsubscribe.js';
 import { auditCollapsedNurtureKeys } from '../services/nurture/nurtureSendLog.js';
 import { recordLeadKpiEvent } from '../services/analytics/leadKpiService.js';
@@ -470,10 +471,40 @@ async function holdLease(delivery) {
   return true;
 }
 
+export function preferenceCategoryOf(delivery) {
+  const key = String(delivery?.idempotency_key || '');
+  if (delivery?.source === 'campaign') return 'promotional';
+  if (delivery?.source === 'trial_ending' || delivery?.source === 'trial_ended') return 'behavioral';
+  if (delivery?.source !== 'campaign_journey') return '';
+  if (key.startsWith('weekly:')) return 'weekly';
+  if (key.startsWith('renewal:')) return 'promotional';
+  if (/^trial-(pro|client|ended|ending)-/.test(key) || key.startsWith('onboarding:')) return 'behavioral';
+  if (key.startsWith('checkout-recovery:') || key.startsWith('click-followup:')) return 'promotional';
+  if (key.startsWith('inactive:') || key.startsWith('inactive-return:') || key.startsWith('signup-recovery:')) return 'behavioral';
+  if (key.startsWith('behavior:')) {
+    const step = key.split(':')[1] || '';
+    if (['match_allowance_reached', 'allowance_approaching', 'peer_allowance_reached', 'storefront_viewed'].includes(step)) return 'promotional';
+    return 'behavioral';
+  }
+  return '';
+}
+
+function finalTrialHold(delivery) {
+  const key = String(delivery?.idempotency_key || '');
+  return /trial-(?:pro|client)-day3-/.test(key) || delivery?.source === 'trial_ending' || delivery?.source === 'trial_ended';
+}
+
+function isOnboardingDelivery(delivery) {
+  const key = String(delivery?.idempotency_key || '');
+  return delivery?.source === 'trial_ending' || delivery?.source === 'trial_ended' || /^trial-(pro|client|ended|ending)-/.test(key) || key.startsWith('onboarding:');
+}
+
 async function recipientOptedOut(delivery) {
   const address = String(delivery.recipient || '').trim().toLowerCase();
   const marketing = MARKETING_SOURCES.includes(delivery.source) || NURTURE_SOURCES.includes(delivery.source);
   if (address && marketing && await isSuppressed(address)) return true;
+  const category = preferenceCategoryOf(delivery);
+  if (address && category && !(await preferenceAllows(address, category))) return true;
   if (delivery.inquiry_id) {
     return Boolean(await emailOutboxDeps.EnterpriseInquiry.exists({ _id: delivery.inquiry_id, email_opted_out: true }));
   }
@@ -559,17 +590,40 @@ export async function deliverOutboxEmail(delivery) {
     if (saved) logger.info(`Email outbox did not send this email. The lead unsubscribed. ${outboxLabel(delivery)}`);
     return saved ? 'unsubscribed' : 'lost';
   }
+  if (CAMPAIGN_LANE_SOURCES.includes(delivery.source) && delivery.status === 'sending') {
+    const age = Date.now() - new Date(delivery.createdAt || Date.now()).getTime();
+    if (age > 14 * 24 * 60 * 60 * 1000) return dropDelivery(delivery, 'This email waited more than 14 days and was not sent.');
+  }
   if (CAMPAIGN_LANE_SOURCES.includes(delivery.source)) {
     const now = new Date();
+    const finalTrial = /trial-(?:pro|client)-day3-/.test(String(delivery.idempotency_key || '')) || delivery.source === 'trial_ending' || delivery.source === 'trial_ended';
     const openAt = nextWeekdayWindow(now, zoneForRegion(contact.region));
-    if (openAt.getTime() - now.getTime() > 60 * 1000) return holdDelivery(delivery, openAt, windowWaitNote());
+    if (!finalTrial && openAt.getTime() - now.getTime() > 60 * 1000) return holdDelivery(delivery, openAt, windowWaitNote());
   }
   if (MARKETING_SOURCES.includes(delivery.source)) {
+    const studioMarketing = delivery.source === 'campaign' || delivery.source === 'campaign_journey';
+    const onboardingEmail = isOnboardingDelivery(delivery);
+    const key = String(delivery.idempotency_key || '');
+    const conversionMail = /^trial-(pro|client|ended|ending)-/.test(key) || key.startsWith('renewal:');
+    const skipAccountAge = conversionMail || key.startsWith('checkout-recovery:') || key.includes('incomplete');
+    const checkOnboarding = studioMarketing && !onboardingEmail && delivery.source !== 'campaign' && !skipAccountAge;
+    let userId = null;
+    if (checkOnboarding) {
+      const account = await User.findOne({ email: String(delivery.recipient || '').trim().toLowerCase() }).select('_id').lean();
+      userId = account?._id || null;
+    }
     const holdReason = await campaignHoldReason(delivery.recipient, new Date(), {
-      roleOverlap: delivery.source !== 'campaign',
+      roleOverlap: delivery.source !== 'campaign' && !conversionMail,
+      weeklySameDay: delivery.source === 'campaign',
+      onboardingOverlap: checkOnboarding,
+      crossCampaignSameDay: studioMarketing && !onboardingEmail,
+      deliverySource: delivery.source,
+      deliveryKey: delivery.idempotency_key,
+      userId,
       excludeId: delivery._id,
     });
-    if (holdReason) return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), holdReason);
+    const weeklyOnly = holdReason.startsWith('Waiting because this contact already has') && holdReason.includes('this week');
+    if (holdReason && !(finalTrialHold(delivery) && weeklyOnly)) return holdDelivery(delivery, new Date(Date.now() + 15 * 60 * 1000), holdReason);
   }
   if (delivery.source === RESET_SOURCE && await resetCodeSuperseded(delivery)) {
     const saved = await applyOutcome(delivery, { status: 'failed', last_error: 'A newer reset code replaced this one.', lease_until: null }, null);

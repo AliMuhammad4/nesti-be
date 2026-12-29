@@ -12,7 +12,7 @@ import EmailSuppression from '../../models/EmailSuppression.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import CampaignTemplate from '../../models/CampaignTemplate.js';
 import { campaignStats } from '../../services/campaign/campaignStats.js';
-import { lifecycleChartStats, lifecycleCurrentEmails } from '../../services/campaign/lifecycleAdmin/lifecycleData.js';
+import { lifecycleChartStats, lifecycleCurrentEmails, prefetchLifecycleSent } from '../../services/campaign/lifecycleAdmin/lifecycleData.js';
 import { LIFECYCLE_GROUP_KEYS } from '../../services/campaign/lifecycleTemplates.js';
 import { renewalAnalytics } from '../../services/campaign/renewal/renewalAnalytics.js';
 import { renewalCurrentEmails } from '../../services/campaign/subscriptionRenewal.js';
@@ -121,48 +121,86 @@ export async function adminCampaignOverview(req, res) {
   const requested = String(req.query?.campaign || '');
   const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 30));
   const profession = String(req.query.profession || req.query.role || '').trim();
-  const [campaigns, releases, allEnrollments] = await Promise.all([
+  const earlyNow = new Date();
+  const earlyAutomated = requested ? null : (async () => {
+    Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => prefetchLifecycleSent(key).catch(() => null)));
+    return Promise.all([
+      Promise.all([
+        Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession }).catch(() => null))),
+        renewalAnalytics({ days, profession, includeHistory: false }).catch(() => null),
+      ]),
+      Promise.all([
+        Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession, allTime: true }).catch(() => null))),
+        renewalAnalytics({ days, profession, allTime: true, includeHistory: false }).catch(() => null),
+      ]),
+      Promise.all([
+        ...LIFECYCLE_GROUP_KEYS.map((key) => lifecycleCurrentEmails(key, earlyNow).catch(() => [])),
+        renewalCurrentEmails(earlyNow).catch(() => []),
+      ]),
+    ]);
+  })();
+  if (earlyAutomated) earlyAutomated.catch(() => {});
+  const [campaigns, releases, statusGroups, stepGroups, enrolledEmails, activeEmails, activeEnrollments] = await Promise.all([
     allCampaigns(),
     releaseRows(),
-    EmailCampaignEnrollment.find({}).select('campaign_key email status journey variant step_index next_send_at enrollment_cycle').lean(),
+    EmailCampaignEnrollment.aggregate([
+      { $group: { _id: { key: '$campaign_key', status: '$status' }, count: { $sum: 1 } } },
+    ]),
+    EmailCampaignEnrollment.aggregate([
+      { $match: { journey: 'acquisition', status: { $in: ['active', 'paused'] } } },
+      { $group: { _id: { key: '$campaign_key', step: '$step_index' }, count: { $sum: 1 } } },
+    ]),
+    EmailCampaignEnrollment.distinct('email'),
+    EmailCampaignEnrollment.distinct('email', { status: { $in: ['active', 'paused'] } }),
+    EmailCampaignEnrollment.find({ status: 'active' }).select('campaign_key email status journey variant step_index next_send_at enrollment_cycle').batchSize(5000).lean(),
   ]);
   const scope = campaigns.some((c) => c.key === requested) ? [requested] : [];
-  const now = new Date();
+  const now = earlyNow;
   const releaseByKey = releaseMap(releases);
   const enrolledByKey = new Map();
   const statusCounts = new Map();
   const stepCountsMap = new Map();
-  const enrolledSet = new Set();
-  const activeEmailSet = new Set();
-  for (const row of allEnrollments) {
-    const email = String(row.email || '').toLowerCase();
-    if (email) {
-      enrolledSet.add(email);
-      if (row.status === 'active' || row.status === 'paused') activeEmailSet.add(email);
-    }
-    if (row.status === 'active' || row.status === 'paused') enrolledByKey.set(row.campaign_key, (enrolledByKey.get(row.campaign_key) || 0) + 1);
-    const sk = `${row.campaign_key}|${row.status}`;
-    statusCounts.set(sk, (statusCounts.get(sk) || 0) + 1);
-    if (row.journey === 'acquisition' && (row.status === 'active' || row.status === 'paused')) {
-      const stk = `${row.campaign_key}|${row.step_index}`;
-      stepCountsMap.set(stk, (stepCountsMap.get(stk) || 0) + 1);
-    }
+  const enrolledSet = new Set(enrolledEmails.map((email) => String(email || '').toLowerCase()).filter(Boolean));
+  const activeEmailSet = new Set(activeEmails.map((email) => String(email || '').toLowerCase()).filter(Boolean));
+  for (const row of statusGroups) {
+    const key = row._id?.key;
+    const status = row._id?.status;
+    statusCounts.set(`${key}|${status}`, row.count || 0);
+    if (status === 'active' || status === 'paused') enrolledByKey.set(key, (enrolledByKey.get(key) || 0) + (row.count || 0));
+  }
+  for (const row of stepGroups) {
+    stepCountsMap.set(`${row._id?.key}|${row._id?.step}`, row.count || 0);
   }
   const allBatchIds = campaigns.map((c) => c.import_batch).filter(Boolean);
   const waitingBatches = campaigns.filter((c) => c.import_batch && !enrolledByKey.get(c.key)).map((c) => c.import_batch);
-  const [stats, actions, waitingEmails, batchCounts] = await Promise.all([
-    campaignStats(scope, { known: campaigns, days, profession }),
-    overviewActions(now, releaseByKey, campaigns, allEnrollments),
-    waitingBatches.length ? ProspectContact.distinct('email', { import_batch: { $in: waitingBatches } }) : [],
-    allBatchIds.length ? ProspectContact.aggregate([{ $match: { import_batch: { $in: allBatchIds } } }, { $group: { _id: '$import_batch', count: { $sum: 1 } } }]) : [],
+  const includeAutomated = !scope.length;
+  const [[stats, actions, waitingEmails, batchCounts], automatedParts] = await Promise.all([
+    Promise.all([
+      campaignStats(scope, { known: campaigns, days, profession }),
+      overviewActions(now, releaseByKey, campaigns, activeEnrollments),
+      waitingBatches.length ? ProspectContact.distinct('email', { import_batch: { $in: waitingBatches } }) : [],
+      allBatchIds.length ? ProspectContact.aggregate([{ $match: { import_batch: { $in: allBatchIds } } }, { $group: { _id: '$import_batch', count: { $sum: 1 } } }]) : [],
+    ]),
+    !includeAutomated
+      ? [[[], null], [[], null], []]
+      : earlyAutomated || Promise.all([
+        Promise.all([
+          Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession }).catch(() => null))),
+          renewalAnalytics({ days, profession, includeHistory: false }).catch(() => null),
+        ]),
+        Promise.all([
+          Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession, allTime: true }).catch(() => null))),
+          renewalAnalytics({ days, profession, allTime: true, includeHistory: false }).catch(() => null),
+        ]),
+        Promise.all([
+          ...LIFECYCLE_GROUP_KEYS.map((key) => lifecycleCurrentEmails(key, now).catch(() => [])),
+          renewalCurrentEmails(now).catch(() => []),
+        ]),
+      ]),
   ]);
+  const [[lifecycleCharts, renewalChart], [lifecycleTotals, renewalTotals], automatedEmails] = automatedParts;
   const { totals, roles } = stats;
   const graphDaily = new Map((stats.daily || []).map((row) => [row.date, { ...row }]));
-  const includeAutomated = !scope.length;
-  const [lifecycleCharts, renewalChart] = includeAutomated ? await Promise.all([
-    Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession }).catch(() => null))),
-    renewalAnalytics({ days, profession }).catch(() => null),
-  ]) : [[], null];
   const graphRoles = [...roles];
   const addDaily = (rows, pick) => {
     for (const row of rows || []) {
@@ -176,13 +214,14 @@ export async function adminCampaignOverview(req, res) {
       day.conversions += values.conversions || 0;
     }
   };
-  lifecycleCharts.forEach((chart, index) => {
-    if (!chart) return;
-    graphRoles.push(chart.totals.key ? chart.totals : { ...chart.totals, key: LIFECYCLE_GROUP_KEYS[index] });
-    addDaily(chart.daily, (row) => row);
+  LIFECYCLE_GROUP_KEYS.forEach((key, index) => {
+    const chart = lifecycleTotals[index] || lifecycleCharts[index];
+    if (chart) graphRoles.push(chart.totals.key ? chart.totals : { ...chart.totals, key });
+    if (lifecycleCharts[index]) addDaily(lifecycleCharts[index].daily, (row) => row);
   });
-  if (renewalChart) {
-    const rt = renewalChart.totals || {};
+  const renewalGraph = renewalTotals || renewalChart;
+  if (renewalGraph) {
+    const rt = renewalGraph.totals || {};
     graphRoles.push({
       key: 'subscription_renewal',
       sent: rt.sent || 0,
@@ -194,23 +233,19 @@ export async function adminCampaignOverview(req, res) {
       conversions: (rt.renewals_attributed || 0) + (rt.upgrades_attributed || 0),
       recipients: rt.recipients || 0,
     });
+  }
+  if (renewalChart) {
     addDaily(renewalChart.daily, (row) => ({ ...row, conversions: (row.renewals || 0) + (row.upgrades || 0) }));
   }
   const batchCountBy = new Map(batchCounts.map((row) => [row._id, row.count]));
   const lower = (list) => list.map((email) => String(email || '').toLowerCase()).filter(Boolean);
-  const automatedEmails = includeAutomated
-    ? await Promise.all([
-      ...LIFECYCLE_GROUP_KEYS.map((key) => lifecycleCurrentEmails(key, now).catch(() => [])),
-      renewalCurrentEmails(now).catch(() => []),
-    ])
-    : [];
   const peopleTotal = uniqueStudioContactCount([[...activeEmailSet], lower(waitingEmails), ...automatedEmails]);
   const peopleActive = activeEmailSet.size;
   const people = { total: peopleTotal, enrolled: peopleActive, active: peopleActive, finished: Math.max(0, enrolledSet.size - peopleActive), waiting: Math.max(0, peopleTotal - peopleActive) };
   let analyticsTotals = null;
   if (includeAutomated) {
-    const extraRows = lifecycleCharts.filter(Boolean).map((chart) => chart.totals);
-    const rt = renewalChart?.totals || null;
+    const extraRows = lifecycleTotals.filter(Boolean).map((chart) => chart.totals);
+    const rt = renewalTotals?.totals || null;
     if (renewalChart) extraRows.push({ sent: rt.sent || 0, queued: rt.queued || 0, failed: rt.failed || 0, delivered: rt.delivered || 0, opened: rt.opened || 0, clickers: rt.clickers || 0 });
     const base = totals || {};
     const sum = (field) => extraRows.reduce((total, row) => total + (row[field] || 0), 0);
@@ -219,11 +254,11 @@ export async function adminCampaignOverview(req, res) {
     analyticsTotals.queued = (base.queued || 0) + sum('queued');
     analyticsTotals.failed = (base.failed || 0) + sum('failed');
     const unique = new Set(stats.recipient_emails || []);
-    for (const chart of lifecycleCharts) for (const email of chart?.emails || []) unique.add(String(email).toLowerCase());
-    for (const email of renewalChart?.emails || []) unique.add(String(email).toLowerCase());
+    for (const chart of lifecycleTotals) for (const email of chart?.emails || []) unique.add(String(email).toLowerCase());
+    for (const email of renewalTotals?.emails || []) unique.add(String(email).toLowerCase());
     analyticsTotals.recipients = unique.size;
     analyticsTotals.clickers = (base.clickers || 0) + sum('clickers');
-    analyticsTotals.clicks = (base.clicks || 0) + (rt?.clicks || 0) + lifecycleCharts.reduce((total, chart) => total + (chart?.totals?.clicks || chart?.totals?.clickers || 0), 0);
+    analyticsTotals.clicks = (base.clicks || 0) + (rt?.clicks || 0) + lifecycleTotals.reduce((total, chart) => total + (chart?.totals?.clicks || chart?.totals?.clickers || 0), 0);
     analyticsTotals.unsubscribed = (base.unsubscribed || 0) + (rt?.unsubscribed || 0);
     analyticsTotals.complained = (base.complained || 0) + (rt?.complained || 0);
     analyticsTotals.subscription_upgrades = (base.subscription_upgrades || 0) + (rt?.upgrades_attributed || 0);
@@ -232,9 +267,10 @@ export async function adminCampaignOverview(req, res) {
     analyticsTotals.renewal_revenue_cents = (base.renewal_revenue_cents || 0) + (rt?.renewal_revenue_cents || 0);
     analyticsTotals.mrr_cents = (base.mrr_cents || 0) + (rt?.renewal_mrr_cents || 0);
     const reached = analyticsTotals.recipients || 0;
-    const opened = (base.opened || 0) + lifecycleCharts.reduce((total, chart) => total + (chart?.totals?.opened || 0), 0) + (rt?.opened || 0);
+    const opened = (base.opened || 0) + lifecycleTotals.reduce((total, chart) => total + (chart?.totals?.opened || 0), 0) + (rt?.opened || 0);
     analyticsTotals.opened = opened;
-    analyticsTotals.delivered = mergeAutomatedDelivered(base.delivered, lifecycleCharts, rt?.delivered);
+    analyticsTotals.delivered = mergeAutomatedDelivered(base.delivered, lifecycleTotals, rt?.delivered);
+    analyticsTotals.skipped = (base.skipped || 0) + (rt?.skipped || 0);
     analyticsTotals.click_rate = reached ? analyticsTotals.clickers / reached : 0;
     analyticsTotals.unsubscribe_rate = reached ? analyticsTotals.unsubscribed / reached : 0;
     analyticsTotals.complaint_rate = analyticsTotals.sent ? analyticsTotals.complained / analyticsTotals.sent : 0;
@@ -286,6 +322,14 @@ export async function adminCampaignOverview(req, res) {
 
 export async function adminCampaignAnalytics(req, res) {
   const all = req.params.key === 'all';
+  const earlyPaged = ['page', 'limit', 'search', 'status'].some((name) => req.query[name] !== undefined);
+  const earlyDays = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 30));
+  const earlyRange = !earlyPaged && (Boolean(req.query.days) || Boolean(req.query.start_date) || Boolean(req.query.end_date) || req.query.range === '1');
+  const earlyGraph = all && !earlyPaged ? Promise.all([
+    Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days: earlyDays, startDate: req.query.start_date || null, endDate: req.query.end_date || null, profession: String(req.query.profession || '').trim(), allTime: !earlyRange }).catch(() => null))),
+    renewalAnalytics({ days: earlyDays, startDate: req.query.start_date || null, endDate: req.query.end_date || null, profession: String(req.query.profession || '').trim(), includeHistory: false, allTime: !earlyRange }).catch(() => null),
+  ]) : null;
+  if (earlyGraph) earlyGraph.catch(() => {});
   const known = await allCampaigns();
   const campaign = all ? { key: 'all' } : known.find((item) => item.key === req.params.key) || null;
   if (!campaign) return campaignNotFound(res);
@@ -313,10 +357,20 @@ export async function adminCampaignAnalytics(req, res) {
       EmailCampaignEnrollment.find({ campaign_key: { $in: keys }, $or: [{ first_name: nameMatch }, { email: nameMatch }] }).select('email').limit(200).lean(),
     ])).flat().map((row) => String(row.email || '').toLowerCase()).filter(Boolean))]
     : [];
-  const graphSources = all && !paged ? Promise.all([
-    Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, startDate: filters.startDate, endDate: filters.endDate, profession: filters.profession }).catch(() => null))),
-    renewalAnalytics({ days, startDate: filters.startDate, endDate: filters.endDate, profession: filters.profession }).catch(() => null),
-  ]) : null;
+  const rangeTotals = !paged && (Boolean(req.query.days) || Boolean(filters.startDate) || Boolean(filters.endDate) || req.query.range === '1');
+  const graphSources = earlyGraph || (all && !paged ? Promise.all([
+    Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, startDate: filters.startDate, endDate: filters.endDate, profession: filters.profession, allTime: !rangeTotals }).catch(() => null))),
+    renewalAnalytics({ days, startDate: filters.startDate, endDate: filters.endDate, profession: filters.profession, includeHistory: false, allTime: !rangeTotals }).catch(() => null),
+  ]) : null);
+  const eventMatch = { campaign_id: { $in: keys } };
+  if (rangeTotals) {
+    const rangeEnd = filters.endDate ? new Date(filters.endDate) : new Date();
+    const rangeStart = filters.startDate
+      ? new Date(filters.startDate)
+      : new Date(rangeEnd.getTime() - (Math.max(1, Number(days) || 30) - 1) * 24 * 60 * 60 * 1000);
+    if (!filters.startDate) rangeStart.setUTCHours(0, 0, 0, 0);
+    eventMatch.createdAt = { $gte: rangeStart, $lte: rangeEnd };
+  }
   const [stats, events] = await Promise.all([
     campaignStats(keys, {
       historyLimit: paged ? pageLimit : 100,
@@ -326,9 +380,10 @@ export async function adminCampaignAnalytics(req, res) {
       historyStatus: paged && statusFilter !== 'invalid' ? statusFilter : 'all',
       known,
       ...filters,
+      rangeTotals,
     }),
     CampaignEvent.aggregate([
-      { $match: { campaign_id: { $in: keys } } },
+      { $match: eventMatch },
       { $group: { _id: { step: '$step_id', variant: '$variant', kind: '$kind' }, count: { $sum: 1 } } },
     ]),
   ]);
@@ -418,6 +473,7 @@ export async function adminCampaignAnalytics(req, res) {
     analyticsTotals.sent = (base.sent || 0) + sum('sent');
     analyticsTotals.queued = (base.queued || 0) + sum('queued');
     analyticsTotals.failed = (base.failed || 0) + sum('failed');
+    analyticsTotals.skipped = (base.skipped || 0) + (rt?.skipped || 0);
     const unique = new Set(stats.recipient_emails || []);
     for (const chart of lifecycleCharts) for (const email of chart?.emails || []) unique.add(String(email).toLowerCase());
     for (const email of renewalChart?.emails || []) unique.add(String(email).toLowerCase());
@@ -508,11 +564,17 @@ async function campaignSummaries(list) {
       { $group: { _id: '$import_batch', count: { $sum: 1 } } },
     ]) : [],
     ProspectContact.aggregate([
-      { $match: { import_batch: { $nin: allBatches } } },
-      { $group: { _id: '$role', count: { $sum: 1 } } },
+      { $group: { _id: { batch: '$import_batch', role: '$role' }, count: { $sum: 1 } } },
     ]),
   ]);
-  const roleBy = new Map(byRole.map((row) => [row._id, row.count]));
+  const batchSet = new Set(allBatches);
+  const roleBy = new Map();
+  for (const row of byRole) {
+    const batch = row._id?.batch || '';
+    if (batchSet.has(batch)) continue;
+    const role = row._id?.role;
+    roleBy.set(role, (roleBy.get(role) || 0) + (row.count || 0));
+  }
   const releaseBy = new Map(releases.map((row) => [row.key, row]));
   const importedBy = new Map(imported.map((row) => [row._id, row.count]));
   return list.map((c) => {
@@ -558,30 +620,29 @@ export async function adminCampaignDetail(req, res) {
 
 export async function adminCampaignAudiences(_req, res) {
   const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-  const [suppressedRows, prospectRows, inquiryRows, newsletterRows, accountRows, trialRows, checkoutRows, inactiveRows] = await Promise.all([
-    EmailSuppression.find({}).select('email').lean(),
-    ProspectContact.find({ consent_basis: { $ne: '' } }).select('email').lean(),
-    EnterpriseInquiry.find({ email_opted_out: { $ne: true }, email: { $ne: '' } }).select('email').lean(),
-    NewsletterSubscriber.find({ unsubscribed_at: null }).select('email').lean(),
-    User.find({ is_active: { $ne: false } }).select('email').lean(),
-    Subscription.find({ status: 'free_trial' }).select('user_id').lean(),
-    CheckoutIntent.find({ status: 'open' }).select('user_id').lean(),
-    User.find({ last_login_at: { $ne: null, $lte: weekAgo } }).select('email').lean(),
+  const [suppressedEmails, prospectEmails, inquiryEmails, newsletterEmails, accountEmails, trialIds, clientTrialEmails, checkoutIds, inactiveEmails] = await Promise.all([
+    EmailSuppression.distinct('email'),
+    ProspectContact.distinct('email', { consent_basis: { $ne: '' } }),
+    EnterpriseInquiry.distinct('email', { email_opted_out: { $ne: true }, email: { $ne: '' } }),
+    NewsletterSubscriber.distinct('email', { unsubscribed_at: null }),
+    User.distinct('email', { is_active: { $ne: false } }),
+    Subscription.distinct('user_id', { status: 'free_trial', trial_end: { $gt: new Date() } }),
+    User.distinct('email', { role: 'client', client_trial_ends_at: { $gt: new Date() } }),
+    CheckoutIntent.distinct('user_id', { status: 'open' }),
+    User.distinct('email', { last_login_at: { $ne: null, $lte: weekAgo } }),
   ]);
-  const suppressed = new Set(suppressedRows.map((row) => String(row.email || '').trim().toLowerCase()).filter(Boolean));
-  const trialIds = trialRows.map((row) => row.user_id).filter(Boolean);
-  const checkoutIds = checkoutRows.map((row) => row.user_id).filter(Boolean);
+  const suppressed = new Set(suppressedEmails.map((email) => String(email || '').trim().toLowerCase()).filter(Boolean));
   const [trialUsers, checkoutUsers] = await Promise.all([
     trialIds.length ? User.find({ _id: { $in: trialIds } }).select('email').lean() : [],
     checkoutIds.length ? User.find({ _id: { $in: checkoutIds } }).select('email').lean() : [],
   ]);
-  const prospects = uniqueAudienceCount(prospectRows.map((row) => row.email), suppressed);
-  const inquiries = uniqueAudienceCount(inquiryRows.map((row) => row.email), suppressed);
-  const newsletter = uniqueAudienceCount(newsletterRows.map((row) => row.email), suppressed);
-  const accounts = uniqueAudienceCount(accountRows.map((row) => row.email), suppressed);
-  const trials = uniqueAudienceCount(trialUsers.map((row) => row.email), suppressed);
+  const prospects = uniqueAudienceCount(prospectEmails, suppressed);
+  const inquiries = uniqueAudienceCount(inquiryEmails, suppressed);
+  const newsletter = uniqueAudienceCount(newsletterEmails, suppressed);
+  const accounts = uniqueAudienceCount(accountEmails, suppressed);
+  const trials = uniqueAudienceCount([...trialUsers.map((row) => row.email), ...clientTrialEmails], suppressed);
   const checkout = uniqueAudienceCount(checkoutUsers.map((row) => row.email), suppressed);
-  const inactive = uniqueAudienceCount(inactiveRows.map((row) => row.email), suppressed);
+  const inactive = uniqueAudienceCount(inactiveEmails, suppressed);
   return res.json({
     success: true,
     data: {

@@ -1,4 +1,4 @@
-import { allCampaigns, stepsFor } from '../../services/campaign/campaignCatalog.js';
+import { CAMPAIGNS, allCampaigns, stepsFor } from '../../services/campaign/campaignCatalog.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import ProspectContact from '../../models/ProspectContact.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
@@ -10,20 +10,30 @@ import { GLOBAL_CONTACT_STATUSES, ROLE_CAMPAIGN_KEY, loadGlobalContactBundle, en
 import { consentIsCurrent } from '../../services/campaign/campaignCore.js';
 import { loadContactIdentities } from '../../services/campaign/contactIdentity.js';
 import { loadSendStatus, roleSendNote } from '../../services/campaign/campaignSendStatus.js';
+import { prefixRange } from '../../services/campaign/deliveryKeyRange.js';
+
+function roleStepNumber(enrollment) {
+  const index = Number(enrollment?.step_index) || 0;
+  if (enrollment?.clicked || index < 3) return index + 1;
+  const path = [0, 1, 2, 3, 7, 10];
+  const at = path.indexOf(index);
+  return at >= 0 ? at + 1 : index + 1;
+}
 
 async function enrichAccountFlags(items) {
   const emails = [...new Set(items.map((row) => normalEmail(row.email)).filter(Boolean))];
   if (!emails.length) return items;
-  const users = await User.find({ email: { $in: emails } }).select('_id email profile_image').lean();
-  const userByEmail = new Map(users.map((row) => [normalEmail(row.email), row]));
-  const userIds = users.map((row) => row._id);
-  const paidIds = userIds.length
-    ? new Set((await SubscriptionPayment.find({ user_id: { $in: userIds }, amount_cents: { $gt: 0 } }).distinct('user_id')).map(String))
-    : new Set();
-  const [identities, sendStatuses] = await Promise.all([
+  const [users, identities, sendStatuses] = await Promise.all([
+    User.aggregate([
+      { $match: { email: { $in: emails } } },
+      { $project: { _id: 1, email: 1, profile_image: 1 } },
+      { $lookup: { from: SubscriptionPayment.collection.name, localField: '_id', foreignField: 'user_id', pipeline: [{ $match: { amount_cents: { $gt: 0 } } }, { $limit: 1 }, { $project: { _id: 1 } }], as: 'paid' } },
+    ]),
     loadContactIdentities(emails),
     loadSendStatus(emails),
   ]);
+  const userByEmail = new Map(users.map((row) => [normalEmail(row.email), row]));
+  const paidIds = new Set(users.filter((row) => row.paid?.length).map((row) => String(row._id)));
   return items.map((row) => {
     const email = normalEmail(row.email);
     const account = userByEmail.get(email);
@@ -48,6 +58,13 @@ async function enrichAccountFlags(items) {
 }
 
 export async function adminCampaignContacts(req, res) {
+  const builtIn = CAMPAIGNS.find((item) => item.key === req.params.key) || null;
+  const earlyRows = builtIn && !builtIn.import_batch ? Promise.all([
+    EmailCampaignEnrollment.find({ campaign_key: builtIn.key }).sort({ createdAt: -1 })
+      .select('email first_name status step_index variant next_send_at clicked createdAt held stopped_by_admin user_id stop_reason').lean(),
+    ProspectContact.find({ role: builtIn.role }).sort({ createdAt: -1 }).select('email first_name last_name phone consent_basis consent_at import_batch createdAt').lean(),
+  ]) : null;
+  if (earlyRows) earlyRows.catch(() => {});
   const known = await allCampaigns();
   const campaign = known.find((item) => item.key === req.params.key) || null;
   if (!campaign) return campaignNotFound(res);
@@ -57,12 +74,21 @@ export async function adminCampaignContacts(req, res) {
   const search = String(req.query.search || '').trim().slice(0, 80).toLowerCase();
   const steps = stepsFor(campaign);
   const batchIds = known.map((item) => item.import_batch).filter(Boolean);
-  const prospectScope = campaign.import_batch ? { import_batch: campaign.import_batch } : { role: campaign.role, import_batch: { $nin: batchIds } };
-  const [enrollments, scopedProspects] = await Promise.all([
-    EmailCampaignEnrollment.find({ campaign_key: campaign.key }).sort({ createdAt: -1 })
-      .select('email first_name status step_index variant next_send_at clicked createdAt held stopped_by_admin user_id stop_reason').lean(),
-    ProspectContact.find(prospectScope).sort({ createdAt: -1 }).select('email first_name last_name phone consent_basis consent_at createdAt').lean(),
-  ]);
+  const batchSet = new Set(batchIds.map((id) => String(id)));
+  let enrollments;
+  let scopedProspects;
+  if (earlyRows && builtIn && builtIn.key === campaign.key) {
+    const [earlyEnrollments, roleProspects] = await earlyRows;
+    enrollments = earlyEnrollments;
+    scopedProspects = roleProspects.filter((row) => row.import_batch == null || !batchSet.has(String(row.import_batch)));
+  } else {
+    const prospectScope = campaign.import_batch ? { import_batch: campaign.import_batch } : { role: campaign.role, import_batch: { $nin: batchIds } };
+    [enrollments, scopedProspects] = await Promise.all([
+      EmailCampaignEnrollment.find({ campaign_key: campaign.key }).sort({ createdAt: -1 })
+        .select('email first_name status step_index variant next_send_at clicked createdAt held stopped_by_admin user_id stop_reason').lean(),
+      ProspectContact.find(prospectScope).sort({ createdAt: -1 }).select('email first_name last_name phone consent_basis consent_at import_batch createdAt').lean(),
+    ]);
+  }
   const nowMs = Date.now();
   const imported = scopedProspects.filter((row) => row.consent_basis).length;
   const enrolledBy = new Map(enrollments.map((row) => [normalEmail(row.email), row]));
@@ -85,17 +111,26 @@ export async function adminCampaignContacts(req, res) {
   roster.sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0));
   const emails = [...new Set(roster.flatMap(({ prospect, enrollment }) => [prospect?.email, enrollment?.email].filter(Boolean)))];
   const missingProspectEmails = emails.filter((email) => !prospectEmails.has(email));
-  const [extraProspects, inquiries, sent] = emails.length ? await Promise.all([
+  const extrasPromise = emails.length ? Promise.all([
     missingProspectEmails.length ? ProspectContact.find({ email: { $in: missingProspectEmails } }).select('email first_name last_name phone').lean() : [],
     EnterpriseInquiry.find({ email: { $in: emails } }).select('email full_name phone company_name').lean(),
-    EmailDelivery.aggregate([
-      { $match: { status: 'sent', recipient: { $in: emails }, $or: [{ source: 'campaign', idempotency_key: { $regex: `^campaign:${campaign.key}:` } }, { source: 'campaign_journey', idempotency_key: { $regex: `^click-followup:${campaign.key}:` } }] } },
+  ]) : Promise.resolve([[], []]);
+  let earlySent = null;
+  if (!search) {
+    const prelim = roster.map(({ prospect, enrollment }) => ({ enrolled: Boolean(enrollment), status: enrollment ? enrollment.status : 'new', email: normalEmail(enrollment?.email || prospect?.email || '') }));
+    const prelimScoped = prelim;
+    const prelimFiltered = status ? prelimScoped.filter((row) => row.status === status) : prelimScoped;
+    const prelimPage = prelimFiltered.slice((page - 1) * limit, page * limit);
+    const prelimEmails = [...new Set(prelimPage.filter((row) => row.enrolled).map((row) => row.email).filter(Boolean))];
+    earlySent = prelimEmails.length ? EmailDelivery.aggregate([
+      { $match: { status: 'sent', recipient: { $in: prelimEmails }, $or: [{ source: 'campaign', ...prefixRange('campaign:' + campaign.key + ':') }, { source: 'campaign_journey', ...prefixRange('click-followup:' + campaign.key + ':') }] } },
       { $group: { _id: '$recipient', last: { $max: '$updatedAt' } } },
-    ]),
-  ]) : [[], [], []];
+    ]).exec() : Promise.resolve([]);
+    earlySent.catch(() => {});
+  }
+  const [extraProspects, inquiries] = await extrasPromise;
   const prospectBy = new Map([...scopedProspects, ...extraProspects].map((row) => [normalEmail(row.email), row]));
   const inquiryBy = new Map(inquiries.map((row) => [String(row.email || '').toLowerCase(), row]));
-  const sentBy = new Map(sent.map((row) => [row._id, row.last]));
   const all = roster.map(({ prospect, enrollment, at }) => {
     const email = enrollment?.email || prospect.email;
     const stored = prospectBy.get(normalEmail(email));
@@ -111,13 +146,13 @@ export async function adminCampaignContacts(req, res) {
       enrolled: Boolean(enrollment),
       consented: prospect ? prospect.consented : true,
       step_day: step ? step.day + 1 : null,
-      step_number: step ? enrollment.step_index + 1 : null,
-      steps_total: steps.length,
+      step_number: step ? roleStepNumber(enrollment) : null,
+      steps_total: enrollment?.clicked ? steps.length : 6,
       variant: enrollment?.variant,
       clicked: Boolean(enrollment?.clicked),
       held: Boolean(enrollment?.held),
       stop_reason: enrollment?.stop_reason || '',
-      last_sent_at: enrollment ? sentBy.get(email) || null : null,
+      last_sent_at: null,
       next_send_at: enrollment?.status === 'active' ? enrollment.next_send_at : null,
       joined_at: enrollment?.createdAt || null,
       added_at: at || null,
@@ -132,7 +167,19 @@ export async function adminCampaignContacts(req, res) {
     counts.all += 1;
   }
   const filtered = status ? scoped.filter((row) => row.status === status) : scoped;
-  const items = await enrichAccountFlags(filtered.slice((page - 1) * limit, page * limit));
+  const pageRows = filtered.slice((page - 1) * limit, page * limit);
+  const pageEmails = [...new Set(pageRows.filter((row) => row.enrolled).map((row) => normalEmail(row.email)).filter(Boolean))];
+  const sent = earlySent ? await earlySent : (pageEmails.length
+    ? await EmailDelivery.aggregate([
+      { $match: { status: 'sent', recipient: { $in: pageEmails }, $or: [{ source: 'campaign', ...prefixRange('campaign:' + campaign.key + ':') }, { source: 'campaign_journey', ...prefixRange('click-followup:' + campaign.key + ':') }] } },
+      { $group: { _id: '$recipient', last: { $max: '$updatedAt' } } },
+    ])
+    : []);
+  const sentBy = new Map(sent.map((row) => [normalEmail(row._id), row.last]));
+  for (const row of pageRows) {
+    if (row.enrolled) row.last_sent_at = sentBy.get(normalEmail(row.email)) || null;
+  }
+  const items = await enrichAccountFlags(pageRows);
   return res.json({ success: true, data: { items, total: filtered.length, page, pages: Math.max(1, Math.ceil(filtered.length / limit)), limit, counts, imported, new_contacts: newContacts } });
 }
 

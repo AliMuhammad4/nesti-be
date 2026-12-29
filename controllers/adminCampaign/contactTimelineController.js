@@ -1,5 +1,6 @@
 import { resolveCampaign, nextStepDelayMs, stepsFor } from '../../services/campaign/campaignCatalog.js';
-import { publishedContent } from '../../services/campaign/campaignMail.js';
+import CampaignTemplate from '../../models/CampaignTemplate.js';
+import { defaultCampaignContent } from '../../services/campaign/campaignCopy.js';
 import { followingIndex } from '../../services/campaign/campaignRunner.js';
 import { resolveAdminPipelineStage } from '../../services/admin/adminPipelineStage.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
@@ -15,6 +16,7 @@ import { parseCampaignDeliveryKey } from '../../services/campaign/campaignCore.j
 import { campaignNotFound, normalEmail } from './helpers.js';
 import { loadContactIdentities, personRoleLabel } from '../../services/campaign/contactIdentity.js';
 import { loadSendStatus, roleSendNote } from '../../services/campaign/campaignSendStatus.js';
+import { prefixRange } from '../../services/campaign/deliveryKeyRange.js';
 
 const SALES_SOURCES = ['landing_chat', 'direct_inquiry'];
 
@@ -30,15 +32,30 @@ async function upcomingEmails(campaign, steps, enrollment, sentSteps) {
     if (at) at = new Date(at.getTime() + nextStepDelayMs(index, next));
     index = next;
   }
-  const contents = await Promise.all(rows.map((row) => publishedContent(campaign, steps[row.index], enrollment.variant || 'a').catch(() => null)));
-  return rows.map((row, position) => ({
-    step_id: steps[row.index].id,
-    day: steps[row.index].day + 1,
-    variant: enrollment.variant || 'a',
-    subject: contents[position]?.subject || steps[row.index].subject,
-    at: row.at,
-    estimated: position > 0,
-  }));
+  const variant = enrollment.variant || 'a';
+  const stepIds = rows.map((row) => steps[row.index].id);
+  const campaignKeys = [campaign.key, campaign.base_key].filter(Boolean);
+  const templates = stepIds.length
+    ? await CampaignTemplate.find({ campaign_key: { $in: campaignKeys }, step_id: { $in: stepIds }, status: 'published' }).sort({ revision: -1 }).lean()
+    : [];
+  const pick = (stepId) => {
+    const find = (version) => templates.find((row) => row.campaign_key === campaign.key && row.step_id === stepId && row.variant === version)
+      || (campaign.base_key ? templates.find((row) => row.campaign_key === campaign.base_key && row.step_id === stepId && row.variant === version) : null);
+    return stepId === 'd1' ? find(variant) : ((variant === 'b' ? find('b') : null) || find(''));
+  };
+  return rows.map((row, position) => {
+    const step = steps[row.index];
+    const saved = pick(step.id);
+    const defaults = defaultCampaignContent(campaign, step, variant);
+    return {
+      step_id: step.id,
+      day: step.day + 1,
+      variant,
+      subject: saved?.subject || defaults.subject || step.subject,
+      at: row.at,
+      estimated: position > 0,
+    };
+  });
 }
 
 function parseDeliveryKey(key) {
@@ -54,7 +71,7 @@ export async function adminCampaignContactTimeline(req, res) {
   const [enrollment, events, deliveries, prospect, inquiry, account, salesLead] = await Promise.all([
     EmailCampaignEnrollment.findOne({ campaign_key: campaign.key, email }).select('email first_name role region status step_index variant next_send_at clicked held createdAt user_id enrollment_cycle stop_reason').lean(),
     CampaignEvent.find({ campaign_id: campaign.key, email }).select('step_id variant cycle kind occurred_at createdAt detail').lean(),
-    EmailDelivery.find({ recipient: email, $or: [{ source: 'campaign', idempotency_key: { $regex: `^campaign:${campaign.key}:` } }, { source: 'campaign_journey', idempotency_key: `click-followup:${campaign.key}:${email}` }] }).select('idempotency_key status last_error createdAt updatedAt').lean(),
+    EmailDelivery.find({ recipient: email, $or: [{ source: 'campaign', ...prefixRange(`campaign:${campaign.key}:`) }, { source: 'campaign_journey', ...prefixRange(`click-followup:${campaign.key}:`) }] }).select('idempotency_key status last_error createdAt updatedAt').lean(),
     ProspectContact.findOne({ email }).select('first_name last_name phone role region consent_basis consent_at source createdAt').lean(),
     EnterpriseInquiry.findOne({ email }).select('full_name phone company_name city').lean(),
     User.findOne({ email }).select('_id email first_name last_name role phone profile_image cover_image cover_image_position cover_image_zoom').lean(),

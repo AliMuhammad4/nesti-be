@@ -18,6 +18,10 @@ const campaignEventSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 campaignEventSchema.index({ campaign_id: 1, kind: 1, createdAt: -1 });
+campaignEventSchema.index({ campaign_id: 1, createdAt: -1 });
+campaignEventSchema.index({ campaign_id: 1, email: 1, occurred_at: -1 });
 campaignEventSchema.index({ email: 1, createdAt: -1 });
+campaignEventSchema.index({ detail: 1 });
+campaignEventSchema.index({ message_id: 1 });
 
 export default mongoose.model('CampaignEvent', campaignEventSchema);

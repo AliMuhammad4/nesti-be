@@ -5,6 +5,7 @@ import EmailSuppression from '../models/EmailSuppression.js';
 import EnterpriseInquiry from '../models/EnterpriseInquiry.js';
 import NewsletterSubscriber from '../models/NewsletterSubscriber.js';
 import LeadProfile from '../models/LeadProfile.js';
+import EmailCampaignEnrollment from '../models/EmailCampaignEnrollment.js';
 
 function tokenEmail(req) {
   const token = String(req.query?.token || req.body?.token || '');
@@ -57,7 +58,10 @@ export async function publicSaveEmailPreferences(req, res) {
   const preferences = await saveEmailPreferences(email, input, 'preferences');
   if (preferences?.unsubscribed_all) {
     await optOutMarketingEmail(email, 'preferences');
-    await recordCampaignEvent({ email, kind: 'unsubscribed', campaign_id: '' }).catch(() => {});
+    const keys = await EmailCampaignEnrollment.distinct('campaign_key', { email }).catch(() => []);
+    for (const campaignId of keys.length ? keys : ['']) {
+      await recordCampaignEvent({ email, kind: 'unsubscribed', campaign_id: campaignId || '' }).catch(() => {});
+    }
   }
   const fresh = await readEmailPreferences(email);
   const message = fresh.unsubscribed_all

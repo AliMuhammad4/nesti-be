@@ -49,12 +49,17 @@ export function nextSendHourAt(now, timeZone, hour) {
 export async function resolveAbTest({ campaignKey, stepId, email, fallbackVariant = 'a', now = new Date(), timeZone = 'America/Toronto' }) {
   const tests = await testsFor(campaignKey, stepId);
   if (!tests.length) return { active: false, variant: fallbackVariant || 'a', content: null, deferUntil: null };
-  const split = Number(tests[0].split_percent) || 50;
-  const assigned = bucket(email, campaignKey, stepId) < split ? 'a' : 'b';
   const merged = {};
   let deferUntil = null;
+  let logged = '';
+  let winnerLogged = '';
   for (const test of tests) {
-    const chosen = test.winner === 'a' || test.winner === 'b' ? test.winner : assigned;
+    const split = Number(test.split_percent) || 50;
+    const assigned = bucket(email, campaignKey, stepId) < split ? 'a' : 'b';
+    if (!logged) logged = assigned;
+    const hasWinner = test.winner === 'a' || test.winner === 'b';
+    if (hasWinner && !winnerLogged) winnerLogged = test.winner;
+    const chosen = hasWinner ? test.winner : assigned;
     const variant = chosen === 'b' ? test.variant_b || {} : test.variant_a || {};
     if (test.test_type === 'subject' && variant.subject) {
       merged.subject = variant.subject;
@@ -82,7 +87,7 @@ export async function resolveAbTest({ campaignKey, stepId, email, fallbackVarian
       if (Number.isFinite(hour) && hourInZone(now, timeZone) !== hour) deferUntil = nextSendHourAt(now, timeZone, hour);
     }
   }
-  return { active: true, variant: assigned, content: merged, deferUntil };
+  return { active: true, variant: winnerLogged || logged || fallbackVariant || 'a', content: merged, deferUntil };
 }
 
 export function applyAbContent(content, override) {

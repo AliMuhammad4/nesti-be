@@ -82,19 +82,20 @@ export function withinFrequencyCap(dailyCount, weeklyCount, dailyCap = FREQUENCY
 export async function marketingCounts(email, now = new Date(), excludeId = null) {
   const address = normal(email);
   if (!address) return { dailyCount: 0, weeklyCount: 0 };
-  const exclude = excludeId ? { _id: { $ne: excludeId } } : {};
+  if (EmailDelivery.db?.readyState !== 1) return { dailyCount: 0, weeklyCount: 0 };
+  const exclude = excludeId && /^[a-f0-9]{24}$/i.test(String(excludeId)) ? { _id: { $ne: excludeId } } : {};
   const [dailyCount, weeklyCount] = await Promise.all([
     EmailDelivery.countDocuments({
       recipient: address,
       source: { $in: MARKETING_SOURCES },
-      status: { $in: ['queued', 'sending', 'sent'] },
+      status: { $in: ['sending', 'sent'] },
       createdAt: { $gte: new Date(now.getTime() - DAY_MS) },
       ...exclude,
     }),
     EmailDelivery.countDocuments({
       recipient: address,
       source: { $in: MARKETING_SOURCES },
-      status: { $in: ['queued', 'sending', 'sent'] },
+      status: { $in: ['sending', 'sent'] },
       createdAt: { $gte: new Date(now.getTime() - 7 * DAY_MS) },
       ...exclude,
     }),
@@ -112,8 +113,8 @@ export async function underDailyCap(email, now = new Date(), excludeId = null) {
 
 export async function openRoleEnrollment(email) {
   const address = normal(email);
-  if (!address) return null;
-  return EmailCampaignEnrollment.findOne({ email: address, status: { $in: OPEN_ENROLLMENT } }).select('campaign_key status').lean();
+  if (!address || EmailCampaignEnrollment.db?.readyState !== 1) return null;
+  return EmailCampaignEnrollment.findOne({ email: address, status: 'active' }).select('campaign_key status').lean();
 }
 
 export const underFrequencyCap = underDailyCap;
@@ -122,7 +123,7 @@ export async function inOnboardingOrTrialOverlap(email, userId = null, now = new
   const cfg = await loadFrequencyConfig();
   if (!cfg.overlap_exclusion_enabled) return false;
   const address = normal(email);
-  if (address && await EmailCampaignEnrollment.exists({ email: address, status: { $in: OPEN_ENROLLMENT } })) return true;
+  if (address && await EmailCampaignEnrollment.exists({ email: address, status: 'active' })) return true;
   if (!userId) return false;
   const user = await User.findById(userId).select('createdAt client_trial_started_at').lean();
   if (!user) return false;

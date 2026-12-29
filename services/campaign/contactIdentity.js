@@ -50,14 +50,17 @@ export async function loadContactIdentities(emails) {
   const addresses = [...new Set((emails || []).map(normal).filter(Boolean))];
   const identities = new Map();
   if (!addresses.length) return identities;
-  const [accounts, prospects, inquiries] = await Promise.all([
-    User.find({ email: { $in: addresses } }).select('_id email first_name last_name phone role').lean(),
+  const [accountRows, prospects, inquiries] = await Promise.all([
+    User.aggregate([
+      { $match: { email: { $in: addresses } } },
+      { $project: { _id: 1, email: 1, first_name: 1, last_name: 1, phone: 1, role: 1 } },
+      { $lookup: { from: ProfessionalProfile.collection.name, localField: '_id', foreignField: 'user_id', pipeline: [{ $project: { _id: 0, user_id: 1, phone: 1 } }], as: 'profiles' } },
+    ]),
     ProspectContact.find({ email: { $in: addresses } }).select('email first_name last_name phone').lean(),
     EnterpriseInquiry.find({ email: { $in: addresses } }).select('email full_name phone').lean(),
   ]);
-  const profiles = accounts.length
-    ? await ProfessionalProfile.find({ user_id: { $in: accounts.map((row) => row._id) } }).select('user_id phone').lean()
-    : [];
+  const accounts = accountRows.map(({ profiles, ...row }) => row);
+  const profiles = accountRows.flatMap((row) => row.profiles || []);
   const accountByEmail = new Map(accounts.map((row) => [normal(row.email), row]));
   const prospectByEmail = new Map(prospects.map((row) => [normal(row.email), row]));
   const inquiryByEmail = new Map();

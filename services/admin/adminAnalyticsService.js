@@ -107,59 +107,70 @@ async function countCreatedSince(Model, since, filter = {}) {
   return Model.countDocuments({ ...filter, createdAt: { $gte: since } });
 }
 
+async function createdSinceCounts(Model, since7, since30) {
+  const [row] = await Model.aggregate([{
+    $group: {
+      _id: null,
+      d7: { $sum: { $cond: [{ $gte: ['$createdAt', since7] }, 1, 0] } },
+      d30: { $sum: { $cond: [{ $gte: ['$createdAt', since30] }, 1, 0] } },
+    },
+  }]);
+  return { d7: row?.d7 || 0, d30: row?.d30 || 0 };
+}
+
+let overviewCache = null;
+let overviewCacheAt = 0;
+const OVERVIEW_CACHE_MS = 15 * 1000;
+
 export async function getAdminOverviewService() {
+  if (overviewCache && Date.now() - overviewCacheAt < OVERVIEW_CACHE_MS) return overviewCache;
+  const payload = await buildAdminOverviewService();
+  overviewCache = payload;
+  overviewCacheAt = Date.now();
+  return payload;
+}
+
+async function buildAdminOverviewService() {
   const now = new Date();
   const since7 = new Date(now);
   since7.setDate(since7.getDate() - 7);
   const since30 = new Date(now);
   since30.setDate(since30.getDate() - 30);
 
+  const landingChatFilter = { 'compatibility_factors.source': 'landing_chat' };
   const [
-    totalUsers,
-    activeUsers,
-    suspendedUsers,
+    userCountRows,
     usersByRole,
     totalProfessionals,
     professionalsByType,
     totalClients,
-    totalLeads,
-    openLeads,
-    closedLeads,
+    leadCountRows,
     propertyInquiries,
     proSubsByStatus,
     clientSubsByStatus,
     totalReferrals,
     invites7d,
     calls7d,
-    newUsers7d,
-    newUsers30d,
-    newClients7d,
-    newClients30d,
-    newPros7d,
-    newPros30d,
-    newLeads7d,
-    newLeads30d,
+    userGrowth,
+    clientGrowth,
+    professionalGrowth,
+    leadGrowth,
     recentUsers,
     recentLeads,
-    deskLeadTotal,
-    deskLeadOpen,
-    deskLeads7d,
-    pendingVerifications,
-    approvedVerifications,
-    rejectedVerifications,
+    deskCountRows,
+    credentialRows,
     activePaidProByPlan,
     activePaidClientByTier,
+    paidClientRows,
+    landingChatLeads7d,
+    recentLandingRows,
   ] = await Promise.all([
-    User.countDocuments({}),
-    User.countDocuments({ is_active: { $ne: false } }),
-    User.countDocuments({ is_active: false }),
+    User.aggregate([{ $group: { _id: null, total: { $sum: 1 }, active: { $sum: { $cond: [{ $ne: ['$is_active', false] }, 1, 0] } }, suspended: { $sum: { $cond: [{ $eq: ['$is_active', false] }, 1, 0] } } } }]),
     User.aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]),
     ProfessionalProfile.countDocuments({}),
     ProfessionalProfile.aggregate([{ $group: { _id: '$professional_type', count: { $sum: 1 } } }]),
     ClientProfile.countDocuments({}),
-    LeadMatch.countDocuments({}),
-    LeadMatch.countDocuments({ match_status: { $nin: ['converted', 'closed_lost'] } }),
-    LeadMatch.countDocuments({ match_status: { $in: ['converted', 'closed_lost'] } }),
+    LeadMatch.aggregate([{ $group: { _id: null, total: { $sum: 1 }, closed: { $sum: { $cond: [{ $in: ['$match_status', ['converted', 'closed_lost']] }, 1, 0] } } } }]),
     LeadMatch.countDocuments({
       $or: [
         { 'compatibility_factors.inquired_property_id': { $exists: true, $nin: [null, ''] } },
@@ -171,14 +182,10 @@ export async function getAdminOverviewService() {
     Referral.countDocuments({}),
     countCreatedSince(InviteLink, since7),
     countCreatedSince(ProfessionalCall, since7),
-    countCreatedSince(User, since7),
-    countCreatedSince(User, since30),
-    countCreatedSince(ClientProfile, since7),
-    countCreatedSince(ClientProfile, since30),
-    countCreatedSince(ProfessionalProfile, since7),
-    countCreatedSince(ProfessionalProfile, since30),
-    countCreatedSince(LeadMatch, since7),
-    countCreatedSince(LeadMatch, since30),
+    createdSinceCounts(User, since7, since30),
+    createdSinceCounts(ClientProfile, since7, since30),
+    createdSinceCounts(ProfessionalProfile, since7, since30),
+    createdSinceCounts(LeadMatch, since7, since30),
     User.find({})
       .sort({ createdAt: -1 })
       .limit(8)
@@ -190,18 +197,11 @@ export async function getAdminOverviewService() {
       .select('match_status lead_type user_id createdAt compatibility_factors')
       .populate('user_id', 'first_name last_name email role')
       .lean(),
-    EnterpriseInquiry.countDocuments({ source: { $in: ['landing_chat', 'direct_inquiry'] } }),
-    EnterpriseInquiry.countDocuments({
-      source: { $in: ['landing_chat', 'direct_inquiry'] },
-      close_outcome: { $nin: ['won', 'lost'] },
-    }),
-    EnterpriseInquiry.countDocuments({
-      source: { $in: ['landing_chat', 'direct_inquiry'] },
-      createdAt: { $gte: since7 },
-    }),
-    ProfessionalProfile.countDocuments({ credential_status: CREDENTIAL_STATUS.PENDING_REVIEW }),
-    ProfessionalProfile.countDocuments({ credential_status: CREDENTIAL_STATUS.APPROVED }),
-    ProfessionalProfile.countDocuments({ credential_status: CREDENTIAL_STATUS.REJECTED }),
+    EnterpriseInquiry.aggregate([
+      { $match: { source: { $in: ['landing_chat', 'direct_inquiry'] } } },
+      { $group: { _id: null, total: { $sum: 1 }, open: { $sum: { $cond: [{ $not: [{ $in: ['$close_outcome', ['won', 'lost']] }] }, 1, 0] } }, recent: { $sum: { $cond: [{ $gte: ['$createdAt', since7] }, 1, 0] } } } },
+    ]),
+    ProfessionalProfile.aggregate([{ $group: { _id: '$credential_status', count: { $sum: 1 } } }]),
     Subscription.find({ status: { $in: ['active', 'trialing'] } })
       .select('plan_key billing_period status cancel_at_period_end current_period_end last_synced_at metadata trial_end')
       .lean(),
@@ -209,7 +209,42 @@ export async function getAdminOverviewService() {
       { $match: { status: { $in: ['active', 'trialing'] } } },
       { $group: { _id: '$tier', count: { $sum: 1 } } },
     ]),
+    ClientSubscription.find({ status: { $in: ['active', 'trialing'] } })
+      .select('tier billing_period pending_tier cancel_at_period_end metadata status current_period_end last_synced_at')
+      .lean(),
+    LeadMatch.countDocuments({ ...landingChatFilter, createdAt: { $gte: since7 } }),
+    LeadMatch.find(landingChatFilter)
+      .sort({ createdAt: -1 })
+      .limit(8)
+      .select('match_score lead_type createdAt compatibility_factors')
+      .lean(),
   ]);
+
+  const newUsers7d = userGrowth.d7;
+  const newUsers30d = userGrowth.d30;
+  const newClients7d = clientGrowth.d7;
+  const newClients30d = clientGrowth.d30;
+  const newPros7d = professionalGrowth.d7;
+  const newPros30d = professionalGrowth.d30;
+  const newLeads7d = leadGrowth.d7;
+  const newLeads30d = leadGrowth.d30;
+
+  const userTotals = userCountRows?.[0] || { total: 0, active: 0, suspended: 0 };
+  const totalUsers = userTotals.total || 0;
+  const activeUsers = userTotals.active || 0;
+  const suspendedUsers = userTotals.suspended || 0;
+  const leadTotals = leadCountRows?.[0] || { total: 0, closed: 0 };
+  const totalLeads = leadTotals.total || 0;
+  const closedLeads = leadTotals.closed || 0;
+  const openLeads = Math.max(0, totalLeads - closedLeads);
+  const deskTotals = deskCountRows?.[0] || { total: 0, open: 0, recent: 0 };
+  const deskLeadTotal = deskTotals.total || 0;
+  const deskLeadOpen = deskTotals.open || 0;
+  const deskLeads7d = deskTotals.recent || 0;
+  const credentialMap = Object.fromEntries((credentialRows || []).map((row) => [row._id, row.count]));
+  const pendingVerifications = credentialMap[CREDENTIAL_STATUS.PENDING_REVIEW] || 0;
+  const approvedVerifications = credentialMap[CREDENTIAL_STATUS.APPROVED] || 0;
+  const rejectedVerifications = credentialMap[CREDENTIAL_STATUS.REJECTED] || 0;
 
   const roleMap = Object.fromEntries(usersByRole.map((r) => [r._id || 'unknown', r.count]));
   const proTypeMap = Object.fromEntries(professionalsByType.map((r) => [r._id || 'unknown', r.count]));
@@ -229,11 +264,6 @@ export async function getAdminOverviewService() {
     countedPaidPro += 1;
     estimatedMrrCents += monthlyMrrCentsForProfessionalSub(row);
   }
-  const paidClientRows = await ClientSubscription.find({
-    status: { $in: ['active', 'trialing'] },
-  })
-    .select('tier billing_period pending_tier cancel_at_period_end metadata status current_period_end last_synced_at')
-    .lean();
   const clientByTier = { essential: 0, plus: 0, premium: 0 };
   let clientMrrCents = 0;
   let essentialToPlusUpgrades = 0;
@@ -241,7 +271,7 @@ export async function getAdminOverviewService() {
   let scheduledClientUpgrades = 0;
   let pendingCancellations = 0;
   let countedActiveClientSubs = 0;
-  for (const row of paidClientRows) {
+  for (const row of paidClientRows || []) {
     const countsTowardMrr = isClientSubscriptionActive(row);
     if (!countsTowardMrr) continue;
     countedActiveClientSubs += 1;
@@ -268,15 +298,6 @@ export async function getAdminOverviewService() {
   const trialToPaidConversion =
     conversionDenom > 0 ? Math.round((paidProCount / conversionDenom) * 1000) / 10 : 0;
 
-  const landingChatFilter = { 'compatibility_factors.source': 'landing_chat' };
-  const [landingChatLeads7d, recentLandingRows] = await Promise.all([
-    LeadMatch.countDocuments({ ...landingChatFilter, createdAt: { $gte: since7 } }),
-    LeadMatch.find(landingChatFilter)
-      .sort({ createdAt: -1 })
-      .limit(8)
-      .select('match_score lead_type createdAt compatibility_factors')
-      .lean(),
-  ]);
   const recentLandingChatLeads = recentLandingRows.map((lead) => ({
     id: String(lead._id),
     score: Number(lead.match_score || 0),

@@ -11,6 +11,7 @@ import { lifecycleSendAllowed } from '../services/campaign/lifecycleAdmin/lifecy
 import EmailDelivery from '../models/EmailDelivery.js';
 import { MARKETING_SOURCES } from '../services/campaign/campaignCore.js';
 import { isUserSuspendedOrBlocked } from '../services/campaign/renewal/renewalAccountGuard.js';
+import { preferenceAllows } from '../services/campaign/emailPreferences.js';
 
 export const trialNoticeDeps = { queueDirectEmail };
 
@@ -101,6 +102,7 @@ async function clientNotices(now) {
     if (!kind || !eligible(user, kind)) continue;
     if (paidUsers.has(String(user._id))) continue;
     if (!(await lifecycleSendAllowed('trial_sequence', { userId: user._id, email: user.email, stepId: 'day3' }))) continue;
+    if (!(await preferenceAllows(user.email, 'behavioral'))) continue;
     if (await sendNotice({ user, role: 'client', endsAt: user.client_trial_ends_at, kind })) sent += 1;
   }
   return sent;

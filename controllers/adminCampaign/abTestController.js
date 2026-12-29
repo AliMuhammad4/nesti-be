@@ -2,6 +2,8 @@ import CampaignAbTest from '../../models/CampaignAbTest.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import SubscriptionPayment from '../../models/SubscriptionPayment.js';
 import { loadFrequencyConfig, saveFrequencyConfig } from '../../services/campaign/campaignEligibility.js';
+import { clearAbTestCache } from '../../services/campaign/abTesting.js';
+import { resolveCampaign } from '../../services/campaign/campaignCatalog.js';
 
 const TEST_TYPES = ['subject', 'cta', 'design', 'send_time', 'offer'];
 
@@ -78,6 +80,10 @@ export async function adminUpsertAbTest(req, res) {
   if (!campaignKey || !stepId) {
     return res.status(400).json({ success: false, message: 'campaign_key and step_id are required.' });
   }
+  const unsupported = ['subscription_renewal', 'trial_sequence', 'free_profile', 'weekly_marketing', 'behavioral_automation'];
+  if (unsupported.includes(campaignKey) || !(await resolveCampaign(campaignKey))) {
+    return res.status(400).json({ success: false, message: 'A/B tests apply to role campaigns only.' });
+  }
   const split = Math.max(10, Math.min(90, parseInt(body.split_percent, 10) || 50));
   const winner = ['a', 'b', ''].includes(String(body.winner || '')) ? String(body.winner || '') : '';
   const updatedBy = String(req.user?.email || req.user?._id || '');
@@ -97,6 +103,7 @@ export async function adminUpsertAbTest(req, res) {
     },
     { upsert: true, new: true },
   ).lean();
+  clearAbTestCache();
   return res.json({ success: true, data: saved });
 }
 
@@ -113,6 +120,7 @@ export async function adminUpdateAbTest(req, res) {
   if (body.winner !== undefined && ['a', 'b', ''].includes(String(body.winner))) existing.winner = String(body.winner);
   existing.updated_by = String(req.user?.email || req.user?._id || '');
   await existing.save();
+  clearAbTestCache();
   return res.json({ success: true, data: existing.toObject() });
 }
 
@@ -120,6 +128,7 @@ export async function adminDeleteAbTest(req, res) {
   const id = String(req.params.id || '').trim();
   const deleted = await CampaignAbTest.findByIdAndDelete(id).lean();
   if (!deleted) return res.status(404).json({ success: false, message: 'A/B test not found.' });
+  clearAbTestCache();
   return res.json({ success: true, data: { id } });
 }
 

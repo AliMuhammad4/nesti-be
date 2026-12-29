@@ -323,13 +323,6 @@ function pipelineRoleExpression() {
 }
 
 function pipelineStageExpression() {
-  const userTurns = {
-    $filter: {
-      input: { $ifNull: ['$transcript', []] },
-      as: 'turn',
-      cond: { $eq: ['$$turn.role', 'user'] },
-    },
-  };
   return {
     $switch: {
       branches: [
@@ -347,7 +340,7 @@ function pipelineStageExpression() {
                   { $eq: ['$source', 'landing_chat'] },
                   {
                     $or: [
-                      { $gt: [{ $size: userTurns }, 0] },
+                      { $eq: ['$has_user_turn', true] },
                       { $gt: [{ $ifNull: ['$chat_state.turns', 0] }, 1] },
                     ],
                   },
@@ -468,11 +461,77 @@ export function buildAdminSalesPipelineAggregation(query, { skip, limit, activeO
   if (!activeOnly) selected.push({ $skip: skip });
   selected.push(
     { $limit: limit },
-    { $set: { transcript: { $slice: [{ $ifNull: ['$transcript', []] }, -12] } } },
-    { $unset: ['guide_emails.body', 'email_draft.body'] },
+    {
+      $lookup: {
+        from: EnterpriseInquiry.collection.name,
+        localField: '_id',
+        foreignField: '_id',
+        as: 'list_doc',
+      },
+    },
+    { $set: { list_doc: { $arrayElemAt: ['$list_doc', 0] } } },
+    {
+      $set: {
+        transcript: { $slice: [{ $ifNull: ['$list_doc.transcript', []] }, -12] },
+        chat_events: { $ifNull: ['$list_doc.chat_events', []] },
+        insights: '$list_doc.insights',
+        session_id: '$list_doc.session_id',
+        email_draft: {
+          subject: '$list_doc.email_draft.subject',
+          origin: '$list_doc.email_draft.origin',
+          source: '$list_doc.email_draft.source',
+          pending: '$list_doc.email_draft.pending',
+          pending_at: '$list_doc.email_draft.pending_at',
+          used_template: '$list_doc.email_draft.used_template',
+          error: '$list_doc.email_draft.error',
+          updated_at: '$list_doc.email_draft.updated_at',
+          epoch: '$list_doc.email_draft.epoch',
+        },
+        guide_emails: {
+          $map: {
+            input: { $ifNull: ['$list_doc.guide_emails', []] },
+            as: 'email',
+            in: {
+              to_email: '$$email.to_email',
+              subject: '$$email.subject',
+              plan_cards: '$$email.plan_cards',
+              type: '$$email.type',
+              status: '$$email.status',
+              failure_reason: '$$email.failure_reason',
+              idempotency_key: '$$email.idempotency_key',
+              sent_at: '$$email.sent_at',
+              queued_at: '$$email.queued_at',
+            },
+          },
+        },
+      },
+    },
+    { $unset: ['list_doc', 'guide_emails.body', 'email_draft.body'] },
   );
   return [
     { $match: { source: { $in: DESK_SOURCES } } },
+    {
+      $project: {
+        full_name: 1, email: 1, phone: 1, company_name: 1, message: 1, city: 1, country: 1,
+        interest_role: 1, inquiry_topic: 1, source: 1, status: 1, pipeline_stage: 1,
+        close_outcome: 1, voice_outcome: 1, voice_outcome_plan: 1, chat_state: 1,
+        lead_score: 1, lead_grade: 1, user_id: 1, createdAt: 1, reopen_count: 1,
+        reopened_at: 1, campaign_id: 1, campaign_step: 1, campaign_variant: 1, campaign_status: 1,
+        campaign_sales_ready: 1, close_note: 1, closed_at: 1,
+        has_user_turn: { $in: ['user', { $ifNull: ['$transcript.role', []] }] },
+        guide_emails: {
+          $map: {
+            input: { $ifNull: ['$guide_emails', []] },
+            as: 'email',
+            in: {
+              status: '$$email.status',
+              sent_at: '$$email.sent_at',
+              queued_at: '$$email.queued_at',
+            },
+          },
+        },
+      },
+    },
     { $set: { resolved_pipeline_stage: pipelineStageExpression() } },
     {
       $facet: {
@@ -564,7 +623,55 @@ export function buildAdminSalesPipelineAggregation(query, { skip, limit, activeO
   ];
 }
 
+const PIPELINE_LIST_CACHE_MS = 60 * 1000;
+const pipelineListCache = new Map();
+const pipelineListInflight = new Map();
+let pipelineListVersion = 0;
+
+export function clearSalesPipelineCache() {
+  pipelineListVersion += 1;
+  pipelineListCache.clear();
+  pipelineListInflight.clear();
+}
+
+function pipelineListCacheKey(query, page, limit, activeOnly) {
+  return JSON.stringify({
+    page,
+    limit,
+    activeOnly,
+    status: query.status || '',
+    role: query.role || '',
+    source: query.source || '',
+    q: query.q || '',
+    stage: query.stage || '',
+    needs_email: query.needs_email || '',
+    active: query.active ?? '',
+  });
+}
+
 export async function listAdminSalesPipelineService(query = {}) {
+  const { page, limit, skip } = parsePageLimitPagination(query, { defaultLimit: 10, maxLimit: 1000 });
+  const activeOnly = wantsActiveBoard(query);
+  const cacheable = !process.env.NODE_TEST_CONTEXT;
+  const cacheKey = pipelineListCacheKey(query, page, limit, activeOnly);
+  if (cacheable) {
+    const held = pipelineListCache.get(cacheKey);
+    if (held && Date.now() - held.at < PIPELINE_LIST_CACHE_MS) return held.value;
+    const pending = pipelineListInflight.get(cacheKey);
+    if (pending) return pending;
+  }
+  const load = loadAdminSalesPipelineList(query, { page, limit, skip, activeOnly, cacheable, cacheKey });
+  if (!cacheable) return load;
+  pipelineListInflight.set(cacheKey, load);
+  try {
+    return await load;
+  } finally {
+    if (pipelineListInflight.get(cacheKey) === load) pipelineListInflight.delete(cacheKey);
+  }
+}
+
+async function loadAdminSalesPipelineList(query, { page, limit, skip, activeOnly, cacheable, cacheKey }) {
+  const version = pipelineListVersion;
   try {
     await syncLandingChatsOntoDesk();
   } catch (error) {
@@ -572,8 +679,6 @@ export async function listAdminSalesPipelineService(query = {}) {
       error: error?.message,
     });
   }
-  const { page, limit, skip } = parsePageLimitPagination(query, { defaultLimit: 10, maxLimit: 1000 });
-  const activeOnly = wantsActiveBoard(query);
   const since = recentSalesEmailSince();
   let recent = { ids: [], emails: [] };
   try {
@@ -581,9 +686,21 @@ export async function listAdminSalesPipelineService(query = {}) {
   } catch (error) {
     logger.warn('Could not load recent sales emails', { error: error?.message });
   }
-  const [aggregate = {}] = await EnterpriseInquiry.aggregate(
-    buildAdminSalesPipelineAggregation(query, { skip, limit, activeOnly, recent, since }),
-  );
+  const needsEmailCount = mongoose.connection.readyState === 1
+    ? EnterpriseInquiry.countDocuments({
+      source: { $in: DESK_SOURCES },
+      ...pipelineFilter({ needs_email: '1' }, recent, since),
+    }).catch((error) => {
+      logger.warn('Could not count leads that need an email', { error: error?.message });
+      return null;
+    })
+    : Promise.resolve(null);
+  const [[aggregate = {}], needsEmail] = await Promise.all([
+    EnterpriseInquiry.aggregate(
+      buildAdminSalesPipelineAggregation(query, { skip, limit, activeOnly, recent, since }),
+    ),
+    needsEmailCount,
+  ]);
   const items = await presentInquiries(aggregate.items || []);
   for (const item of items) item.emailed_recently = emailedRecently(item, recent, since);
   const counts = {
@@ -592,19 +709,10 @@ export async function listAdminSalesPipelineService(query = {}) {
     ...(aggregate.counts?.[0] || {}),
   };
   delete counts._id;
-  if (mongoose.connection.readyState === 1) {
-    try {
-      counts.needs_email = await EnterpriseInquiry.countDocuments({
-        source: { $in: DESK_SOURCES },
-        ...pipelineFilter({ needs_email: '1' }, recent, since),
-      });
-    } catch (error) {
-      logger.warn('Could not count leads that need an email', { error: error?.message });
-    }
-  }
+  if (needsEmail != null) counts.needs_email = needsEmail;
   const total = aggregate.filtered?.[0]?.total || 0;
   const totalPages = Math.max(1, Math.ceil(total / limit));
-  return ok({
+  const payload = ok({
     items,
     counts,
     pagination: {
@@ -617,6 +725,8 @@ export async function listAdminSalesPipelineService(query = {}) {
       has_next_page: activeOnly ? total > limit : page < totalPages,
     },
   });
+  if (cacheable && version === pipelineListVersion) pipelineListCache.set(cacheKey, { at: Date.now(), value: payload });
+  return payload;
 }
 
 export async function moveAdminLeadStageService(id, body = {}) {
@@ -640,6 +750,7 @@ export async function moveAdminLeadStageService(id, body = {}) {
     if (row.status === 'resolved') row.status = stage === 'new' ? 'pending' : 'contacted';
   }
   await row.save();
+  clearSalesPipelineCache();
   emitAdminPlatformLead({
     schema: 1,
     kind: 'admin_lead_updated',
@@ -675,6 +786,7 @@ export async function deleteAdminSalesLeadService(id) {
   const row = await EnterpriseInquiry.findById(id).select('_id source').lean();
   if (!row || !DESK_SOURCES.includes(row.source || '')) return fail(404, 'Admin lead not found.');
   await EnterpriseInquiry.findByIdAndDelete(id);
+  clearSalesPipelineCache();
   emitAdminPlatformLead({
     schema: 1,
     kind: 'admin_lead_updated',

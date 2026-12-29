@@ -12,6 +12,7 @@ import {
   stepLabelFor,
 } from './renewalConstants.js';
 import { parseRenewalDeliveryKey } from './renewalMembership.js';
+import { prefixRange, renewalDeliveryKeyFilter } from '../deliveryKeyRange.js';
 import { isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
 
 function displayName(user) {
@@ -65,34 +66,43 @@ export async function renewalSentEmails({
   const escape = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const deliveryQuery = {
     source: 'campaign_journey',
-    idempotency_key: { $regex: /^renewal:/ },
+    ...prefixRange('renewal:'),
     ...(Object.keys(dateFilter).length ? { createdAt: dateFilter } : {}),
   };
   if (stepFilter && stepFilter !== 'all') {
     const stepKey = STEP_KEY[stepFilter] || stepFilter;
-    deliveryQuery.idempotency_key = { $regex: new RegExp(`^renewal:(${escape(stepKey)}|${escape(stepFilter)}):`) };
+    Object.assign(deliveryQuery, renewalDeliveryKeyFilter([stepKey, stepFilter]));
   } else if (phaseFilter && phaseFilter !== 'all') {
     const phaseNumber = phaseFilter === 'phase1' || phaseFilter === '1' ? 1 : phaseFilter === 'phase2' || phaseFilter === '2' ? 2 : phaseFilter === 'phase3' || phaseFilter === '3' ? 3 : 0;
     const stepKeys = Object.entries(STEP_PHASE).filter(([, phase]) => phase === phaseNumber).flatMap(([stepId]) => [STEP_KEY[stepId] || stepId, stepId]);
-    if (stepKeys.length) deliveryQuery.idempotency_key = { $regex: new RegExp(`^renewal:(${stepKeys.map(escape).join('|')}):`) };
+    if (stepKeys.length) Object.assign(deliveryQuery, renewalDeliveryKeyFilter(stepKeys));
   }
   if (statusFilter === 'sent') deliveryQuery.status = 'sent';
   else if (statusFilter === 'queued') deliveryQuery.status = { $in: ['queued', 'sending'] };
   else if (statusFilter === 'not_sent' || statusFilter === 'failed') deliveryQuery.status = { $in: ['failed', 'uncertain'] };
   if (term) {
-    const named = await User.find({
-      $or: [
-        { email: { $regex: escape(term), $options: 'i' } },
-        { first_name: { $regex: escape(term), $options: 'i' } },
-        { last_name: { $regex: escape(term), $options: 'i' } },
-      ],
-    }).select('email').limit(200).lean();
+    const emailSearch = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(term);
+    const named = await User.find(emailSearch
+      ? { email: term }
+      : {
+        $or: [
+          { email: { $regex: escape(term), $options: 'i' } },
+          { first_name: { $regex: escape(term), $options: 'i' } },
+          { last_name: { $regex: escape(term), $options: 'i' } },
+        ],
+      }).select('email').limit(200).lean();
     const namedEmails = named.map((row) => String(row.email || '').trim().toLowerCase()).filter(Boolean);
-    deliveryQuery.$or = [
-      { recipient: { $regex: escape(term), $options: 'i' } },
-      { subject: { $regex: escape(term), $options: 'i' } },
-      ...(namedEmails.length ? [{ recipient: { $in: namedEmails } }] : []),
-    ];
+    deliveryQuery.$or = emailSearch
+      ? [
+        { recipient: term },
+        ...(namedEmails.length ? [{ recipient: { $in: namedEmails } }] : []),
+        { subject: { $regex: escape(term), $options: 'i' } },
+      ]
+      : [
+        { recipient: { $regex: escape(term), $options: 'i' } },
+        { subject: { $regex: escape(term), $options: 'i' } },
+        ...(namedEmails.length ? [{ recipient: { $in: namedEmails } }] : []),
+      ];
   }
   if (['delivered', 'opened', 'clicked'].includes(statusFilter)) {
     const engaged = await CampaignEvent.find({

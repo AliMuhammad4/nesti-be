@@ -10,6 +10,7 @@ import { DAY, LEGACY_STEPS, PHASE_META, RENEWAL_CAMPAIGN_KEY, STEP_LABELS, phase
 import { parseRenewalDeliveryKey } from './renewalMembership.js';
 import { activeRenewalSteps } from './renewalTemplates.js';
 import { legacyUpgradeSteps, renewalSentEmails } from './renewalSentEmails.js';
+import { prefixRange } from '../deliveryKeyRange.js';
 
 function rate(part, whole) {
   return whole ? part / whole : 0;
@@ -28,15 +29,17 @@ export async function renewalAnalytics({
   historySearch = '',
   historyStatus = 'all',
   profession = '',
+  allTime = false,
+  includeHistory = true,
 } = {}, now = new Date()) {
   const rangeEnd = endDate ? new Date(endDate) : now;
-  const rangeStart = startDate ? new Date(startDate) : new Date(rangeEnd.getTime() - (days - 1) * DAY);
+  const rangeStart = allTime && !startDate ? new Date(0) : (startDate ? new Date(startDate) : new Date(rangeEnd.getTime() - (days - 1) * DAY));
   const eventFilter = { campaign_id: RENEWAL_CAMPAIGN_KEY, createdAt: { $gte: rangeStart, $lte: rangeEnd } };
   const [rawEvents, deliveries, payments, sentPage] = await Promise.all([
-    CampaignEvent.find(eventFilter).select('step_id email kind occurred_at createdAt detail link').lean(),
+    CampaignEvent.find(eventFilter).select('step_id email kind occurred_at createdAt detail link').batchSize(5000).lean(),
     EmailDelivery.find({
       source: 'campaign_journey',
-      idempotency_key: { $regex: /^renewal:/ },
+      ...prefixRange('renewal:'),
       createdAt: { $gte: rangeStart, $lte: rangeEnd },
     }).select('recipient status idempotency_key createdAt updatedAt last_error').lean(),
     SubscriptionPayment.find({
@@ -44,12 +47,14 @@ export async function renewalAnalytics({
       amount_cents: { $gt: 0 },
       campaign_id: RENEWAL_CAMPAIGN_KEY,
     }).select('user_id amount_cents billing_reason revenue_kind plan_key audience paid_at createdAt campaign_id step_id').lean(),
-    renewalSentEmails({
-      page: historyPage,
-      limit: historyLimit,
-      search: historySearch,
-      status: historyStatus,
-    }, now),
+    includeHistory
+      ? renewalSentEmails({
+        page: historyPage,
+        limit: historyLimit,
+        search: historySearch,
+        status: historyStatus,
+      }, now)
+      : Promise.resolve({ items: [], total: 0, page: 1, pageSize: historyLimit, totalPages: 1 }),
   ]);
 
   const activeSteps = activeRenewalSteps();
@@ -59,6 +64,8 @@ export async function renewalAnalytics({
   const stepOf = (d) => legacySteps.get(String(d.idempotency_key)) || parseRenewalStep(d.idempotency_key);
   const sentDeliveries = deliveries.filter((d) => d.status === 'sent' && activeStepIds.has(stepOf(d)));
   const failedDeliveries = deliveries.filter((d) => ['failed', 'uncertain'].includes(d.status) && activeStepIds.has(stepOf(d)));
+  const skippedDeliveries = failedDeliveries.filter((d) => /no longer|waited more than 14 days|not sent|skipped|window/i.test(String(d.last_error || '')));
+  const realFailed = failedDeliveries.filter((d) => !skippedDeliveries.includes(d));
   const queuedDeliveries = deliveries.filter((d) => ['queued', 'sending'].includes(d.status) && activeStepIds.has(stepOf(d)));
   const deliveryKeys = new Set(sentDeliveries.map((d) => String(d.idempotency_key)));
   let sentRows = [
@@ -272,7 +279,8 @@ export async function renewalAnalytics({
     campaign_key: RENEWAL_CAMPAIGN_KEY,
     totals: {
       sent: sentCount,
-      failed: failedDeliveries.length,
+      failed: realFailed.length,
+      skipped: skippedDeliveries.length,
       queued: queuedDeliveries.length,
       recipients: recipients.size,
       delivered,

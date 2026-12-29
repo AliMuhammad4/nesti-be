@@ -27,5 +27,7 @@ emailCampaignEnrollmentSchema.index(
 );
 emailCampaignEnrollmentSchema.index({ status: 1, next_send_at: 1 });
 emailCampaignEnrollmentSchema.index({ email: 1, status: 1 });
+emailCampaignEnrollmentSchema.index({ journey: 1, createdAt: -1 });
+emailCampaignEnrollmentSchema.index({ campaign_key: 1, status: 1 });
 
 export default mongoose.model('EmailCampaignEnrollment', emailCampaignEnrollmentSchema);

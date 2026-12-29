@@ -14,6 +14,7 @@ import { greetingName } from '../../services/campaign/contactName.js';
 import { normalizeImportRow } from '../../services/campaign/prospectImport.js';
 import { activeElsewhere, OPEN_ENROLLMENT, sendBlockReason } from '../../services/campaign/campaignEligibility.js';
 import { campaignNotFound, normalEmail, blockedEmails } from './helpers.js';
+import { clearCampaignStatsCache } from '../../services/campaign/campaignStats.js';
 
 export async function enrollCampaignContacts(campaign, release, only = '') {
   const scope = campaign.import_batch ? { import_batch: campaign.import_batch } : { role: campaign.role, import_batch: { $nin: await importedBatches() } };
@@ -117,6 +118,7 @@ export async function adminCampaignEnrollNew(req, res) {
   if (!release || release.status !== 'live' || release.ended) return res.status(400).json({ success: false, message: release?.ended ? 'This campaign has ended. Start it again first.' : 'Launch the campaign before starting it for new contacts.' });
   if (release.paused) return res.status(400).json({ success: false, message: 'This campaign is paused. Resume it before starting it for new contacts.' });
   const result = await enrollCampaignContacts(campaign, release, normalEmail(req.body?.email));
+  clearCampaignStatsCache();
   return res.json({ success: true, data: result });
 }
 
@@ -169,8 +171,10 @@ export async function adminCampaignContactAction(req, res) {
   const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
   let updated = 0;
   const skipped = [];
+  const enrollments = await EmailCampaignEnrollment.find({ campaign_key: campaign.key, email: { $in: emails } });
+  const enrollmentBy = new Map(enrollments.map((row) => [normalEmail(row.email), row]));
   for (const email of emails) {
-    const row = await EmailCampaignEnrollment.findOne({ campaign_key: campaign.key, email });
+    const row = enrollmentBy.get(email);
     if (!row) {
       skipped.push({ email, reason: 'Contact not found in this campaign.' });
       continue;
@@ -180,6 +184,7 @@ export async function adminCampaignContactAction(req, res) {
     else updated += 1;
   }
   if (emails.length === 1 && skipped.length) return res.status(400).json({ success: false, message: skipped[0].reason });
+  clearCampaignStatsCache();
   return res.json({ success: true, data: { updated, skipped } });
 }
 
@@ -266,13 +271,10 @@ export async function adminCampaignAddContact(req, res) {
       if (error?.code !== 11000) throw error;
     }
   }
+  clearCampaignStatsCache();
   return res.json({ success: true, data: { saved: true, joined, already_enrolled: Boolean(enrolled), in_other_campaign: Boolean(otherCampaign), live: release?.status === 'live' && !release.ended } });
 }
 
-
-function escapeRegex(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 export async function adminRemoveInvalidContacts(req, res) {
   const raw = Array.isArray(req.body?.emails) ? req.body.emails : req.body?.email ? [req.body.email] : [];
@@ -284,29 +286,29 @@ export async function adminRemoveInvalidContacts(req, res) {
   const accounts = new Set();
   for (let offset = 0; offset < emails.length; offset += 500) {
     const chunk = emails.slice(offset, offset + 500);
-    const ci = { $in: chunk.map((email) => new RegExp(`^${escapeRegex(email)}$`, 'i')) };
-    const keyMatch = { $regex: `^campaign:[^:]+:[^:]+:(${chunk.map(escapeRegex).join('|')}):[^:]+`, $options: 'i' };
-    for (const row of await User.find({ email: ci }).select('email').lean()) accounts.add(normalEmail(row.email));
+    for (const row of await User.find({ email: { $in: chunk } }).select('email').lean()) accounts.add(normalEmail(row.email));
     const [enrollmentRes, prospectRes, deliveryRes, eventRes] = await Promise.all([
-      EmailCampaignEnrollment.deleteMany({ email: ci }),
-      ProspectContact.deleteMany({ email: ci }),
-      EmailDelivery.deleteMany({ $or: [{ recipient: ci, source: 'campaign' }, { idempotency_key: keyMatch }] }),
-      CampaignEvent.deleteMany({ email: ci }),
+      EmailCampaignEnrollment.deleteMany({ email: { $in: chunk } }),
+      ProspectContact.deleteMany({ email: { $in: chunk } }),
+      EmailDelivery.deleteMany({ recipient: { $in: chunk }, source: 'campaign' }),
+      CampaignEvent.deleteMany({ email: { $in: chunk } }),
     ]);
     totals.enrollments += enrollmentRes.deletedCount || 0;
     totals.prospects += prospectRes.deletedCount || 0;
     totals.deliveries += deliveryRes.deletedCount || 0;
     totals.events += eventRes.deletedCount || 0;
   }
-  let suppressed = 0;
-  for (const email of emails) {
-    const result = await EmailSuppression.updateOne(
-      { email },
-      { $setOnInsert: { email, reason: 'bounce', source: 'admin_remove' } },
-      { upsert: true },
-    ).catch(() => null);
-    if (result?.upsertedCount) suppressed += 1;
-  }
+  const suppressionWrite = emails.length
+    ? await EmailSuppression.bulkWrite(emails.map((email) => ({
+      updateOne: {
+        filter: { email },
+        update: { $setOnInsert: { email, reason: 'bounce', source: 'admin_remove' } },
+        upsert: true,
+      },
+    })), { ordered: false }).catch(() => null)
+    : null;
+  const suppressed = suppressionWrite?.upsertedCount || 0;
+  clearCampaignStatsCache();
   return res.json({
     success: true,
     data: {

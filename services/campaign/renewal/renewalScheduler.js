@@ -18,7 +18,7 @@ import {
   TRIAL_KINDS,
 } from './renewalConstants.js';
 import { isSignedUpAccount, isUserSuspendedOrBlocked } from './renewalAccountGuard.js';
-import { loadRenewalConfig } from './renewalConfig.js';
+import { clearRenewalConfigCache, loadRenewalConfig } from './renewalConfig.js';
 import {
   hasPaidPlanRecord,
   nextRenewalAction,
@@ -35,6 +35,7 @@ import {
 } from './renewalMembership.js';
 import { renderRenewalEmail, renewalTemplateFor } from './renewalTemplates.js';
 import { loadEligibleRenewalEntries } from './renewalContacts.js';
+import { lifecycleDeliveryKeyFilter, prefixRange } from '../deliveryKeyRange.js';
 
 async function alreadySent(key) {
   if (await EmailDelivery.exists({ idempotency_key: key })) return true;
@@ -51,7 +52,7 @@ export async function sendRenewalStep({ user, stepId, dedupeKey, category = 'pro
   if (user?._id && await CampaignRenewalState.exists({ user_id: user._id, hold: { $in: ['paused', 'stopped'] } })) return false;
   if (await isSuppressed(email)) return false;
   if (category && !(await preferenceAllows(email, category))) return false;
-  const holdReason = await campaignHoldReason(email, now, { roleOverlap: true });
+  const holdReason = await campaignHoldReason(email, now, { roleOverlap: false });
   const template = await renewalTemplateFor(stepId);
   if (!template) return false;
   const rendered = renderRenewalEmail(template, user, false);
@@ -138,7 +139,7 @@ async function sendEligibleTrialWinback({ user, audience, entry, cfg, now }) {
   if (!trialWinbackDue(entry, cfg, now)) return false;
   if (await EmailDelivery.exists({
     recipient: String(user.email || '').trim().toLowerCase(),
-    idempotency_key: { $regex: '^trial-(pro|client|ended|ending)-' },
+    ...lifecycleDeliveryKeyFilter('trial_sequence'),
     status: { $in: ['queued', 'sending', 'sent'] },
     createdAt: { $gte: new Date(now.getTime() - 24 * 60 * 60 * 1000) },
   })) return false;
@@ -179,7 +180,8 @@ async function sendEligibleRenewal({ user, audience, entry, cfg, now }) {
     if (await renewalWinbackDelivered(audienceKey, user._id, tag) || await renewalAnyWinbackDelivered(user._id)) return false;
     const expiryKey = renewalDedupeKey('expired', audienceKey, user._id, tag);
     const expiredSent = Boolean(await EmailDelivery.exists({
-      idempotency_key: { $regex: `^renewal:expired:[^:]+:${String(user._id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:` },
+      recipient: String(user.email || '').trim().toLowerCase(),
+      ...prefixRange('renewal:expired:'),
       status: 'sent',
     }));
     const expiredQueued = await alreadySent(expiryKey) || await renewalExpiredDelivered(audienceKey, user._id, tag) || await renewalAnyExpiredDelivered(user._id);
@@ -227,6 +229,8 @@ async function sendEligibleRenewal({ user, audience, entry, cfg, now }) {
 }
 
 export async function runSubscriptionRenewal(now = new Date()) {
+  // Read the saved status before sending, so a pause made on another server applies at once.
+  clearRenewalConfigCache();
   const cfg = await loadRenewalConfig();
   if (cfg.status !== 'live') return { sent: 0, disabled: true, status: cfg.status };
 
@@ -243,7 +247,7 @@ export async function runSubscriptionRenewal(now = new Date()) {
   const deadline = Date.now() + 20 * 1000;
   for (const entry of entries) {
     if (Date.now() > deadline) break;
-    if (entry.display_only || held.has(String(entry.user?._id)) || blocked.has(String(entry.user?.email || '').trim().toLowerCase())) continue;
+    if ((entry.display_only && entry.kind !== 'trial_ended') || held.has(String(entry.user?._id)) || blocked.has(String(entry.user?.email || '').trim().toLowerCase())) continue;
     const user = entry.user;
     if (!isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) continue;
     await syncSubscriptionTransition({ user, audience: entry.audience, status: entry.status, tier: entry.tier, cancelAtEnd: entry.cancel_at_period_end, now });
@@ -251,5 +255,6 @@ export async function runSubscriptionRenewal(now = new Date()) {
   }
 
   await CampaignRenewalConfig.updateOne({ key: RENEWAL_CAMPAIGN_KEY }, { $set: { last_run_at: now } }, { upsert: true });
+  clearRenewalConfigCache();
   return { sent };
 }

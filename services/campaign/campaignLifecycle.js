@@ -42,6 +42,7 @@ import { evaluateProfessionalProfileSetup } from '../../utils/professionalProfil
 import { getClientProfileCompleteness } from '../matching/clientProfileMapper.js';
 import { CREDENTIAL_STATUS } from '../../constants/credentialDocuments.js';
 import { recoveryCopy } from './campaignSchedule.js';
+import { lifecycleDeliveryKeyFilter, prefixRange, prefixRanges } from './deliveryKeyRange.js';
 import { sendBlockReason, sendBlockReasons, hasPaidPlan } from './campaignEligibility.js';
 import { runBehavioralTriggers } from './behavioralTriggers.js';
 import { lifecycleSendAllowed, lifecycleStepDisabled } from './lifecycleAdmin/lifecycleControl.js';
@@ -133,7 +134,8 @@ async function enrollOne({ email, role, firstName, userId, region, inquiryId }, 
 }
 
 const ENROLL_CURSOR = 'campaign-enroll-cursor';
-const FREE_ONBOARDING_MS = 15 * DAY;
+const FREE_ONBOARDING_MS = 35 * DAY;
+const SIGNED_UP_REENTRY_AFTER = new Date('2026-12-29T12:00:00.000Z');
 
 async function pageAfter(model, filter, after, limit, select = '') {
   let query = model.find(after ? { ...filter, _id: { $gt: after } } : filter).sort({ _id: 1 }).limit(limit);
@@ -184,8 +186,8 @@ export async function enrollAcquisitionBatch() {
   const accountEmails = accounts.rows.map((account) => String(account.email || '').trim().toLowerCase()).filter(Boolean);
   const [trialRows, checkoutRows, existingRows] = accountIds.length ? await Promise.all([
     Subscription.find({ user_id: { $in: accountIds }, status: 'free_trial', trial_end: { $gt: new Date() } }).select('user_id').lean(),
-    CheckoutIntent.find({ user_id: { $in: accountIds }, status: 'open' }).select('user_id').lean(),
-    EmailCampaignEnrollment.find({ email: { $in: accountEmails } }).select('email campaign_key status first_name user_id inquiry_id').lean(),
+    CheckoutIntent.find({ user_id: { $in: accountIds }, status: 'open', createdAt: { $gte: new Date(Date.now() - 7 * DAY) } }).select('user_id').lean(),
+    EmailCampaignEnrollment.find({ email: { $in: accountEmails } }).select('email campaign_key status stop_reason first_name user_id inquiry_id').lean(),
   ]) : [[], [], []];
   const trialIds = new Set(trialRows.map((row) => String(row.user_id)));
   const checkoutIds = new Set(checkoutRows.map((row) => String(row.user_id)));
@@ -199,6 +201,18 @@ export async function enrollAcquisitionBatch() {
     if (!campaign || !address || !live.get(campaign.key)) continue;
     const existing = existingBy.get(`${campaign.key}|${address}`);
     if (existing) {
+      const reentry = existing.status === 'stopped'
+        && existing.stop_reason === 'signed_up'
+        && account.createdAt
+        && new Date(account.createdAt).getTime() >= SIGNED_UP_REENTRY_AFTER.getTime();
+      if (reentry) {
+        await EmailCampaignEnrollment.updateOne(
+          { _id: existing._id, status: 'stopped', stop_reason: 'signed_up' },
+          { $set: { status: live.get(campaign.key)?.paused ? 'paused' : 'active', stop_reason: '', held: false, user_id: account._id, next_send_at: new Date() }, $inc: { enrollment_cycle: 1 } },
+        );
+        enrolled += 1;
+        continue;
+      }
       const patch = {};
       if (!existing.user_id) patch.user_id = account._id;
       if (Object.keys(patch).length) await EmailCampaignEnrollment.updateOne({ _id: existing._id }, { $set: patch });
@@ -260,7 +274,8 @@ function shell(title, inner, email) {
 async function sendJourney({ email, subject, html, text, key, source = 'campaign_journey', category = '' }) {
   if (await isSuppressed(email)) return false;
   if (category && !(await preferenceAllows(email, category))) return false;
-  const holdReason = await campaignHoldReason(email, new Date(), { roleOverlap: true });
+  const conversionMail = /^trial-(pro|client|ended|ending)-/.test(String(key || '')) || String(key || '').startsWith('renewal:');
+  const holdReason = await campaignHoldReason(email, new Date(), { roleOverlap: !conversionMail });
   const result = await enqueueEmail({
     email,
     subject,
@@ -291,16 +306,27 @@ export async function sendCheckoutRecovery(now = new Date()) {
     ['24h', 24 * HOUR],
     ['72h', 72 * HOUR],
   ];
+  const dueIntents = open.filter((intent) => {
+    const age = now.getTime() - new Date(intent.createdAt).getTime();
+    return marks.some(([id, wait]) => age >= wait && !(intent.recovery_sent || []).includes(id));
+  });
+  const userIds = [...new Set(dueIntents.map((intent) => String(intent.user_id || '')).filter(Boolean))];
+  const [users, profiles] = await Promise.all([
+    userIds.length ? User.find({ _id: { $in: userIds } }).select('email first_name role is_active suspended_at status').lean() : [],
+    userIds.length ? ProfessionalProfile.find({ user_id: { $in: userIds } }).select('user_id credential_status').lean() : [],
+  ]);
+  const userBy = new Map(users.map((user) => [String(user._id), user]));
+  const profileBy = new Map(profiles.map((profile) => [String(profile.user_id), profile]));
   let sent = 0;
   for (const intent of open) {
     const age = now.getTime() - new Date(intent.createdAt).getTime();
     const due = marks.find(([id, wait]) => age >= wait && !(intent.recovery_sent || []).includes(id));
     if (!due) continue;
-    const user = await User.findById(intent.user_id).select('email first_name role is_active suspended_at status').lean();
+    const user = userBy.get(String(intent.user_id));
     if (!user?.email || isUserSuspendedOrBlocked(user)) continue;
     if (!(await lifecycleSendAllowed('behavioral_automation', { userId: user._id, email: user.email, stepId: 'abandoned_checkout' }))) continue;
     if (intent.audience !== 'client') {
-      const profile = await ProfessionalProfile.findOne({ user_id: intent.user_id }).select('credential_status').lean();
+      const profile = profileBy.get(String(intent.user_id));
       if (profile?.credential_status !== CREDENTIAL_STATUS.APPROVED) continue;
     }
     const path = checkoutPath(intent);
@@ -377,12 +403,12 @@ async function alreadySentKey(key) {
   return Boolean(await CampaignEvent.exists({ kind: 'queued', detail: key }));
 }
 
-async function emailedSince(email, pattern, since) {
+async function emailedSince(email, keyFilter, since) {
   const address = String(email || '').trim().toLowerCase();
   if (!address) return false;
   return Boolean(await EmailDelivery.exists({
     recipient: address,
-    idempotency_key: { $regex: pattern },
+    ...keyFilter,
     status: { $in: ['queued', 'sending', 'sent'] },
     createdAt: { $gte: since },
   }));
@@ -527,7 +553,7 @@ async function sendTrialStep({ user, persona, id, key, trialEnd, now, legacy }) 
   if (await alreadySentKey(key)) return false;
   if (legacy && await EmailDelivery.exists({ idempotency_key: legacy })) return false;
   if (await hasPaidPlan(user._id)) return false;
-  if (await CheckoutIntent.exists({ user_id: user._id, status: 'open' })) return false;
+  if (await CheckoutIntent.exists({ user_id: user._id, status: 'open', createdAt: { $gte: new Date(now.getTime() - 7 * DAY) } })) return false;
   const { key: planKey, plan } = planInfo(user, persona);
   const percent = await activeAnnualPercent();
   const ended = new Date(trialEnd).getTime() <= now.getTime();
@@ -568,13 +594,48 @@ export function dueSteps(steps, start, now) {
   return steps.filter(([, day]) => age >= day * DAY).map(([id]) => id);
 }
 
-async function earliestUnsentStep(steps, start, now, keyFor, legacyFor = null) {
+async function loadTrialSendIndex(emails, keys) {
+  const addresses = [...new Set((emails || []).map((email) => String(email || '').trim().toLowerCase()).filter(Boolean))];
+  const keyList = [...new Set((keys || []).filter(Boolean))];
+  const [deliveries, events, recent, winback] = await Promise.all([
+    keyList.length ? EmailDelivery.find({ idempotency_key: { $in: keyList } }).select('idempotency_key').lean() : [],
+    keyList.length ? CampaignEvent.find({ kind: 'queued', detail: { $in: keyList } }).select('detail').lean() : [],
+    addresses.length ? EmailDelivery.find({
+      recipient: { $in: addresses },
+      ...lifecycleDeliveryKeyFilter('trial_sequence'),
+      status: { $in: ['queued', 'sending', 'sent'] },
+      createdAt: { $gte: new Date(Date.now() - DAY) },
+    }).select('recipient createdAt').lean() : [],
+    addresses.length ? EmailDelivery.find({
+      recipient: { $in: addresses },
+      ...prefixRanges(['renewal:trialwb:', 'trial-ended-']),
+      status: { $in: ['queued', 'sending', 'sent'] },
+    }).select('recipient').lean() : [],
+  ]);
+  const sentKeys = new Set([
+    ...deliveries.map((row) => String(row.idempotency_key || '')),
+    ...events.map((row) => String(row.detail || '')),
+  ]);
+  const recentByEmail = new Map();
+  for (const row of recent) {
+    const email = String(row.recipient || '').trim().toLowerCase();
+    const at = new Date(row.createdAt || 0).getTime();
+    if (!recentByEmail.has(email) || at > recentByEmail.get(email)) recentByEmail.set(email, at);
+  }
+  return {
+    sentKeys,
+    recentByEmail,
+    winback: new Set(winback.map((row) => String(row.recipient || '').trim().toLowerCase()).filter(Boolean)),
+  };
+}
+
+function earliestUnsentFromIndex(steps, start, now, keyFor, legacyFor, sentKeys, disabled) {
   for (const id of dueSteps(steps, start, now)) {
-    if (await lifecycleStepDisabled('trial_sequence', id)) continue;
+    if (disabled.has(id)) continue;
     const key = keyFor(id);
-    if (await alreadySentKey(key)) continue;
+    if (sentKeys.has(key)) continue;
     const legacy = legacyFor ? legacyFor(id) : '';
-    if (legacy && await EmailDelivery.exists({ idempotency_key: legacy })) continue;
+    if (legacy && sentKeys.has(legacy)) continue;
     return id;
   }
   return '';
@@ -583,50 +644,103 @@ async function earliestUnsentStep(steps, start, now, keyFor, legacyFor = null) {
 export async function sendProfessionalTrialSequence(now = new Date()) {
   let sent = 0;
   const trialSteps = await lifecycleStepDays('trial_sequence', TRIAL_STEPS);
-  const subs = await Subscription.find({ status: { $in: ['free_trial', 'expired'] }, trial_end: { $gte: new Date(now.getTime() - TRIAL_LOOKBACK_MS) } }).sort({ trial_end: 1 }).limit(500).lean();
-  for (const sub of subs) {
-    const start = new Date(sub.trial_start || sub.createdAt || now).getTime();
-    const end = new Date(sub.trial_end).getTime();
-    if (end <= now.getTime() || sub.status === 'expired') continue;
-    const user = await User.findById(sub.user_id).select('email first_name role acquisition is_active suspended_at status').lean();
-    if (!user?.email || user.is_active === false) continue;
-    const id = await earliestUnsentStep(
-      trialSteps,
-      start,
-      now,
-      (stepId) => `trial-pro-${stepId}-${sub.user_id}-${end}`,
-      (stepId) => (LEGACY_TRIAL_IDS[stepId] ? `trial-pro-${LEGACY_TRIAL_IDS[stepId]}-${sub.user_id}-${end}` : ''),
-    );
-    if (!id) continue;
-    if (await emailedSince(user.email, '^trial-(pro|client|ended|ending)-', new Date(now.getTime() - DAY))) continue;
-    if (await EmailDelivery.exists({ recipient: String(user.email).trim().toLowerCase(), idempotency_key: { $regex: '^(renewal:trialwb:|trial-ended-)' }, status: { $in: ['queued', 'sending', 'sent'] } })) continue;
-    const persona = await personaFor(user);
-    const legacyId = LEGACY_TRIAL_IDS[id];
-    const legacy = legacyId ? `trial-pro-${legacyId}-${sub.user_id}-${end}` : '';
-    if (await sendTrialStep({ user, persona, id, key: `trial-pro-${id}-${sub.user_id}-${end}`, trialEnd: end, now, legacy })) sent += 1;
+  const disabled = new Set();
+  for (const [id] of trialSteps) {
+    if (await lifecycleStepDisabled('trial_sequence', id)) disabled.add(id);
   }
+  const subs = await Subscription.find({ status: { $in: ['free_trial', 'expired'] }, trial_end: { $gte: new Date(now.getTime() - TRIAL_LOOKBACK_MS) } }).sort({ trial_end: 1 }).limit(500).lean();
+  const proUsers = subs.length
+    ? await User.find({ _id: { $in: subs.map((sub) => sub.user_id) } }).select('email first_name role acquisition is_active suspended_at status').lean()
+    : [];
+  const proUserBy = new Map(proUsers.map((user) => [String(user._id), user]));
   const clients = await User.find({
     role: 'client',
     is_active: { $ne: false },
     client_trial_ends_at: { $gte: new Date(now.getTime() - TRIAL_LOOKBACK_MS) },
   }).sort({ client_trial_ends_at: 1 }).select('email first_name role acquisition client_trial_started_at client_trial_ends_at is_active suspended_at status').limit(500).lean();
+  const paidClients = clients.length
+    ? new Set((await ClientSubscription.find({ user_id: { $in: clients.map((user) => user._id) }, status: { $in: CLIENT_PAID } }).select('user_id').lean()).map((row) => String(row.user_id)))
+    : new Set();
+  const keys = [];
+  const emails = [];
+  for (const sub of subs) {
+    const user = proUserBy.get(String(sub.user_id));
+    if (!user?.email) continue;
+    const end = new Date(sub.trial_end).getTime();
+    emails.push(user.email);
+    for (const [stepId] of trialSteps) {
+      keys.push(`trial-pro-${stepId}-${sub.user_id}-${end}`);
+      if (LEGACY_TRIAL_IDS[stepId]) keys.push(`trial-pro-${LEGACY_TRIAL_IDS[stepId]}-${sub.user_id}-${end}`);
+    }
+    keys.push(`trial-pro-day3-${sub.user_id}-${end}`);
+  }
+  for (const user of clients) {
+    if (!user.email) continue;
+    const end = new Date(user.client_trial_ends_at).getTime();
+    emails.push(user.email);
+    for (const [stepId] of trialSteps) keys.push(`trial-client-${stepId}-${user._id}-${end}`);
+    keys.push(`trial-client-day3-${user._id}-${end}`);
+  }
+  const index = await loadTrialSendIndex(emails, keys);
+  for (const sub of subs) {
+    const start = new Date(sub.trial_start || sub.createdAt || now).getTime();
+    const end = new Date(sub.trial_end).getTime();
+    const finalWindow = end - now.getTime() <= DAY && end > now.getTime() - DAY;
+    if ((end <= now.getTime() || sub.status === 'expired') && !finalWindow) continue;
+    const user = proUserBy.get(String(sub.user_id));
+    if (!user?.email || user.is_active === false) continue;
+    const id = earliestUnsentFromIndex(
+      trialSteps,
+      start,
+      now,
+      (stepId) => `trial-pro-${stepId}-${sub.user_id}-${end}`,
+      (stepId) => (LEGACY_TRIAL_IDS[stepId] ? `trial-pro-${LEGACY_TRIAL_IDS[stepId]}-${sub.user_id}-${end}` : ''),
+      index.sentKeys,
+      disabled,
+    );
+    const stepId = finalWindow && end > now.getTime() && !index.sentKeys.has(`trial-pro-day3-${sub.user_id}-${end}`) ? 'day3' : id;
+    if (!stepId) continue;
+    const gap = stepId === 'day3' ? 12 * 60 * 60 * 1000 : DAY;
+    const address = String(user.email).trim().toLowerCase();
+    if ((index.recentByEmail.get(address) || 0) >= now.getTime() - gap) continue;
+    if (index.winback.has(address)) continue;
+    const persona = await personaFor(user);
+    const legacyId = LEGACY_TRIAL_IDS[stepId];
+    const legacy = legacyId ? `trial-pro-${legacyId}-${sub.user_id}-${end}` : '';
+    if (await sendTrialStep({ user, persona, id: stepId, key: `trial-pro-${stepId}-${sub.user_id}-${end}`, trialEnd: end, now, legacy })) {
+      sent += 1;
+      index.sentKeys.add(`trial-pro-${stepId}-${sub.user_id}-${end}`);
+      index.recentByEmail.set(address, now.getTime());
+    }
+  }
   for (const user of clients) {
     if (!user.email) continue;
     const end = new Date(user.client_trial_ends_at).getTime();
     const start = user.client_trial_started_at ? new Date(user.client_trial_started_at).getTime() : end - 3 * DAY;
-    if (end <= now.getTime()) continue;
-    if (await ClientSubscription.exists({ user_id: user._id, status: { $in: CLIENT_PAID } })) continue;
-    const id = await earliestUnsentStep(
+    const finalWindow = end - now.getTime() <= DAY && end > now.getTime() - DAY;
+    if (end <= now.getTime() && !finalWindow) continue;
+    if (paidClients.has(String(user._id))) continue;
+    const id = earliestUnsentFromIndex(
       trialSteps,
       start,
       now,
       (stepId) => `trial-client-${stepId}-${user._id}-${end}`,
+      null,
+      index.sentKeys,
+      disabled,
     );
-    if (!id) continue;
-    if (await emailedSince(user.email, '^trial-(pro|client|ended|ending)-', new Date(now.getTime() - DAY))) continue;
-    if (await EmailDelivery.exists({ recipient: String(user.email).trim().toLowerCase(), idempotency_key: { $regex: '^(renewal:trialwb:|trial-ended-)' }, status: { $in: ['queued', 'sending', 'sent'] } })) continue;
+    const stepId = finalWindow && end > now.getTime() && !index.sentKeys.has(`trial-client-day3-${user._id}-${end}`) ? 'day3' : id;
+    if (!stepId) continue;
+    const gap = stepId === 'day3' ? 12 * 60 * 60 * 1000 : DAY;
+    const address = String(user.email).trim().toLowerCase();
+    if ((index.recentByEmail.get(address) || 0) >= now.getTime() - gap) continue;
+    if (index.winback.has(address)) continue;
     const persona = await clientPersona(user);
-    if (await sendTrialStep({ user, persona, id, key: `trial-client-${id}-${user._id}-${end}`, trialEnd: end, now })) sent += 1;
+    if (await sendTrialStep({ user, persona, id: stepId, key: `trial-client-${stepId}-${user._id}-${end}`, trialEnd: end, now })) {
+      sent += 1;
+      index.sentKeys.add(`trial-client-${stepId}-${user._id}-${end}`);
+      index.recentByEmail.set(address, now.getTime());
+    }
   }
   return sent;
 }
@@ -637,6 +751,22 @@ export async function sendInactiveRecovery(now = new Date()) {
     is_active: { $ne: false },
     role: { $ne: 'admin' },
   }).sort({ last_login_at: 1 }).select('email first_name role last_login_at').limit(200).lean();
+  const emails = [...new Set(users.map((user) => String(user.email || '').trim().toLowerCase()).filter(Boolean))];
+  const userIds = users.map((user) => user._id);
+  const inactiveKeys = users.map((user) => `inactive:${user._id}`);
+  const [events, deliveries, checkouts, trials] = await Promise.all([
+    emails.length ? CampaignEvent.find({
+      email: { $in: emails },
+      step_id: { $in: ['inactive', 'inactive_return'] },
+      kind: { $in: ['queued', 'clicked'] },
+    }).select('email step_id kind createdAt').lean() : [],
+    inactiveKeys.length ? EmailDelivery.find({ idempotency_key: { $in: inactiveKeys } }).select('idempotency_key createdAt').lean() : [],
+    userIds.length ? CheckoutIntent.find({ user_id: { $in: userIds }, status: 'open', createdAt: { $gte: new Date(now.getTime() - 7 * DAY) } }).select('user_id').lean() : [],
+    userIds.length ? Subscription.find({ user_id: { $in: userIds }, status: 'free_trial' }).select('user_id trial_end').lean() : [],
+  ]);
+  const checkoutIds = new Set(checkouts.map((row) => String(row.user_id)));
+  const trialBy = new Map(trials.map((row) => [String(row.user_id), row]));
+  const deliveryByKey = new Map(deliveries.map((row) => [String(row.idempotency_key || ''), row]));
   let sent = 0;
   for (const user of users) {
     const email = String(user.email || '').trim().toLowerCase();
@@ -644,11 +774,12 @@ export async function sendInactiveRecovery(now = new Date()) {
     if (!(await lifecycleSendAllowed('behavioral_automation', { userId: user._id, email }))) continue;
     const since = new Date(user.last_login_at);
     const link = clickUrl({ email, step_id: 'inactive', campaign_id: 'inactive' }, user.role === 'client' ? '/client-dashboard' : '/dashboard');
-    const first = await CampaignEvent.exists({ email, step_id: 'inactive', kind: 'queued', createdAt: { $gt: since } })
-      || await EmailDelivery.exists({ idempotency_key: `inactive:${user._id}`, createdAt: { $gt: since } });
+    const delivery = deliveryByKey.get(`inactive:${user._id}`);
+    const first = events.some((row) => row.email === email && row.step_id === 'inactive' && row.kind === 'queued' && new Date(row.createdAt).getTime() > since.getTime())
+      || Boolean(delivery && new Date(delivery.createdAt).getTime() > since.getTime());
     if (!first) {
-      if (await CheckoutIntent.exists({ user_id: user._id, status: 'open' })) continue;
-      const trial = await Subscription.findOne({ user_id: user._id, status: 'free_trial' }).select('trial_end').lean();
+      if (checkoutIds.has(String(user._id))) continue;
+      const trial = trialBy.get(String(user._id));
       if (trial?.trial_end && new Date(trial.trial_end).getTime() - now.getTime() <= DAY && new Date(trial.trial_end).getTime() > now.getTime()) continue;
       const subject = 'Your next opportunity starts at Nesti';
       const html = shell(subject, `<p>Hi ${safeName(user.first_name)},</p><p>It has been a week since you signed in. Your dashboard is ready when you are.</p>${ctaButton(link, 'Return to my dashboard')}`, email);
@@ -666,8 +797,8 @@ export async function sendInactiveRecovery(now = new Date()) {
       }
       continue;
     }
-    if (await CampaignEvent.exists({ email, step_id: 'inactive_return', kind: 'queued', createdAt: { $gt: since } })) continue;
-    if (!(await CampaignEvent.exists({ email, step_id: 'inactive', kind: 'clicked', createdAt: { $gt: since } }))) continue;
+    if (events.some((row) => row.email === email && row.step_id === 'inactive_return' && row.kind === 'queued' && new Date(row.createdAt).getTime() > since.getTime())) continue;
+    if (!events.some((row) => row.email === email && row.step_id === 'inactive' && row.kind === 'clicked' && new Date(row.createdAt).getTime() > since.getTime())) continue;
     const again = await sendJourney({
       email,
       subject: 'Your Nesti dashboard is still open',
@@ -691,7 +822,7 @@ export async function sendPaidOnboarding(now = new Date()) {
     ['day3', 3 * DAY, 'Three days with your Nesti membership'],
     ['day7', 7 * DAY, 'Your first week on Nesti'],
   ];
-  let sent = 0;
+  const due = [];
   for (const payment of payments) {
     if (!payment.user_id) continue;
     if (payment.billing_reason === 'subscription_cycle') continue;
@@ -699,11 +830,31 @@ export async function sendPaidOnboarding(now = new Date()) {
     const age = now.getTime() - new Date(payment.paid_at).getTime();
     const current = steps.filter(([, wait]) => age >= wait).pop();
     if (!current) continue;
+    due.push({ payment, current, key: `paid-onboarding:${payment.stripe_invoice_id}:${current[0]}` });
+  }
+  const keys = due.map((row) => row.key);
+  const userIds = [...new Set(due.map((row) => String(row.payment.user_id)))];
+  const [existing, priorPays, users] = await Promise.all([
+    keys.length ? EmailDelivery.find({ idempotency_key: { $in: keys } }).select('idempotency_key').lean() : [],
+    userIds.length ? SubscriptionPayment.find({ user_id: { $in: userIds }, amount_cents: { $gt: 0 } }).select('user_id paid_at').lean() : [],
+    userIds.length ? User.find({ _id: { $in: userIds } }).select('email first_name role').lean() : [],
+  ]);
+  const sentKeys = new Set(existing.map((row) => String(row.idempotency_key || '')));
+  const paysByUser = new Map();
+  for (const row of priorPays) {
+    const id = String(row.user_id);
+    if (!paysByUser.has(id)) paysByUser.set(id, []);
+    paysByUser.get(id).push(row);
+  }
+  const userBy = new Map(users.map((user) => [String(user._id), user]));
+  let sent = 0;
+  for (const row of due) {
+    const { payment, current, key } = row;
     const [id, , subject] = current;
-    const key = `paid-onboarding:${payment.stripe_invoice_id}:${id}`;
-    if (await EmailDelivery.exists({ idempotency_key: key })) continue;
-    if (await SubscriptionPayment.exists({ user_id: payment.user_id, amount_cents: { $gt: 0 }, paid_at: { $lt: payment.paid_at } })) continue;
-    const user = await User.findById(payment.user_id).select('email first_name role').lean();
+    if (sentKeys.has(key)) continue;
+    const earlier = (paysByUser.get(String(payment.user_id)) || []).some((pay) => new Date(pay.paid_at).getTime() < new Date(payment.paid_at).getTime());
+    if (earlier) continue;
+    const user = userBy.get(String(payment.user_id));
     if (!user?.email) continue;
     const home = absoluteAppUrl(user.role === 'client' ? '/client-dashboard' : '/dashboard');
     const html = shell(subject, `<p>Hi ${safeName(user.first_name)},</p><p>Your membership is active.</p>${ctaButton(home, 'Open your dashboard')}`, user.email);
@@ -714,7 +865,10 @@ export async function sendPaidOnboarding(now = new Date()) {
       text: `${subject}\n${home}`,
       key,
     });
-    if (ok) sent += 1;
+    if (ok) {
+      sent += 1;
+      sentKeys.add(key);
+    }
   }
   return sent;
 }
@@ -804,32 +958,41 @@ async function profileStillOpen(user) {
   return !(setup.personal_complete && setup.business_complete);
 }
 
-export async function sendFreeOnboarding(user, now = new Date(), steps = null) {
+export async function sendFreeOnboarding(user, now = new Date(), steps = null, ready = null) {
   if (!user?.email || !user._id) return false;
-  const account = await User.findById(user._id).select('email first_name last_name phone role createdAt acquisition client_trial_started_at client_trial_ends_at is_active suspended_at status').lean();
+  const account = ready?.account || await User.findById(user._id).select('email first_name last_name phone role createdAt acquisition client_trial_started_at client_trial_ends_at is_active suspended_at status').lean();
   if (!account?.email || isUserSuspendedOrBlocked(account) || account.role === 'admin') return false;
   if (!(await lifecycleSendAllowed('free_profile', { userId: account._id, email: account.email }))) return false;
   const created = new Date(account.createdAt || user.createdAt || now).getTime();
-  if (await Subscription.exists({ user_id: account._id, status: 'free_trial', trial_end: { $gt: now } })) return false;
+  const trialOpen = ready ? ready.trialOpen.has(String(account._id)) : await Subscription.exists({ user_id: account._id, status: 'free_trial', trial_end: { $gt: now } });
+  if (trialOpen) return false;
   if (await clientTrialActive(account, now)) return false;
   const trialHoldMs = (TRIAL_WINBACK_DAYS + 1) * DAY;
   if (account.role === 'client' && account.client_trial_ends_at && now.getTime() < new Date(account.client_trial_ends_at).getTime() + trialHoldMs) return false;
-  const trialSub = account.role === 'client' ? null : await Subscription.findOne({ user_id: account._id, status: { $in: ['free_trial', 'expired'] }, trial_end: { $ne: null } }).select('trial_end').lean();
+  const trialSub = account.role === 'client' ? null : (ready ? ready.trialBy.get(String(account._id)) : await Subscription.findOne({ user_id: account._id, status: { $in: ['free_trial', 'expired'] }, trial_end: { $ne: null } }).select('trial_end').lean());
   if (trialSub?.trial_end && now.getTime() < new Date(trialSub.trial_end).getTime() + trialHoldMs) return false;
-  if (await CheckoutIntent.exists({ user_id: account._id, status: 'open' })) return false;
-  if (await hasPaidPlan(account._id)) return false;
+  const checkoutOpen = ready ? ready.checkout.has(String(account._id)) : await CheckoutIntent.exists({ user_id: account._id, status: 'open', createdAt: { $gte: new Date(now.getTime() - 7 * DAY) } });
+  if (checkoutOpen) return false;
+  const paid = ready ? ready.paid.has(String(account._id)) : await hasPaidPlan(account._id);
+  if (paid) return false;
   const profileSteps = steps || await lifecycleStepDays('free_profile', PROFILE_STEPS);
   let id = '';
   for (const stepId of dueSteps(profileSteps, created, now)) {
-    if (await lifecycleStepDisabled('free_profile', stepId)) continue;
-    if (await alreadySentKey(`onboarding:${account._id}:${stepId}`)) continue;
-    if (stepId === 'day2' && !(await profileStillOpen(account))) continue;
+    const disabled = ready ? ready.disabled.has(stepId) : await lifecycleStepDisabled('free_profile', stepId);
+    if (disabled) continue;
+    const sent = ready ? ready.sentKeys.has(`onboarding:${account._id}:${stepId}`) : await alreadySentKey(`onboarding:${account._id}:${stepId}`);
+    if (sent) continue;
+    if (stepId === 'day2') {
+      const open = ready ? ready.profileOpen.get(String(account._id)) : await profileStillOpen(account);
+      if (!open) continue;
+    }
     id = stepId;
     break;
   }
   if (!id) return false;
-  if (await emailedSince(account.email, '^onboarding:', new Date(now.getTime() - DAY))) return false;
-  if (await emailedSince(account.email, '^renewal:trialwb:', new Date(now.getTime() - DAY))) return false;
+  const address = String(account.email).trim().toLowerCase();
+  if (ready ? ready.recentOnboarding.has(address) : await emailedSince(account.email, prefixRange('onboarding:'), new Date(now.getTime() - DAY))) return false;
+  if (ready ? ready.recentWinback.has(address) : await emailedSince(account.email, prefixRange('renewal:trialwb:'), new Date(now.getTime() - DAY))) return false;
   const key = `onboarding:${account._id}:${id}`;
   if (!(await lifecycleSendAllowed('free_profile', { userId: account._id, email: account.email, stepId: id }))) return false;
   const persona = await personaFor(account);
@@ -896,29 +1059,88 @@ export async function sendFreeOnboardingBatch(now = new Date()) {
     createdAt: { $gte: new Date(now.getTime() - lookback) },
     is_active: { $ne: false },
     role: { $ne: 'admin' },
-  }).sort({ createdAt: -1 }).select('email first_name role createdAt acquisition').limit(500);
+  }).sort({ createdAt: -1 }).select('email first_name last_name phone role createdAt acquisition client_trial_started_at client_trial_ends_at is_active suspended_at status').limit(500).lean();
+  const userIds = users.map((user) => user._id);
+  const emails = [...new Set(users.map((user) => String(user.email || '').trim().toLowerCase()).filter(Boolean))];
+  const keys = users.flatMap((user) => steps.map(([stepId]) => `onboarding:${user._id}:${stepId}`));
+  const disabled = new Set();
+  for (const [stepId] of steps) {
+    if (await lifecycleStepDisabled('free_profile', stepId)) disabled.add(stepId);
+  }
+  const [trialRows, paidPro, paidClient, checkouts, deliveries, events, recentOnboarding, recentWinback, clientProfiles, professionalProfiles] = userIds.length ? await Promise.all([
+    Subscription.find({ user_id: { $in: userIds }, status: { $in: ['free_trial', 'expired'] }, trial_end: { $ne: null } }).select('user_id status trial_end').lean(),
+    Subscription.find({ user_id: { $in: userIds }, status: { $in: ['active', 'past_due', 'trialing', 'unpaid', 'incomplete'] } }).select('user_id').lean(),
+    ClientSubscription.find({ user_id: { $in: userIds }, status: { $in: ['active', 'past_due', 'trialing', 'unpaid', 'incomplete'] } }).select('user_id').lean(),
+    CheckoutIntent.find({ user_id: { $in: userIds }, status: 'open', createdAt: { $gte: new Date(now.getTime() - 7 * DAY) } }).select('user_id').lean(),
+    keys.length ? EmailDelivery.find({ idempotency_key: { $in: keys } }).select('idempotency_key').lean() : [],
+    keys.length ? CampaignEvent.find({ kind: 'queued', detail: { $in: keys } }).select('detail').lean() : [],
+    emails.length ? EmailDelivery.find({ recipient: { $in: emails }, ...prefixRange('onboarding:'), status: { $in: ['queued', 'sending', 'sent'] }, createdAt: { $gte: new Date(now.getTime() - DAY) } }).select('recipient').lean() : [],
+    emails.length ? EmailDelivery.find({ recipient: { $in: emails }, ...prefixRange('renewal:trialwb:'), status: { $in: ['queued', 'sending', 'sent'] }, createdAt: { $gte: new Date(now.getTime() - DAY) } }).select('recipient').lean() : [],
+    ClientProfile.find({ user_id: { $in: userIds } }).lean(),
+    ProfessionalProfile.find({ user_id: { $in: userIds } }).lean(),
+  ]) : [[], [], [], [], [], [], [], [], [], []];
+  const trialOpen = new Set(trialRows.filter((row) => row.status === 'free_trial' && row.trial_end && new Date(row.trial_end).getTime() > now.getTime()).map((row) => String(row.user_id)));
+  const trialBy = new Map();
+  for (const row of trialRows) {
+    if (!trialBy.has(String(row.user_id))) trialBy.set(String(row.user_id), row);
+  }
+  const paid = new Set([...paidPro, ...paidClient].map((row) => String(row.user_id)));
+  const checkout = new Set(checkouts.map((row) => String(row.user_id)));
+  const sentKeys = new Set([
+    ...deliveries.map((row) => String(row.idempotency_key || '')),
+    ...events.map((row) => String(row.detail || '')),
+  ]);
+  const recentOnboardingSet = new Set(recentOnboarding.map((row) => String(row.recipient || '').trim().toLowerCase()).filter(Boolean));
+  const recentWinbackSet = new Set(recentWinback.map((row) => String(row.recipient || '').trim().toLowerCase()).filter(Boolean));
+  const clientProfileBy = new Map(clientProfiles.map((profile) => [String(profile.user_id), profile]));
+  const professionalProfileBy = new Map(professionalProfiles.map((profile) => [String(profile.user_id), profile]));
+  const profileOpen = new Map();
+  for (const user of users) {
+    if (user.role === 'client') {
+      profileOpen.set(String(user._id), getClientProfileCompleteness(clientProfileBy.get(String(user._id)) || {}).percentage < 100);
+    } else {
+      const setup = evaluateProfessionalProfileSetup(user, professionalProfileBy.get(String(user._id)));
+      profileOpen.set(String(user._id), !(setup.personal_complete && setup.business_complete));
+    }
+  }
   let sent = 0;
   for (const user of users) {
-    if (await sendFreeOnboarding(user, now, steps)) sent += 1;
+    const ready = {
+      account: user,
+      trialOpen,
+      trialBy,
+      checkout,
+      paid,
+      disabled,
+      sentKeys,
+      recentOnboarding: recentOnboardingSet,
+      recentWinback: recentWinbackSet,
+      profileOpen,
+    };
+    if (await sendFreeOnboarding(user, now, steps, ready)) sent += 1;
   }
   return sent;
-}
-
-function escapeRegex(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 export async function sendSignupRecovery(now = new Date()) {
   const rows = await PendingSignup.find({
     started_at: { $gte: new Date(now.getTime() - 23 * HOUR), $lte: new Date(now.getTime() - HOUR) },
   }).select('email first_name role acquisition started_at').limit(200).lean();
+  const emails = [...new Set(rows.map((row) => String(row.email || '').trim().toLowerCase()).filter(Boolean))];
+  const [existingUsers, recoveries, blockReasons] = emails.length ? await Promise.all([
+    User.find({ email: { $in: emails } }).select('email').lean(),
+    EmailDelivery.find({ $or: emails.map((email) => prefixRange(`signup-recovery:${email}:`)) }).select('idempotency_key').lean(),
+    sendBlockReasons(emails.map((email) => ({ email }))),
+  ]) : [[], [], new Map()];
+  const knownUsers = new Set(existingUsers.map((row) => String(row.email || '').trim().toLowerCase()));
+  const recovered = new Set(recoveries.map((row) => String(row.idempotency_key || '').split(':')[1]).filter(Boolean));
   let sent = 0;
   for (const row of rows) {
     const email = String(row.email || '').trim().toLowerCase();
     if (!email) continue;
-    if (await EmailDelivery.exists({ idempotency_key: { $regex: `^signup-recovery:${escapeRegex(email)}:` } })) continue;
-    if (await User.exists({ email })) continue;
-    const blocked = await sendBlockReason({ email });
+    if (recovered.has(email)) continue;
+    if (knownUsers.has(email)) continue;
+    const blocked = blockReasons.get(email) || '';
     if (blocked && blocked !== 'no_consent') continue;
     const role = ['agent', 'mortgage_broker', 'lawyer', 'client'].includes(row.role) ? row.role : 'agent';
     const params = new URLSearchParams(role === 'client' ? { userType: 'client' } : { userType: 'professional', role });
@@ -949,7 +1171,7 @@ export async function sendClickFollowup(now = new Date()) {
   }).sort({ createdAt: -1 }).select('campaign_id email').limit(300).lean();
   const seen = new Set();
   const live = await liveCampaigns();
-  let sent = 0;
+  const candidates = [];
   for (const click of clicks) {
     const email = String(click.email || '').toLowerCase();
     const pair = `${click.campaign_id}|${email}`;
@@ -957,16 +1179,54 @@ export async function sendClickFollowup(now = new Date()) {
     seen.add(pair);
     const release = live.get(click.campaign_id);
     if (!release || release.paused) continue;
-    const key = `click-followup:${click.campaign_id}:${email}`;
-    if (await EmailDelivery.exists({ idempotency_key: key })) continue;
-    const enrollment = await EmailCampaignEnrollment.findOne({ campaign_key: click.campaign_id, email, status: { $in: ['active', 'completed'] } })
-      .select('_id user_id first_name variant enrollment_cycle')
-      .lean();
+    candidates.push({ click, email, key: `click-followup:${click.campaign_id}:${email}` });
+  }
+  const emails = [...new Set(candidates.map((row) => row.email))];
+  const keys = candidates.map((row) => row.key);
+  const campaignKeys = [...new Set(candidates.map((row) => row.click.campaign_id))];
+  const [existing, enrollments, accounts] = await Promise.all([
+    keys.length ? EmailDelivery.find({ idempotency_key: { $in: keys } }).select('idempotency_key').lean() : [],
+    emails.length ? EmailCampaignEnrollment.find({ campaign_key: { $in: campaignKeys }, email: { $in: emails }, status: { $in: ['active', 'completed'] } }).select('_id user_id first_name variant enrollment_cycle campaign_key email').lean() : [],
+    emails.length ? User.find({ email: { $in: emails } }).select('_id email').lean() : [],
+  ]);
+  const sentKeys = new Set(existing.map((row) => String(row.idempotency_key || '')));
+  const enrollmentBy = new Map();
+  for (const row of enrollments) {
+    const pair = `${row.campaign_key}|${String(row.email || '').toLowerCase()}`;
+    if (!enrollmentBy.has(pair)) enrollmentBy.set(pair, row);
+  }
+  const accountBy = new Map(accounts.map((row) => [String(row.email || '').trim().toLowerCase(), row]));
+  const accountIds = accounts.map((row) => row._id);
+  const [checkouts, payments] = accountIds.length ? await Promise.all([
+    CheckoutIntent.find({ user_id: { $in: accountIds }, status: 'open', createdAt: { $gte: new Date(Date.now() - 7 * DAY) } }).select('user_id').lean(),
+    SubscriptionPayment.find({ user_id: { $in: accountIds }, amount_cents: { $gt: 0 } }).select('user_id').lean(),
+  ]) : [[], []];
+  const checkoutIds = new Set(checkouts.map((row) => String(row.user_id)));
+  const paidIds = new Set(payments.map((row) => String(row.user_id)));
+  const unpaidRows = [];
+  const prospectRows = [];
+  for (const row of candidates) {
+    const enrollment = enrollmentBy.get(`${row.click.campaign_id}|${row.email}`);
     if (!enrollment) continue;
-    const account = await User.findOne({ email }).select('_id').lean();
-    if (account && await CheckoutIntent.exists({ user_id: account._id })) continue;
-    if (account && await SubscriptionPayment.exists({ user_id: account._id, amount_cents: { $gt: 0 } })) continue;
-    if (await sendBlockReason({ email, userId: enrollment.user_id || null, campaignKey: click.campaign_id, allowUnpaidAccount: Boolean(enrollment.user_id) })) continue;
+    const item = { email: row.email, userId: enrollment.user_id || null };
+    if (enrollment.user_id) unpaidRows.push(item);
+    else prospectRows.push(item);
+  }
+  const [unpaidReasons, prospectReasons] = await Promise.all([
+    unpaidRows.length ? sendBlockReasons(unpaidRows, { allowUnpaidAccount: true }) : new Map(),
+    prospectRows.length ? sendBlockReasons(prospectRows) : new Map(),
+  ]);
+  const blockReasons = new Map([...prospectReasons, ...unpaidReasons]);
+  let sent = 0;
+  for (const row of candidates) {
+    const { click, email, key } = row;
+    if (sentKeys.has(key)) continue;
+    const enrollment = enrollmentBy.get(`${click.campaign_id}|${email}`);
+    if (!enrollment) continue;
+    const account = accountBy.get(email);
+    if (account && checkoutIds.has(String(account._id))) continue;
+    if (account && paidIds.has(String(account._id))) continue;
+    if (blockReasons.get(email)) continue;
     const campaign = await resolveCampaign(click.campaign_id);
     if (!campaign) continue;
     const path = enrollment.user_id ? memberPath(campaign) : signupPath(campaign);

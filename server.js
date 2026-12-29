@@ -19,6 +19,7 @@ import { prepareBulkNurtureIndexes } from './controllers/nurtureBulkController.j
 import { releaseProcessSendLocks } from './services/nurture/nurtureSendLog.js';
 import { confirmTwilioTrunk } from './services/proChat/twilioVoiceService.js';
 import { ensureDefaultAdmin } from './scripts/ensureDefaultAdmin.js';
+import { warmStudioReads } from './controllers/adminCampaign/studioReads.js';
 import './models/index.js';
 
 const PORT = process.env.PORT || 5000;
@@ -59,6 +60,7 @@ async function startServer() {
     void releaseProcessSendLocks();
     startEmailOutbox();
     scheduleCampaignJob();
+    void warmStudioReads();
     scheduleTrialNoticeJob();
     scheduleCalendlyWebhookRetryJob();
     void resumePendingAdminLeadFollowUps().catch((error) => {

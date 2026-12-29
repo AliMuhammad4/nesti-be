@@ -1,7 +1,14 @@
 import crypto from 'crypto';
 import { absoluteAppUrl } from '../email/publicAppOrigin.js';
 
-const SECRET = () => process.env.NURTURE_UNSUBSCRIBE_SECRET || process.env.JWT_SECRET || 'nesti-campaign';
+const SECRET = () => {
+  const value = process.env.NURTURE_UNSUBSCRIBE_SECRET || process.env.JWT_SECRET;
+  if (value) return value;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('NURTURE_UNSUBSCRIBE_SECRET or JWT_SECRET must be set in production.');
+  }
+  return 'nesti-campaign';
+};
 
 export const MARKETING_SOURCES = ['campaign', 'campaign_journey', 'newsletter', 'admin_lead', 'fifteen_day_followup', 'nurture_manual', 'trial_ending', 'trial_ended'];
 export const CAMPAIGN_LANE_SOURCES = ['campaign', 'campaign_journey'];

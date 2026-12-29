@@ -54,7 +54,7 @@ export async function optOutMarketingEmail(email, source = 'campaign') {
   if (!address) return false;
   await suppressEmail(address, 'unsubscribe', source);
   await EnterpriseInquiry.updateMany({ email: address }, { $set: { email_opted_out: true } });
-  await stopJourneys(address, { paid: true });
+  await stopJourneys(address, { reason: 'opted_out' });
   return true;
 }
 

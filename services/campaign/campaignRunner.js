@@ -5,11 +5,11 @@ import logger from '../../utils/logger.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import { enqueueEmail, holdQueuedCampaignEmail } from '../email/emailDeliveryService.js';
-import { campaignHoldReason } from './campaignSendStatus.js';
+import { campaignHoldReason, campaignHoldReasons } from './campaignSendStatus.js';
 import { recordCampaignEvent } from './campaignLedger.js';
 import { campaignDeliveryKey } from './campaignCore.js';
-import { sendBlockReason } from './campaignEligibility.js';
-import { preferenceAllows } from './emailPreferences.js';
+import { sendBlockReason, sendBlockReasons } from './campaignEligibility.js';
+import { preferenceAllows, preferenceAllowsMany } from './emailPreferences.js';
 import { runScheduledCampaigns, runWeeklySchedule } from './weeklySchedule.js';
 import { runSubscriptionRenewal } from './subscriptionRenewal.js';
 import { applyAbContent, resolveAbTest } from './abTesting.js';
@@ -22,6 +22,7 @@ import { greetingName } from './contactName.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
 import { runCampaignLifecycle } from './campaignLifecycle.js';
+import { conversionPriority, conversionPriorityBatch } from './campaignPriority.js';
 
 const DAILY_CAP = Number(process.env.CAMPAIGN_DAILY_CAP || 50);
 const LOCK_ID = 'campaign:runner';
@@ -110,6 +111,14 @@ export async function sendDueCampaignBatch(now = new Date()) {
   }).sort({ next_send_at: 1 }).limit(100);
   const annualPercent = await activeAnnualPercent();
   const contentCache = new Map();
+  const dueLookups = due.map((row) => ({ email: row.email, userId: row.user_id, campaignKey: row.campaign_key }));
+  const dueEmails = due.map((row) => row.email);
+  const [blockReasons, preferenceMap, priorityMap, holdReasons] = await Promise.all([
+    sendBlockReasons(dueLookups, { allowUnpaidAccount: true }),
+    preferenceAllowsMany(dueEmails, 'promotional'),
+    conversionPriorityBatch(dueLookups, now),
+    campaignHoldReasons(dueEmails, now, { weeklySameDay: true }),
+  ]);
   let sent = 0;
   for (const row of due) {
     if (sent >= 25) break;
@@ -123,19 +132,34 @@ export async function sendDueCampaignBatch(now = new Date()) {
       await row.save();
       continue;
     }
-    const blocked = await sendBlockReason({ email: row.email, userId: row.user_id, campaignKey: row.campaign_key, allowUnpaidAccount: true });
+    const address = String(row.email || '').trim().toLowerCase();
+    const blocked = blockReasons.get(address) || '';
     if (blocked) {
       row.status = 'stopped';
       row.stop_reason = blocked;
       await row.save();
       continue;
     }
-    if (!(await preferenceAllows(row.email, 'promotional'))) {
+    if (preferenceMap.get(address) === false) {
       row.next_send_at = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      row.held = true;
+      row.stop_reason = 'Waiting because promotional emails are turned off for this contact.';
       await row.save();
       continue;
     }
-    const holdReason = await campaignHoldReason(row.email, now, { roleOverlap: false });
+    const priority = priorityMap.get(address) || await conversionPriority({ email: row.email, userId: row.user_id, now });
+    if (priority.active) {
+      row.next_send_at = priority.until && priority.until > now ? priority.until : new Date(now.getTime() + 15 * 60 * 1000);
+      row.held = true;
+      row.stop_reason = priority.reason;
+      await row.save();
+      continue;
+    }
+    if (row.held && row.stop_reason) {
+      row.held = false;
+      row.stop_reason = '';
+    }
+    const holdReason = holdReasons.has(address) ? holdReasons.get(address) : await campaignHoldReason(row.email, now, { roleOverlap: false, weeklySameDay: true });
     const sales = await salesBlock(row, now);
     if (sales === 'stop') {
       row.status = 'stopped';
@@ -145,6 +169,8 @@ export async function sendDueCampaignBatch(now = new Date()) {
     }
     if (sales === 'pause') {
       row.next_send_at = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      row.held = true;
+      row.stop_reason = 'Waiting because a sales email was sent in the last 7 days.';
       await row.save();
       continue;
     }

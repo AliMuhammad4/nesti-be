@@ -1,4 +1,5 @@
 import EmailPreference from '../../models/EmailPreference.js';
+import EmailSuppression from '../../models/EmailSuppression.js';
 import { isSuppressed } from './campaignLedger.js';
 
 export const PREFERENCE_CATEGORIES = ['weekly', 'promotional', 'behavioral'];
@@ -37,6 +38,30 @@ export async function preferenceAllows(email, category) {
   if (!row) return true;
   if (row.unsubscribed_all) return false;
   return row[category] !== false;
+}
+
+export async function preferenceAllowsMany(emails, category) {
+  const addresses = [...new Set((emails || []).map(normal).filter(Boolean))];
+  const allowed = new Map(addresses.map((email) => [email, true]));
+  if (!addresses.length) return allowed;
+  const [suppressed, prefs] = await Promise.all([
+    EmailSuppression.find({ email: { $in: addresses } }).select('email').lean(),
+    PREFERENCE_CATEGORIES.includes(category) && EmailPreference.db?.readyState === 1
+      ? EmailPreference.find({ email: { $in: addresses } }).lean().catch(() => [])
+      : [],
+  ]);
+  const suppressedSet = new Set(suppressed.map((row) => normal(row.email)));
+  const prefBy = new Map(prefs.map((row) => [normal(row.email), row]));
+  for (const email of addresses) {
+    if (suppressedSet.has(email)) {
+      allowed.set(email, false);
+      continue;
+    }
+    const row = prefBy.get(email);
+    if (!row) continue;
+    allowed.set(email, !row.unsubscribed_all && row[category] !== false);
+  }
+  return allowed;
 }
 
 export async function saveEmailPreferences(email, input = {}, source = 'preferences') {

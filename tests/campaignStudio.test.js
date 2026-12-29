@@ -23,8 +23,14 @@ import { greetingName } from '../services/campaign/contactName.js';
 import { normalizeImportRow } from '../services/campaign/prospectImport.js';
 import { contactStartPlan, summarizeEnrollment } from '../../frontend/src/app/(admin)/admin/campaigns/_lib/startPlan.js';
 import { classifySelection, prospectsForSelection, selectionEmails, selectionLimitMessage, SELECTION_LIMIT } from '../services/campaign/selectionPlan.js';
-import { applyPhaseOverride, billingPathFor, classifyPaidMembership, classifyTrialMembership, hasPaidPlanRecord, isCurrentPhaseMember, isSignedUpAccount, livePhaseOverride, nextRenewalAction, paidHistory, paidRenewalFilter, parseRenewalDeliveryKey, pendingRenewalStep, phaseForEntry, reminderSwitches, renewalPeriodTag, resolveRenewalMembership, thresholdPassed, trialWinbackDue, winbackDelayPassed } from '../services/campaign/renewalCampaign.js';
-import { lifecycleDeliveryFilter, lifecycleGroupForDelivery } from '../services/campaign/lifecycleAdmin/lifecycleControl.js';
+import { applyPhaseOverride, billingPathFor, classifyPaidMembership, classifyTrialMembership, hasPaidPlanRecord, isCurrentPhaseMember, isSignedUpAccount, livePhaseOverride, nextRenewalAction, oneDayReminderDue, paidHistory, paidRenewalFilter, parseRenewalDeliveryKey, pendingRenewalStep, phaseForEntry, reminderSwitches, renewalPeriodTag, resolveRenewalMembership, thresholdPassed, trialWinbackDue, winbackDelayPassed } from '../services/campaign/renewalCampaign.js';
+import { stopReasonText } from '../services/campaign/campaignSendStatus.js';
+import { PRIORITY_GRACE_MS, conversionPriority, conversionPriorityBatch } from '../services/campaign/campaignPriority.js';
+import { lifecycleDeliveryFilter, lifecycleGroupForDelivery, lifecycleStepLabel } from '../services/campaign/lifecycleAdmin/lifecycleControl.js';
+import { campaignDeliveryKeyFilter, keyMatchesPrefixFilter, lifecycleDeliveryKeyFilter, prefixRange, renewalDeliveryKeyFilter } from '../services/campaign/deliveryKeyRange.js';
+import { countKinds } from '../services/campaign/renewal/renewalContacts.js';
+import { preferenceCategoryOf } from '../jobs/emailOutboxJob.js';
+import { roleSendNote } from '../services/campaign/campaignSendStatus.js';
 import { TRIAL_STEPS, dueSteps, planLifecycleCursor } from '../services/campaign/campaignLifecycle.js';
 import { planCardFor, planCardsForAudience } from '../services/campaign/planCatalog.js';
 import { lastPlanFor, renderRenewalEmail } from '../services/campaign/subscriptionRenewal.js';
@@ -439,7 +445,7 @@ test('expired members get one win-back at any age, including members with no end
   assert.equal(renewalPeriodTag(undated), renewalPeriodTag({ ...undated }));
   assert.equal(nextRenewalAction({ kind: 'expired', days_left: -2, expires_at: '2026-12-26T15:00:00Z' }, cfg, now), 'renewal_expired');
   assert.equal(lifecycleGroupForDelivery('inactive:abc:1'), 'behavioral_automation');
-  assert.equal(lifecycleDeliveryFilter('behavioral_automation').idempotency_key.$regex.test('inactive:abc:1'), true);
+  assert.equal(keyMatchesPrefixFilter('inactive:abc:1', lifecycleDeliveryFilter('behavioral_automation')), true);
   assert.equal(renewalPeriodTag({ kind: 'expired', expires_at: null }), 'undated');
 });
 
@@ -526,7 +532,7 @@ test('renewal phases follow unpaid trials, paid expiry, and a later paid return'
   assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-11-20T15:00:00Z' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), false);
   assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-12-22T15:00:00Z' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
   assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-11-20T15:00:00Z', last_step: 'trial_winback' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
-  assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-12-22T15:00:00Z', display_only: true }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), false);
+  assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-12-22T15:00:00Z', display_only: true }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
   assert.equal(isCurrentPhaseMember({ kind: 'trial_ended', expires_at: '2026-11-20T15:00:00Z', phase_override: 'phase1' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
   assert.equal(isCurrentPhaseMember({ kind: 'renewing', expires_at: '2027-01-03T15:00:00Z' }, { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
 });
@@ -631,3 +637,129 @@ test('audience counts, delivered totals, and global contacts stay unique after s
   );
   assert.deepEqual(enrolledClassified.groups.get('agent'), ['stopped@nesti.ca']);
 });
+
+test('renewal reminders cover 5 to 7 days and a Friday send when the 1-day reminder falls on a weekend', () => {
+  const friday = new Date('2026-12-25T15:00:00Z');
+  assert.equal(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto', weekday: 'short' }).format(friday), 'Fri');
+  assert.equal(nextRenewalAction({ kind: 'renewing', days_left: 5, expires_at: '2026-12-30T15:00:00Z' }, { reminder_7d_enabled: true, reminder_1d_enabled: true }, friday), 'renewal_upcoming_7d');
+  assert.equal(nextRenewalAction({ kind: 'renewing', days_left: 4, expires_at: '2026-12-29T15:00:00Z' }, { reminder_7d_enabled: true, reminder_1d_enabled: false }, friday), null);
+  assert.equal(oneDayReminderDue({ days_left: 1, expires_at: '2026-12-26T15:00:00Z' }, friday), true);
+  assert.equal(oneDayReminderDue({ days_left: 2, expires_at: '2026-12-27T15:00:00Z' }, friday), true);
+  assert.equal(oneDayReminderDue({ days_left: 3, expires_at: '2026-12-28T15:00:00Z' }, friday), true);
+  assert.equal(oneDayReminderDue({ days_left: 4, expires_at: '2026-12-29T15:00:00Z' }, friday), false);
+  assert.equal(PRIORITY_GRACE_MS, 7 * 24 * 60 * 60 * 1000);
+});
+
+test('an unsubscribe is recorded as opted out, and a held email does not count as a sent marketing email', () => {
+  assert.equal(stopReasonText('opted_out'), 'This contact unsubscribed.');
+  assert.equal(withinFrequencyCap(0, 0, FREQUENCY_PER_DAY, FREQUENCY_PER_WEEK), true);
+  assert.equal(withinFrequencyCap(2, 3, FREQUENCY_PER_DAY, FREQUENCY_PER_WEEK), false);
+  const start = new Date('2026-12-26T15:00:00Z').getTime();
+  const lastDay = new Date('2026-12-29T03:00:00Z');
+  assert.deepEqual(dueSteps(TRIAL_STEPS, start, lastDay), ['day0', 'day1', 'day2']);
+});
+
+test('a trial runs from the start email to win-back, and a trial that ended before tracking gets no win-back', () => {
+  const start = new Date('2026-12-22T15:00:00Z').getTime();
+  assert.deepEqual(dueSteps(TRIAL_STEPS, start, new Date('2026-12-22T16:00:00Z')), ['day0']);
+  assert.deepEqual(dueSteps(TRIAL_STEPS, start, new Date('2026-12-24T16:00:00Z')), ['day0', 'day1', 'day2']);
+  const cutoff = '2026-12-21T18:12:59.859Z';
+  const endedAfter = { kind: 'trial_ended', expires_at: '2026-12-25T15:00:00Z' };
+  const endedBefore = { kind: 'trial_ended', expires_at: '2026-12-20T15:00:00Z' };
+  const afterWinback = new Date('2026-12-28T16:00:00Z');
+  assert.equal(trialWinbackDue(endedAfter, { trial_winback_days: 3 }, new Date('2026-12-27T15:00:00Z')), false);
+  assert.equal(trialWinbackDue(endedAfter, { trial_winback_days: 3 }, afterWinback), true);
+  assert.equal(nextRenewalAction(endedAfter, { trial_cutoff: cutoff, trial_winback_enabled: true }, afterWinback), 'trial_winback');
+  assert.equal(isCurrentPhaseMember(endedBefore, { trial_cutoff: cutoff }), false);
+  assert.equal(nextRenewalAction(endedBefore, { trial_cutoff: cutoff, trial_winback_enabled: true }, afterWinback), null);
+});
+
+test('role progress follows the 6-email path until a click, then the 11-email path', () => {
+  assert.equal(followingIndex(2, false, 11), 3);
+  assert.equal(followingIndex(3, false, 11), 7);
+  assert.equal(followingIndex(7, false, 11), 10);
+  assert.equal(followingIndex(2, true, 11), 3);
+  assert.equal(followingIndex(3, true, 11), 4);
+  assert.equal(roleSendNote({ status: 'active', held: true, stop_reason: 'Waiting because a free trial is running.' }), 'Waiting because a free trial is running.');
+  assert.equal(roleSendNote({ status: 'active', held: true, stop_reason: 'Waiting because promotional emails are turned off for this contact.' }), 'Waiting because promotional emails are turned off for this contact.');
+});
+
+test('renewal All statuses keeps pre-cutoff trials visible without putting them in a send phase', () => {
+  const listed = (row) => row.kind !== 'trial_active' && (
+    row.display_only
+    || (['phase1', 'phase2', 'phase3'].includes(row.phase_key) && isCurrentPhaseMember(row, { trial_cutoff: '2026-12-21T18:12:59.859Z' }))
+  );
+  const rows = [
+    { kind: 'renewing', role: 'realtor', phase_key: 'phase1', display_only: false },
+    { kind: 'trial_ended', role: 'agent', phase_key: '', display_only: true, expires_at: '2026-12-20T15:00:00Z' },
+    { kind: 'trial_active', role: 'client', phase_key: 'phase1', display_only: false },
+  ];
+  assert.equal(rows.filter(listed).length, 2);
+  assert.equal(rows.filter(listed).some((row) => row.display_only), true);
+  assert.equal(isCurrentPhaseMember(rows[1], { trial_cutoff: '2026-12-21T18:12:59.859Z' }), true);
+});
+
+test('renewal filter counts match the listed rows, including trials that ended before tracking', () => {
+  const rows = [
+    { kind: 'renewing', role: 'realtor', phase_key: 'phase1', sent_count: 1 },
+    { kind: 'expired', role: 'lawyer', phase_key: 'phase2', sent_count: 1 },
+    { kind: 'trial_ended', role: 'agent', phase_key: '', sent_count: 0 },
+    { kind: 'trial_ended', role: 'client', phase_key: '', sent_count: 0 },
+  ];
+  const counts = countKinds(rows, { trial_cutoff: '2026-12-21T18:12:59.859Z' });
+  assert.equal(counts.all, 4);
+  assert.equal(counts.renewing, 1);
+  assert.equal(counts.expired, 1);
+  assert.equal(counts.trial_ended, 2);
+  assert.equal(counts.agent, 2);
+  assert.equal(counts.phase1, 1);
+  assert.equal(counts.phase2, 1);
+});
+
+test('prefix delivery filters match the same keys as the old campaign regexes', () => {
+  const role = campaignDeliveryKeyFilter(['realtors']);
+  assert.equal(keyMatchesPrefixFilter('campaign:realtors:welcome:a@b.com:a:0', role), true);
+  assert.equal(keyMatchesPrefixFilter('click-followup:realtors:welcome:a@b.com:a:0', role), true);
+  assert.equal(keyMatchesPrefixFilter('campaign:lawyers:welcome:a@b.com:a:0', role), false);
+  const trial = lifecycleDeliveryKeyFilter('trial_sequence');
+  assert.equal(keyMatchesPrefixFilter('trial-pro-day3-1-2', trial), true);
+  assert.equal(keyMatchesPrefixFilter('trial-client-day0-1-2', trial), true);
+  assert.equal(keyMatchesPrefixFilter('trial-ended-1', trial), true);
+  assert.equal(keyMatchesPrefixFilter('trial-ending-1', trial), true);
+  assert.equal(keyMatchesPrefixFilter('onboarding:1', trial), false);
+  const behavioral = lifecycleDeliveryKeyFilter('behavioral_automation');
+  assert.equal(keyMatchesPrefixFilter('behavior:abc:1', behavioral), true);
+  assert.equal(keyMatchesPrefixFilter('checkout-recovery:abc:1', behavioral), true);
+  assert.equal(keyMatchesPrefixFilter('inactive:abc:1', behavioral), true);
+  assert.equal(keyMatchesPrefixFilter('inactive-return:abc:1', behavioral), true);
+  assert.equal(keyMatchesPrefixFilter('weekly:abc:1', behavioral), false);
+  assert.equal(keyMatchesPrefixFilter('weekly:abc:1', lifecycleDeliveryKeyFilter('weekly_marketing')), true);
+  assert.equal(keyMatchesPrefixFilter('onboarding:abc:1', lifecycleDeliveryKeyFilter('free_profile')), true);
+  assert.equal(keyMatchesPrefixFilter('renewal:7d:pro:user:tag', prefixRange('renewal:')), true);
+  assert.equal(keyMatchesPrefixFilter('renewal:winback:pro:user:tag', renewalDeliveryKeyFilter(['winback'])), true);
+  assert.equal(keyMatchesPrefixFilter('renewal:7d:pro:user:tag', renewalDeliveryKeyFilter(['winback'])), false);
+});
+
+test('batch conversion priority stays idle for the same empty contact as the single-contact check', async () => {
+  const single = await conversionPriority({ email: '' });
+  const batch = await conversionPriorityBatch([{ email: '' }]);
+  assert.deepEqual(single, { active: false, reason: '', until: null });
+  assert.equal(batch.size, 0);
+});
+
+test('analytics keeps all-time totals unless the request asks for a range', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../controllers/adminCampaign/overviewController.js', import.meta.url), 'utf8');
+  assert.match(source, /const rangeTotals = !paged && \(Boolean\(req\.query\.days\) \|\| Boolean\(filters\.startDate\) \|\| Boolean\(filters\.endDate\) \|\| req\.query\.range === '1'\)/);
+  assert.match(source, /rangeTotals,/);
+  assert.match(source, /allTime: !earlyRange/);
+  assert.match(source, /allTime: !rangeTotals/);
+});
+
+test('the weekly Emails tab names earlier Monday sends, and trial notices use Activity reminders', () => {
+  assert.equal(lifecycleStepLabel('weekly_marketing', 'weekly_monday'), 'Monday (earlier sends, week not recorded)');
+  assert.equal(preferenceCategoryOf({ source: 'trial_ending', idempotency_key: 'trial-ending-1' }), 'behavioral');
+  assert.equal(preferenceCategoryOf({ source: 'trial_ended', idempotency_key: 'trial-ended-1' }), 'behavioral');
+  assert.equal(preferenceCategoryOf({ source: 'campaign_journey', idempotency_key: 'trial-pro-day3-1' }), 'behavioral');
+});
+

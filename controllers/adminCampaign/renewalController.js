@@ -10,6 +10,7 @@ import {
   renewalContactCounts,
   renewalContactDetail,
   renewalContacts,
+  clearRenewalSnapshots,
   renewalSentEmails,
   renewalTemplateFor,
   renderRenewalEmail,
@@ -20,11 +21,14 @@ import {
   cancelPendingRenewalEmails,
   pendingRenewalCount,
 } from '../../services/campaign/renewalCampaign.js';
+import { prefixRange } from '../../services/campaign/deliveryKeyRange.js';
 
 
 
 export async function adminGetRenewalOverview(req, res) {
-  const days = Math.min(90, Math.max(7, parseInt(req.query.days, 10) || 30));
+  const requestedDays = parseInt(req.query.days, 10) || 30;
+  const allTime = requestedDays > 90;
+  const days = allTime ? 90 : Math.min(90, Math.max(7, requestedDays));
   const startDate = req.query.start_date || null;
   const endDate = req.query.end_date || null;
   const [config, templates, analytics] = await Promise.all([
@@ -32,6 +36,7 @@ export async function adminGetRenewalOverview(req, res) {
     listRenewalTemplates(),
     renewalAnalytics({
       days,
+      allTime,
       startDate,
       endDate,
       historyPage: parseInt(req.query.history_page, 10) || 1,
@@ -53,14 +58,22 @@ export async function adminGetRenewalOverview(req, res) {
 }
 
 export async function adminGetRenewalSummary(_req, res) {
-  const [config, contacts, pending, queueIssues] = await Promise.all([
+  const now = new Date();
+  const sentSince = new Date(now.getTime() - (36500 - 1) * 24 * 60 * 60 * 1000);
+  const [config, contacts, pending, queueIssues, sent] = await Promise.all([
     loadRenewalConfig(),
     renewalContactCounts(),
     pendingRenewalCount(),
     EmailDelivery.countDocuments({
       source: 'campaign_journey',
       status: { $in: ['failed', 'uncertain'] },
-      idempotency_key: { $regex: '^renewal:' },
+      ...prefixRange('renewal:'),
+    }),
+    EmailDelivery.countDocuments({
+      source: 'campaign_journey',
+      status: 'sent',
+      ...prefixRange('renewal:'),
+      createdAt: { $gte: sentSince, $lte: now },
     }),
   ]);
   return res.json({
@@ -72,6 +85,7 @@ export async function adminGetRenewalSummary(_req, res) {
       contact_counts: contacts,
       pending,
       queue_issues: queueIssues,
+      sent,
       last_run_at: config.last_run_at,
     },
   });
@@ -83,6 +97,7 @@ export async function adminSaveRenewalSettings(req, res) {
   delete body.enabled;
   delete body.status;
   const saved = await saveRenewalConfig(body, updatedBy);
+  clearRenewalSnapshots();
   return res.json({ success: true, data: saved });
 }
 
@@ -90,6 +105,7 @@ export async function adminPauseRenewal(req, res) {
   const current = await loadRenewalConfig();
   if (current.status === 'stopped') return res.status(400).json({ success: false, message: 'Start the renewal campaign again before pausing it.' });
   const saved = await writeRenewalStatus('paused', req.user?.email || req.user?._id);
+  clearRenewalSnapshots();
   return res.json({ success: true, data: { ...saved, status: 'paused', enabled: false } });
 }
 
@@ -97,6 +113,7 @@ export async function adminResumeRenewal(req, res) {
   const current = await loadRenewalConfig();
   if (current.status === 'stopped') return res.status(400).json({ success: false, message: 'Start the renewal campaign again before resuming it.' });
   const saved = await writeRenewalStatus('live', req.user?.email || req.user?._id);
+  clearRenewalSnapshots();
   return res.json({ success: true, data: { ...saved, status: 'live', enabled: true } });
 }
 
@@ -109,12 +126,14 @@ export async function adminStopRenewal(req, res) {
   const pending = await pendingRenewalCount();
   const cancelled = await cancelPendingRenewalEmails({ reason: 'The renewal campaign was stopped.' });
   const saved = await writeRenewalStatus('stopped', req.user?.email || req.user?._id);
+  clearRenewalSnapshots();
   return res.json({ success: true, data: { ...saved, status: 'stopped', enabled: false, pending, cancelled } });
 }
 
 export async function adminStartRenewal(req, res) {
   const now = new Date();
   const saved = await writeRenewalStatus('live', req.user?.email || req.user?._id, { trigger_cutoff: now });
+  clearRenewalSnapshots();
   return res.json({ success: true, data: { ...saved, status: 'live', enabled: true, trigger_cutoff: now } });
 }
 
@@ -187,11 +206,12 @@ export async function adminRenewalContactAction(req, res) {
   let cancelled = 0;
   if (action === 'stop') {
     const result = await EmailDelivery.updateMany(
-      { source: 'campaign_journey', status: 'queued', idempotency_key: { $regex: `^renewal:[^:]+:[^:]+:${user._id}:` } },
+      { source: 'campaign_journey', status: 'queued', recipient: String(user.email || '').trim().toLowerCase(), ...prefixRange('renewal:') },
       { $set: { status: 'failed', last_error: 'Renewal emails are stopped for this contact.', lease_until: null, settled_at: now } },
     );
     cancelled = Number(result?.modifiedCount || 0);
   }
+  clearRenewalSnapshots();
   return res.json({ success: true, data: { hold: holds[action], cancelled } });
 }
 

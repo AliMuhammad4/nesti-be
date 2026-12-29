@@ -3,6 +3,7 @@ import EmailDelivery from '../../models/EmailDelivery.js';
 import { MARKETING_SOURCES } from './campaignCore.js';
 import { OPEN_ENROLLMENT, inOnboardingOrTrialOverlap, loadFrequencyConfig, marketingCounts, openRoleEnrollment } from './campaignEligibility.js';
 import { roleCampaignName } from './contactIdentity.js';
+import { prefixRange } from './deliveryKeyRange.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -61,7 +62,18 @@ export function capWaitReason(sendStatus) {
     || weeklyCapNote(sendStatus?.marketing_week_count, sendStatus?.marketing_week_cap);
 }
 
-export async function campaignHoldReason(email, now = new Date(), { roleOverlap = true, onboardingOverlap = false, userId = null, excludeId = null } = {}) {
+function marketingFamily(source, idempotencyKey) {
+  const key = String(idempotencyKey || '');
+  if (source === 'campaign' || key.startsWith('campaign:') || key.startsWith('click-followup:')) return 'role';
+  if (key.startsWith('weekly:')) return 'weekly';
+  if (key.startsWith('renewal:')) return 'renewal';
+  if (/^trial-(pro|client|ended|ending)-/.test(key)) return 'trial';
+  if (key.startsWith('onboarding:')) return 'free_profile';
+  if (key.startsWith('behavior:') || key.startsWith('inactive:') || key.startsWith('inactive-return:') || key.startsWith('checkout-recovery:') || key.startsWith('signup-recovery:')) return 'behavioral';
+  return '';
+}
+
+export async function campaignHoldReason(email, now = new Date(), { roleOverlap = true, onboardingOverlap = false, weeklySameDay = false, crossCampaignSameDay = false, deliverySource = '', deliveryKey = '', userId = null, excludeId = null } = {}) {
   const address = String(email || '').trim().toLowerCase();
   if (!address) return '';
   if (roleOverlap) {
@@ -71,19 +83,94 @@ export async function campaignHoldReason(email, now = new Date(), { roleOverlap 
   if (onboardingOverlap && await inOnboardingOrTrialOverlap(address, userId, now)) {
     return 'Waiting during onboarding or the trial.';
   }
+  if (weeklySameDay) {
+    const exclude = excludeId ? { _id: { $ne: excludeId } } : {};
+    const sentWeekly = await EmailDelivery.exists({
+      recipient: address,
+      source: 'campaign_journey',
+      ...prefixRange('weekly:'),
+      status: { $in: ['sending', 'sent'] },
+      createdAt: { $gte: new Date(now.getTime() - DAY_MS) },
+      ...exclude,
+    });
+    if (sentWeekly) return 'Waiting because this contact already received a weekly email today.';
+  }
+  if (crossCampaignSameDay) {
+    const family = marketingFamily(deliverySource, deliveryKey);
+    if (family) {
+      const since = new Date(now.getTime() - DAY_MS);
+      const peers = await EmailDelivery.find({
+        recipient: address,
+        source: { $in: ['campaign', 'campaign_journey'] },
+        ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+        $or: [
+          { status: 'sent', settled_at: { $gte: since } },
+          { status: 'sent', settled_at: null, updatedAt: { $gte: since } },
+          ...(excludeId ? [{ status: 'sending', _id: { $lt: excludeId } }] : []),
+        ],
+      }).select('source idempotency_key').lean();
+      const other = peers.some((peer) => {
+        const peerFamily = marketingFamily(peer.source, peer.idempotency_key);
+        return peerFamily && peerFamily !== family;
+      });
+      if (other) return 'Waiting because this contact already received another campaign email today.';
+    }
+  }
   const cfg = await loadFrequencyConfig();
   const { dailyCount, weeklyCount } = await marketingCounts(address, now, excludeId);
   return dailyCapNote(dailyCount, cfg.daily_cap) || weeklyCapNote(weeklyCount, cfg.weekly_cap);
+}
+
+export async function campaignHoldReasons(emails, now = new Date(), options = {}) {
+  const addresses = [...new Set((emails || []).map(normal).filter(Boolean))];
+  const reasons = new Map(addresses.map((email) => [email, '']));
+  if (!addresses.length) return reasons;
+  const weeklySameDay = Boolean(options.weeklySameDay);
+  const [cfg, weeklyRows, deliveries] = await Promise.all([
+    loadFrequencyConfig(),
+    weeklySameDay
+      ? EmailDelivery.find({
+        recipient: { $in: addresses },
+        source: 'campaign_journey',
+        ...prefixRange('weekly:'),
+        status: { $in: ['sending', 'sent'] },
+        createdAt: { $gte: new Date(now.getTime() - DAY_MS) },
+      }).select('recipient').lean()
+      : [],
+    EmailDelivery.find({
+      recipient: { $in: addresses },
+      source: { $in: MARKETING_SOURCES },
+      status: { $in: ['sending', 'sent'] },
+      createdAt: { $gte: new Date(now.getTime() - 7 * DAY_MS) },
+    }).select('recipient createdAt').lean(),
+  ]);
+  const weeklySet = new Set(weeklyRows.map((row) => normal(row.recipient)));
+  const daySince = now.getTime() - DAY_MS;
+  const daily = new Map();
+  const weekly = new Map();
+  for (const row of deliveries) {
+    const email = normal(row.recipient);
+    weekly.set(email, (weekly.get(email) || 0) + 1);
+    if (row.createdAt && new Date(row.createdAt).getTime() >= daySince) daily.set(email, (daily.get(email) || 0) + 1);
+  }
+  for (const email of addresses) {
+    if (weeklySameDay && weeklySet.has(email)) {
+      reasons.set(email, 'Waiting because this contact already received a weekly email today.');
+      continue;
+    }
+    reasons.set(email, dailyCapNote(daily.get(email) || 0, cfg.daily_cap) || weeklyCapNote(weekly.get(email) || 0, cfg.weekly_cap));
+  }
+  return reasons;
 }
 
 export async function loadSendStatus(emails, now = new Date()) {
   const addresses = [...new Set((emails || []).map(normal).filter(Boolean))];
   const status = new Map();
   if (!addresses.length) return status;
-  const cfg = await loadFrequencyConfig();
   const since = new Date(now.getTime() - 7 * DAY_MS);
   const daySince = new Date(now.getTime() - DAY_MS);
-  const [enrollments, deliveries] = await Promise.all([
+  const [cfg, enrollments, deliveries] = await Promise.all([
+    loadFrequencyConfig(),
     EmailCampaignEnrollment.find({ email: { $in: addresses }, status: { $in: OPEN_ENROLLMENT } }).select('email campaign_key').lean(),
     EmailDelivery.find({
       recipient: { $in: addresses },
@@ -102,9 +189,11 @@ export async function loadSendStatus(emails, now = new Date()) {
   const queuedReason = new Map();
   for (const row of deliveries) {
     const email = normal(row.recipient);
-    counts.set(email, (counts.get(email) || 0) + 1);
-    if (row.createdAt && new Date(row.createdAt).getTime() >= daySince.getTime()) {
-      dayCounts.set(email, (dayCounts.get(email) || 0) + 1);
+    if (row.status === 'sent' || row.status === 'sending') {
+      counts.set(email, (counts.get(email) || 0) + 1);
+      if (row.createdAt && new Date(row.createdAt).getTime() >= daySince.getTime()) {
+        dayCounts.set(email, (dayCounts.get(email) || 0) + 1);
+      }
     }
     if ((row.status === 'queued' || row.status === 'sending') && row.last_error && !queuedReason.has(email)) {
       queuedReason.set(email, String(row.last_error));
@@ -139,6 +228,7 @@ export function lifecycleSendNote(key, contact, sendStatus) {
 }
 
 export function roleSendNote(row, sendStatus) {
+  if (row?.status === 'active' && row?.held && row?.stop_reason) return row.stop_reason;
   if (row?.stop_reason) return stopReasonText(row.stop_reason);
   if (row?.status === 'paused') return pauseWaitNote('contact');
   if (row?.status === 'stopped') return 'Campaign emails are stopped for this contact.';
@@ -150,6 +240,5 @@ export function renewalSendNote(row, sendStatus) {
   if (row?.hold === 'paused') return 'Renewal emails are paused for this contact.';
   if (row?.hold === 'stopped') return 'Renewal emails are stopped for this contact.';
   if (sendStatus?.queued_reason) return sendStatus.queued_reason;
-  if (sendStatus?.open_campaign_key) return roleWaitNote(sendStatus.open_campaign_key);
   return capWaitReason(sendStatus);
 }

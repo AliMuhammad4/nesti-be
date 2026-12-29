@@ -3,6 +3,7 @@ import EmailDelivery from '../../../models/EmailDelivery.js';
 import EmailCampaignEnrollment from '../../../models/EmailCampaignEnrollment.js';
 import CampaignRenewalState from '../../../models/CampaignRenewalState.js';
 import { recordCampaignEvent } from '../campaignLedger.js';
+import { prefixRange } from '../deliveryKeyRange.js';
 import { RENEWAL_CAMPAIGN_KEY } from './renewalConstants.js';
 
 const BLOCKED_STATUSES = new Set(['suspended', 'blocked', 'banned', 'disabled', 'inactive']);
@@ -39,11 +40,19 @@ export async function stopRenewalForSuspendedUser(userId, { email = '', reason =
     resolvedEmail = String(user?.email || '').trim().toLowerCase();
   }
   const safeReason = String(reason || 'account_suspended_or_blocked').trim() || 'account_suspended_or_blocked';
-  const idRegex = new RegExp('^renewal:[^:]+:[^:]+:' + idText.replace(/[.*+?^$()|[\]\\]/g, '\\$&') + ':');
-  const deliveryOr = [{ idempotency_key: idRegex }];
+  const deliveryOr = [];
   if (resolvedEmail) {
-    deliveryOr.push({ recipient: resolvedEmail, idempotency_key: { $regex: '^renewal:' } });
+    deliveryOr.push({ recipient: resolvedEmail, ...prefixRange('renewal:') });
+  } else {
+    const queued = await EmailDelivery.find({
+      source: 'campaign_journey',
+      status: { $in: ['queued', 'sending'] },
+      ...prefixRange('renewal:'),
+    }).select('_id idempotency_key').lean();
+    const ids = queued.filter((row) => String(row.idempotency_key || '').split(':')[3] === idText).map((row) => row._id);
+    if (ids.length) deliveryOr.push({ _id: { $in: ids } });
   }
+  if (!deliveryOr.length) deliveryOr.push({ _id: { $exists: false } });
   const [cancelledRes] = await Promise.all([
     EmailDelivery.updateMany(
       {

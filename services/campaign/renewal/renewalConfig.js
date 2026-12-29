@@ -47,7 +47,24 @@ export function normalizeRenewalConfig(doc) {
   };
 }
 
+const RENEWAL_CONFIG_MS = 15 * 1000;
+let renewalConfigCache = null;
+
+export function clearRenewalConfigCache() {
+  renewalConfigCache = null;
+}
+
 export async function loadRenewalConfig() {
+  if (renewalConfigCache && Date.now() - renewalConfigCache.at < RENEWAL_CONFIG_MS) return renewalConfigCache.value;
+  const value = readRenewalConfig();
+  renewalConfigCache = { at: Date.now(), value };
+  value.catch(() => {
+    renewalConfigCache = null;
+  });
+  return value;
+}
+
+async function readRenewalConfig() {
   let doc = await CampaignRenewalConfig.findOne({ key: RENEWAL_CAMPAIGN_KEY }).lean();
   if (!doc?.trial_cutoff) {
     doc = await CampaignRenewalConfig.findOneAndUpdate(
@@ -86,11 +103,13 @@ export async function saveRenewalConfig(patch = {}, updatedBy = '') {
     last_run_at: current.last_run_at,
     updated_by: String(updatedBy || ''),
   };
-  return CampaignRenewalConfig.findOneAndUpdate(
+  const saved = await CampaignRenewalConfig.findOneAndUpdate(
     { key: RENEWAL_CAMPAIGN_KEY },
     { $set: next },
     { upsert: true, new: true },
-  ).lean().then((saved) => normalizeRenewalConfig(saved));
+  ).lean();
+  clearRenewalConfigCache();
+  return normalizeRenewalConfig(saved);
 }
 
 export async function writeRenewalStatus(status, updatedBy, extra = {}) {
@@ -118,5 +137,6 @@ export async function writeRenewalStatus(status, updatedBy, extra = {}) {
     },
     { upsert: true, new: true },
   ).lean();
+  clearRenewalConfigCache();
   return normalizeRenewalConfig(saved);
 }

@@ -8,12 +8,20 @@ import { normalEmail, releaseRows, releaseMap, releaseState } from './helpers.js
 
 export const GLOBAL_CONTACT_STATUSES = ['new', 'active', 'paused', 'completed', 'stopped'];
 
+function roleStepNumber(enrollment) {
+  const index = Number(enrollment?.step_index) || 0;
+  if (enrollment?.clicked || index < 3) return index + 1;
+  const path = [0, 1, 2, 3, 7, 10];
+  const at = path.indexOf(index);
+  return at >= 0 ? at + 1 : index + 1;
+}
+
 export const ROLE_CAMPAIGN_KEY = Object.fromEntries(CAMPAIGNS.map((c) => [c.role, c.key]));
 
 export async function loadGlobalContactBundle() {
   const [prospects, enrollments, releases, campaigns] = await Promise.all([
-    ProspectContact.find({}).sort({ createdAt: -1 }).lean(),
-    EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
+    ProspectContact.find({}).sort({ createdAt: -1 }).select('email first_name last_name phone role consent_basis consent_at import_batch createdAt').lean(),
+    EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index clicked createdAt').lean(),
     releaseRows(),
     allCampaigns(),
   ]);
@@ -44,13 +52,13 @@ export async function loadGlobalContactBundle() {
       consented,
       consent_basis: row.consent_basis || '',
       step_day: step ? step.day + 1 : null,
-      step_number: enrollment && step ? enrollment.step_index + 1 : null,
-      steps_total: steps.length,
+      step_number: enrollment && step ? roleStepNumber(enrollment) : null,
+      steps_total: enrollment?.clicked ? steps.length : 6,
       added_at: row.createdAt,
       joined_at: enrollment?.createdAt || null,
     };
   });
-  return { rows, enrollments, releases, campaigns };
+  return { rows, prospects, enrollments, releases, campaigns };
 }
 
 export async function globalContactRows() {
@@ -61,7 +69,7 @@ export async function enrolledOnlyRows(prospectRows, bundle = null) {
   const [enrollments, releases, campaigns] = bundle
     ? [bundle.enrollments, bundle.releases, bundle.campaigns]
     : await Promise.all([
-      EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index createdAt').lean(),
+      EmailCampaignEnrollment.find({ journey: 'acquisition' }).sort({ createdAt: -1 }).select('campaign_key email role first_name status held stopped_by_admin step_index clicked createdAt').lean(),
       releaseRows(),
       allCampaigns(),
     ]);
@@ -69,8 +77,9 @@ export async function enrolledOnlyRows(prospectRows, bundle = null) {
   const releaseByKey = releaseMap(releases);
   const extra = enrollments.filter((row) => roleByKey[row.campaign_key] && !seen.has(`${row.campaign_key}|${normalEmail(row.email)}`));
   const emails = [...new Set(extra.map((row) => normalEmail(row.email)))];
+  const emailSet = new Set(emails);
   const [prospects, inquiries] = emails.length ? await Promise.all([
-    ProspectContact.find({ email: { $in: emails } }).select('email first_name last_name phone').lean(),
+    bundle?.prospects ? bundle.prospects.filter((row) => emailSet.has(row.email)) : ProspectContact.find({ email: { $in: emails } }).select('email first_name last_name phone').lean(),
     EnterpriseInquiry.find({ email: { $in: emails } }).select('email full_name phone').lean(),
   ]) : [[], []];
   const prospectBy = new Map(prospects.map((row) => [String(row.email || '').toLowerCase(), row]));
@@ -96,8 +105,8 @@ export async function enrolledOnlyRows(prospectRows, bundle = null) {
       consented: true,
       consent_basis: '',
       step_day: step ? step.day + 1 : null,
-      step_number: step ? row.step_index + 1 : null,
-      steps_total: steps.length,
+      step_number: step ? roleStepNumber(row) : null,
+      steps_total: row.clicked ? steps.length : 6,
       added_at: row.createdAt,
       joined_at: row.createdAt,
     };

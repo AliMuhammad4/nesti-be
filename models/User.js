@@ -181,6 +181,8 @@ userSchema.index(
   { phone: 1 },
   { unique: true, partialFilterExpression: { phone: { $type: 'string', $gt: '' } } },
 );
+userSchema.index({ role: 1, client_trial_ends_at: 1 });
+userSchema.index({ 'acquisition.campaign_id': 1 });
 
 userSchema.pre('save', async function () {
   if (!this.password || !this.isModified('password')) {

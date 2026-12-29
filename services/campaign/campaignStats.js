@@ -10,6 +10,7 @@ import { monthlyMrrCentsForProfessionalSub } from '../billing/plans.js';
 import { canonicalClientTier, monthlyMrrCentsForClientSub } from '../client/plans.js';
 import { allCampaigns, stepsFor } from './campaignCatalog.js';
 import { parseCampaignDeliveryKey } from './campaignCore.js';
+import { campaignDeliveryKeyFilter } from './deliveryKeyRange.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SETTLED_MS = 2 * DAY_MS;
@@ -39,6 +40,10 @@ function dayOf(date) {
 
 function rate(part, whole) {
   return whole ? part / whole : 0;
+}
+
+function skippedSend(send) {
+  return /no longer|waited more than 14 days|not sent|skipped|replaced|unsubscribed|stopped|ended|no longer exists/i.test(String(send?.error || ''));
 }
 
 function resolveStatus(send, now) {
@@ -104,7 +109,8 @@ function summarize(sends, events, payments, signups, enrollments, keys, trialUse
     sent: sent.length,
     recipients: recipients.size,
     queued: list.filter((send) => send.status === 'queued').length,
-    failed: list.filter((send) => send.status === 'failed').length,
+    failed: list.filter((send) => send.status === 'failed' && !skippedSend(send)).length,
+    skipped: list.filter((send) => send.status === 'failed' && skippedSend(send)).length,
     bounced: list.filter((send) => send.status === 'bounced').length,
     delivered,
     delivery_rate: rate(delivered, sent.length),
@@ -173,7 +179,76 @@ function variantResult(sends, payments, signups, stepId = '') {
   return { a, b, enough, leader, min_sample: MIN_VARIANT_SAMPLE };
 }
 
-export async function campaignStats(keys, {
+const STATS_CACHE_MS = 15 * 1000;
+const statsCache = new Map();
+const rawStatsCache = new Map();
+
+export function clearCampaignStatsCache() {
+  statsCache.clear();
+  rawStatsCache.clear();
+}
+
+function holdStats(cache, cacheKey, value) {
+  const entry = { at: Infinity, value };
+  cache.set(cacheKey, entry);
+  value.then(() => {
+    entry.at = Date.now();
+  }, () => {
+    if (cache.get(cacheKey) === entry) cache.delete(cacheKey);
+  });
+  return value;
+}
+
+function loadRawCampaignStats(ids, dateFilter) {
+  const cacheKey = JSON.stringify({
+    ids,
+    createdAt: dateFilter('createdAt'),
+    paidAt: dateFilter('paid_at'),
+    updatedAt: dateFilter('updatedAt'),
+  });
+  const held = rawStatsCache.get(cacheKey);
+  if (held && Date.now() - held.at < STATS_CACHE_MS) return held.value;
+  const deliveryKeyFilter = campaignDeliveryKeyFilter(ids);
+  const value = Promise.all([
+    ids.length ? CampaignEvent.find({ campaign_id: { $in: ids }, ...dateFilter('createdAt') }).select('campaign_id step_id variant cycle email kind message_id occurred_at detail link createdAt').batchSize(5000).lean() : [],
+    ids.length ? EmailDelivery.find({ ...deliveryKeyFilter, ...dateFilter('createdAt') }).select('idempotency_key status last_error provider_message_id createdAt updatedAt').batchSize(5000).lean() : [],
+    ids.length ? SubscriptionPayment.find({ campaign_id: { $in: ids }, ...dateFilter('paid_at') }).select('campaign_id step_id variant link user_id amount_cents billing_period billing_reason revenue_kind plan_key paid_at createdAt').lean() : [],
+    ids.length ? User.find({ 'acquisition.campaign_id': { $in: ids } }).select('email role acquisition.campaign_id acquisition.step_id acquisition.variant client_trial_started_at').lean() : [],
+    ids.length ? EmailCampaignEnrollment.find({ campaign_key: { $in: ids } }).select('campaign_key email user_id variant status createdAt').batchSize(5000).lean() : [],
+    CheckoutIntent.countDocuments({ status: 'paid', 'recovery_sent.0': { $exists: true }, ...dateFilter('updatedAt') }),
+  ]).then(([rawEvents, rawDeliveries, rawPayments, signups, contacts, recoveredCheckouts]) => ({
+    rawEvents, rawDeliveries, rawPayments, signups, contacts, recoveredCheckouts,
+  }));
+  return holdStats(rawStatsCache, cacheKey, value);
+}
+
+function statsCacheKey(keys, options) {
+  return JSON.stringify({
+    keys: keys || [],
+    historyLimit: options.historyLimit || 0,
+    historyPage: options.historyPage || 1,
+    historySearch: options.historySearch || '',
+    historyEmails: options.historyEmails || [],
+    historyStatus: options.historyStatus || 'all',
+    days: options.days || 30,
+    startDate: options.startDate || null,
+    endDate: options.endDate || null,
+    profession: options.profession || '',
+    subscriptionTier: options.subscriptionTier || '',
+    accountType: options.accountType || '',
+    rangeTotals: Boolean(options.rangeTotals),
+  });
+}
+
+export async function campaignStats(keys, options = {}) {
+  const cacheKey = statsCacheKey(keys, options);
+  const held = statsCache.get(cacheKey);
+  if (held && Date.now() - held.at < STATS_CACHE_MS) return held.value;
+  const value = buildCampaignStats(keys, options);
+  return holdStats(statsCache, cacheKey, value);
+}
+
+async function buildCampaignStats(keys, {
   historyLimit = 0,
   historyPage = 1,
   historySearch = '',
@@ -187,6 +262,7 @@ export async function campaignStats(keys, {
   profession = '',
   subscriptionTier = '',
   accountType = '',
+  rangeTotals = false,
 } = {}) {
   const known = (knownList || await allCampaigns()).filter((item) => item.key !== RENEWAL_KEY);
   let ids = (keys && keys.length ? keys : known.map((item) => item.key)).filter((id) => id !== RENEWAL_KEY);
@@ -199,8 +275,11 @@ export async function campaignStats(keys, {
     ids = ids.filter((id) => known.find((item) => item.key === id)?.audience === 'professional');
   }
 
-  const rangeStart = startDate ? new Date(startDate) : null;
-  const rangeEnd = endDate ? new Date(endDate) : null;
+  const rangeEnd = endDate ? new Date(endDate) : (rangeTotals ? now : null);
+  const rangeStart = startDate
+    ? new Date(startDate)
+    : (rangeTotals && !endDate ? new Date(now.getTime() - (Math.max(1, Number(days) || 30) - 1) * DAY_MS) : null);
+  if (rangeStart && !startDate) rangeStart.setUTCHours(0, 0, 0, 0);
   const dateFilter = (field) => {
     if (!rangeStart && !rangeEnd) return {};
     const cond = {};
@@ -209,16 +288,7 @@ export async function campaignStats(keys, {
     return Object.keys(cond).length ? { [field]: cond } : {};
   };
 
-  const safeIds = ids.map((id) => id.replace(/[^a-z0-9_]/gi, '')).join('|');
-  const pattern = ids.length ? `^(campaign:(${safeIds}):|click-followup:(${safeIds}):)` : '^$';
-  const [rawEvents, rawDeliveries, rawPayments, signups, contacts, recoveredCheckouts] = await Promise.all([
-    ids.length ? CampaignEvent.find({ campaign_id: { $in: ids }, ...dateFilter('createdAt') }).select('campaign_id step_id variant cycle email kind message_id occurred_at detail link createdAt').lean() : [],
-    ids.length ? EmailDelivery.find({ source: { $in: ['campaign', 'campaign_journey'] }, idempotency_key: { $regex: pattern }, ...dateFilter('createdAt') }).select('idempotency_key status last_error provider_message_id createdAt updatedAt').lean() : [],
-    ids.length ? SubscriptionPayment.find({ campaign_id: { $in: ids }, ...dateFilter('paid_at') }).select('campaign_id step_id variant link user_id amount_cents billing_period billing_reason revenue_kind plan_key paid_at createdAt').lean() : [],
-    ids.length ? User.find({ 'acquisition.campaign_id': { $in: ids } }).select('email role acquisition.campaign_id acquisition.step_id acquisition.variant client_trial_started_at').lean() : [],
-    ids.length ? EmailCampaignEnrollment.find({ campaign_key: { $in: ids } }).select('campaign_key email user_id variant status createdAt').lean() : [],
-    CheckoutIntent.countDocuments({ status: 'paid', 'recovery_sent.0': { $exists: true }, ...dateFilter('updatedAt') }),
-  ]);
+  const { rawEvents, rawDeliveries, rawPayments, signups, contacts, recoveredCheckouts } = await loadRawCampaignStats(ids, dateFilter);
 
   const contactEmails = [...new Set(contacts.map((row) => String(row.email || '').toLowerCase()))];
   const linkedIds = [...new Set(contacts.filter((row) => row.user_id).map((row) => String(row.user_id)))];
@@ -419,7 +489,7 @@ export async function campaignStats(keys, {
     ? new Date(rangeStart)
     : new Date(endMs - (days - 1) * DAY_MS);
   start.setUTCHours(0, 0, 0, 0);
-  const spanDays = Math.min(90, Math.max(1, Math.ceil((endMs - start.getTime()) / DAY_MS) + 1));
+  const spanDays = Math.min(90, Math.max(1, Math.floor((endMs - start.getTime()) / DAY_MS) + 1));
   const daily = [];
   const byDay = new Map();
   for (let index = 0; index < spanDays; index += 1) {
@@ -468,21 +538,23 @@ export async function campaignStats(keys, {
     })
     : [];
   const dayByStep = new Map(known.flatMap((item) => stepsFor(item).map((step) => [`${item.key}|${step.id}`, step.day + 1])));
+  const historySize = Math.max(0, Number(historyLimit) || 0);
   const historySearchTerm = String(historySearch || '').trim().toLowerCase();
   const historyEmailSet = new Set((historyEmails || []).map((email) => String(email || '').toLowerCase()).filter(Boolean));
   const historyStatusFilter = String(historyStatus || 'all');
-  const historyRows = all
-    .filter((send) => {
-      const email = String(send.email || '').toLowerCase();
-      if (historySearchTerm && !email.includes(historySearchTerm) && !historyEmailSet.has(email)) return false;
-      if (historyStatusFilter === 'sent') return send.status === 'sent';
-      if (historyStatusFilter === 'queued') return send.status === 'queued';
-      if (historyStatusFilter === 'not_sent') return send.status === 'failed' || send.status === 'bounced';
-      return true;
-    })
-    .sort((a, b) => (b.queued_at?.getTime() || 0) - (a.queued_at?.getTime() || 0));
-  const historyTotal = historyRows.length;
-  const historySize = Math.max(0, Number(historyLimit) || 0);
+  const historyRows = historySize
+    ? all
+      .filter((send) => {
+        const email = String(send.email || '').toLowerCase();
+        if (historySearchTerm && !email.includes(historySearchTerm) && !historyEmailSet.has(email)) return false;
+        if (historyStatusFilter === 'sent') return send.status === 'sent';
+        if (historyStatusFilter === 'queued') return send.status === 'queued';
+        if (historyStatusFilter === 'not_sent') return send.status === 'failed' || send.status === 'bounced';
+        return true;
+      })
+      .sort((a, b) => (b.queued_at?.getTime() || 0) - (a.queued_at?.getTime() || 0))
+    : [];
+  const historyTotal = historySize ? historyRows.length : all.length;
   const historyOffset = historySize ? (Math.max(1, Number(historyPage) || 1) - 1) * historySize : 0;
   const history = historySize
     ? historyRows

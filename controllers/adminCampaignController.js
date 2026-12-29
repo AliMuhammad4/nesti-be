@@ -6,7 +6,7 @@ export {
   adminPublishCampaignTemplate,
   adminSendCampaignTestEmail,
 } from './adminCampaign/templateController.js';
-export { adminCampaignPause, adminCampaignEnd, adminCampaignRestart, adminCampaignRestartPreview, adminCampaignLaunch } from './adminCampaign/lifecycleController.js';
+export { adminCampaignPause, adminCampaignEnd, adminCampaignRestart, adminCampaignRestartPreview, adminCampaignLaunch, adminCampaignDeleteDraft } from './adminCampaign/lifecycleController.js';
 export { adminCampaignContacts, adminGlobalContacts } from './adminCampaign/contactListController.js';
 export { adminCampaignEnrollNew, adminCampaignContactAction, adminCampaignAddContact, adminRemoveInvalidContacts } from './adminCampaign/contactActionController.js';
 export { adminCampaignContactTimeline } from './adminCampaign/contactTimelineController.js';

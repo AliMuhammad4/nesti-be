@@ -396,12 +396,17 @@ function zonedMinutes(date, timeZone) {
 
 export async function runScheduledCampaigns(now = new Date()) {
   if (CampaignRelease.db?.readyState !== 1) return 0;
-  const rows = await CampaignRelease.find({
+  const baseQuery = {
     'schedule.enabled': true,
     schedule_done: { $ne: true },
     $or: [{ status: 'draft' }, { ended: true }],
-  }).limit(50);
+  };
   let launched = 0;
+  let lastId = null;
+  while (true) {
+    const rows = await CampaignRelease.find(lastId ? { ...baseQuery, _id: { $gt: lastId } } : baseQuery).sort({ _id: 1 }).limit(50);
+    if (!rows.length) break;
+    lastId = rows[rows.length - 1]._id;
   for (const release of rows) {
     const plan = release.schedule || {};
     let due = false;
@@ -412,7 +417,11 @@ export async function runScheduledCampaigns(now = new Date()) {
       const local = zonedMinutes(now, zone);
       const slotMinutes = (Number(plan.hour) || 0) * 60 + (Number(plan.minute) || 0);
       const last = release.schedule_last_run_at ? new Date(release.schedule_last_run_at).getTime() : 0;
-      due = local.weekday === Number(plan.weekday) && local.minutes >= slotMinutes && local.minutes - slotMinutes <= SLOT_WINDOW_MS / 60000 && now.getTime() - last > DAY;
+      const weekMinutes = 7 * 24 * 60;
+      const nowWeekMinutes = local.weekday * 1440 + local.minutes;
+      const slotWeekMinutes = Number(plan.weekday) * 1440 + slotMinutes;
+      const elapsedMinutes = (nowWeekMinutes - slotWeekMinutes + weekMinutes) % weekMinutes;
+      due = elapsedMinutes >= 0 && elapsedMinutes <= SLOT_WINDOW_MS / 60000 && now.getTime() - last > DAY;
     }
     if (!due) continue;
     const campaign = await resolveCampaign(release.key);
@@ -429,6 +438,7 @@ export async function runScheduledCampaigns(now = new Date()) {
     const patch = { schedule_last_run_at: now };
     if (plan.mode === 'once' && ok) patch.schedule_done = true;
     await CampaignRelease.updateOne({ key: release.key }, { $set: patch });
+  }
   }
   return launched;
 }

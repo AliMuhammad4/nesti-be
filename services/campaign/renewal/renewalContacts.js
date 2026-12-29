@@ -8,8 +8,10 @@ import CampaignEvent from '../../../models/CampaignEvent.js';
 import CampaignRenewalState from '../../../models/CampaignRenewalState.js';
 import EmailPreference from '../../../models/EmailPreference.js';
 import EmailSuppression from '../../../models/EmailSuppression.js';
+import EmailCampaignEnrollment from '../../../models/EmailCampaignEnrollment.js';
 import ProfessionalProfile from '../../../models/ProfessionalProfile.js';
 import { canonicalClientTier } from '../../client/plans.js';
+import { clearCampaignStatsCache } from '../campaignStats.js';
 import {
   CLIENT_SUB_FIELDS,
   DAY,
@@ -27,6 +29,7 @@ import { activeUserFilter, isSignedUpAccount, isUserSuspendedOrBlocked } from '.
 import { loadContactIdentities } from '../contactIdentity.js';
 import { loadSendStatus, renewalSendNote } from '../campaignSendStatus.js';
 import { loadRenewalConfig, trialWinbackDays } from './renewalConfig.js';
+import { prefixRange } from '../deliveryKeyRange.js';
 import {
   daysLeftUntil,
   isPaidRenewalMail,
@@ -71,7 +74,7 @@ function nurtureStageFor(entry, state, cfg, now) {
     if (cfg?.trial_winback_enabled === false) return 'Trial ended';
     const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
     const cutoffMs = cfg?.trial_cutoff ? new Date(cfg.trial_cutoff).getTime() : NaN;
-    if (!endedMs || !Number.isFinite(cutoffMs) || endedMs < cutoffMs) return 'Trial ended before tracking';
+    if (!endedMs || !Number.isFinite(cutoffMs) || (endedMs < cutoffMs && !entry.display_only)) return 'Trial ended before tracking';
     if (trialWinbackDue(entry, cfg, now)) return 'Trial win-back ready';
     const sendDay = shortDay(new Date(endedMs + trialWinbackDays(cfg) * DAY));
     return sendDay ? `Trial win-back on ${sendDay}` : 'Waiting for trial win-back';
@@ -133,10 +136,12 @@ export function lastPlanFor({ audience, sub, payment, state } = {}) {
 }
 
 export async function loadEligibleRenewalEntries(now = new Date(), { history = false } = {}) {
-  const cfg = await loadRenewalConfig();
-  const paidFilter = paidRenewalFilter(now, history
-    ? { includeAllPhases: true }
-    : { sendWindow: true });
+  const cfgPromise = loadRenewalConfig();
+  const paidProPromise = Subscription.find(paidRenewalFilter(now, history ? { includeAllPhases: true } : { sendWindow: true })).select(PRO_SUB_FIELDS).lean().exec();
+  const paidClientPromise = ClientSubscription.find(paidRenewalFilter(now, history ? { includeAllPhases: true } : { sendWindow: true })).select(CLIENT_SUB_FIELDS).lean().exec();
+  paidProPromise.catch(() => {});
+  paidClientPromise.catch(() => {});
+  const cfg = await cfgPromise;
   const horizon = new Date(now.getTime() + 7 * DAY);
   const trialFloor = new Date(now.getTime() - (trialWinbackDays(cfg) + 7) * DAY);
   const trialProFilter = {
@@ -162,15 +167,29 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
     ],
   };
 
-  const [paidProSubs, paidClientSubs, expiredProSubs, expiredClientSubs, trialProSubs, trialClientUsers, paidMail] = await Promise.all([
-    Subscription.find(paidFilter).select(PRO_SUB_FIELDS).lean(),
-    ClientSubscription.find(paidFilter).select(CLIENT_SUB_FIELDS).lean(),
+  const [paidProSubs, paidClientSubs, expiredProSubs, expiredClientSubs, trialProSubs, trialClientUsers, paidMail, endedClientsPrefetch, endedClientSubsPrefetch] = await Promise.all([
+    paidProPromise,
+    paidClientPromise,
     Subscription.find(expiredPaidFilter).select(PRO_SUB_FIELDS).lean(),
     ClientSubscription.find(expiredPaidFilter).select(CLIENT_SUB_FIELDS).lean(),
     Subscription.find(trialProFilter).select(PRO_SUB_FIELDS).lean(),
     User.find(trialClientUserFilter).select('_id').lean(),
     history
-      ? EmailDelivery.find({ source: 'campaign_journey', idempotency_key: { $regex: /^renewal:/ } }).select('recipient idempotency_key').lean()
+      ? EmailDelivery.find({ source: 'campaign_journey', ...prefixRange('renewal:') }).select('recipient idempotency_key').lean()
+      : Promise.resolve([]),
+    history
+      ? User.find({
+        ...activeUserFilter(),
+        role: 'client',
+        client_trial_ends_at: { $lte: now },
+      }).select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at profile_image createdAt').lean()
+      : Promise.resolve([]),
+    history
+      ? Subscription.find({
+        ...NO_STRIPE_SUBSCRIPTION,
+        status: { $in: ['free_trial', 'trialing', 'expired'] },
+        trial_end: { $lte: now },
+      }).select(PRO_SUB_FIELDS).lean()
       : Promise.resolve([]),
   ]);
 
@@ -193,12 +212,25 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
   const userIds = [...userIdSet].filter((id) => mongoose.Types.ObjectId.isValid(id) && String(new mongoose.Types.ObjectId(id)) === id);
   if (!userIds.length) return [];
 
-  const [users, allProSubs, allClientSubs] = await Promise.all([
+  const endedClientPrefetchIds = endedClientsPrefetch.map((user) => user._id).filter(Boolean);
+  const endedSubPrefetchIds = endedClientSubsPrefetch.map((sub) => sub.user_id).filter(Boolean);
+  const [users, allProSubs, allClientSubs, extraSubsPrefetch, endedClientUsersPrefetch, endedClientPaidPrefetch] = await Promise.all([
     User.find({ _id: { $in: userIds }, ...activeUserFilter() })
       .select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at profile_image createdAt')
       .lean(),
     Subscription.find({ user_id: { $in: userIds } }).select(PRO_SUB_FIELDS).lean(),
     ClientSubscription.find({ user_id: { $in: userIds } }).select(CLIENT_SUB_FIELDS).lean(),
+    history && endedClientPrefetchIds.length
+      ? ClientSubscription.find({ user_id: { $in: endedClientPrefetchIds } }).select(CLIENT_SUB_FIELDS).lean()
+      : Promise.resolve([]),
+    history && endedSubPrefetchIds.length
+      ? User.find({ ...activeUserFilter(), _id: { $in: endedSubPrefetchIds }, role: 'client' })
+        .select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at profile_image createdAt')
+        .lean()
+      : Promise.resolve([]),
+    history && endedSubPrefetchIds.length
+      ? ClientSubscription.find({ user_id: { $in: endedSubPrefetchIds } }).select(CLIENT_SUB_FIELDS).lean()
+      : Promise.resolve([]),
   ]);
 
   const proByUser = new Map(allProSubs.map((s) => [String(s.user_id), s]));
@@ -239,14 +271,11 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
   }
   if (history) {
     const listed = new Set(entries.map((entry) => String(entry.user._id)));
-    const endedClients = await User.find({
-      ...activeUserFilter(),
-      role: 'client',
-      client_trial_ends_at: { $lte: now },
-    }).select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at profile_image createdAt').lean();
+    const endedClients = endedClientsPrefetch;
     const extraIds = endedClients.filter((user) => !listed.has(String(user._id)) && !isUserSuspendedOrBlocked(user)).map((user) => user._id);
+    const extraIdSet = new Set(extraIds.map((id) => String(id)));
     const extraSubs = extraIds.length
-      ? await ClientSubscription.find({ user_id: { $in: extraIds } }).select(CLIENT_SUB_FIELDS).lean()
+      ? extraSubsPrefetch.filter((sub) => extraIdSet.has(String(sub.user_id)))
       : [];
     const extraByUser = new Map(extraSubs.map((sub) => [String(sub.user_id), sub]));
     for (const user of endedClients) {
@@ -276,20 +305,16 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
       });
     }
     const listedAfterClients = new Set(entries.map((entry) => String(entry.user._id)));
-    const endedClientSubs = await Subscription.find({
-      ...NO_STRIPE_SUBSCRIPTION,
-      status: { $in: ['free_trial', 'trialing', 'expired'] },
-      trial_end: { $lte: now },
-    }).select(PRO_SUB_FIELDS).lean();
+    const endedClientSubs = endedClientSubsPrefetch;
     const endedClientIds = endedClientSubs.map((sub) => sub.user_id).filter((id) => id && !listedAfterClients.has(String(id)));
+    const endedClientIdSet = new Set(endedClientIds.map((id) => String(id)));
     const endedClientUsers = endedClientIds.length
-      ? await User.find({ ...activeUserFilter(), _id: { $in: endedClientIds }, role: 'client' })
-        .select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at profile_image createdAt')
-        .lean()
+      ? endedClientUsersPrefetch.filter((user) => endedClientIdSet.has(String(user._id)))
       : [];
     const endedClientSubBy = new Map(endedClientSubs.map((sub) => [String(sub.user_id), sub]));
+    const endedClientUserIds = new Set(endedClientUsers.map((user) => String(user._id)));
     const endedClientPaid = endedClientUsers.length
-      ? await ClientSubscription.find({ user_id: { $in: endedClientUsers.map((user) => user._id) } }).select(CLIENT_SUB_FIELDS).lean()
+      ? endedClientPaidPrefetch.filter((sub) => endedClientUserIds.has(String(sub.user_id)))
       : [];
     const endedClientPaidBy = new Map(endedClientPaid.map((sub) => [String(sub.user_id), sub]));
     for (const user of endedClientUsers) {
@@ -321,6 +346,103 @@ export async function loadEligibleRenewalEntries(now = new Date(), { history = f
     }
   }
   return entries;
+}
+
+export function renewalEntryFromLoaded(user, proSub, clientSub, paidMail = [], now = new Date()) {
+  if (!user?._id || !isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) return null;
+  const uid = String(user._id);
+  const paidMailUsers = new Set();
+  for (const delivery of paidMail) {
+    if (!isPaidRenewalMail(delivery.idempotency_key)) continue;
+    paidMailUsers.add(uid);
+  }
+  let entry = resolveRenewalMembership(user, proSub, clientSub, now, { includeAllPhases: true });
+  if ((!entry || TRIAL_KINDS.includes(entry.kind)) && paidMailUsers.has(uid) && (paidHistory(proSub) || paidHistory(clientSub) || hasPaidPlanRecord(proSub, clientSub))) {
+    const audience = user.role === 'client' && clientSub ? 'client' : (entry?.audience || (user.role === 'client' ? 'client' : 'professional'));
+    const sub = audience === 'client' ? clientSub : proSub;
+    const end = membershipEndAt(sub) || entry?.expires_at || null;
+    entry = {
+      audience,
+      status: String(sub?.status || 'expired'),
+      tier: audience === 'client' ? (canonicalClientTier(sub?.tier) || sub?.tier || '') : String(sub?.plan_key || sub?.last_purchase?.plan_key || ''),
+      billing_period: String(sub?.billing_period || ''),
+      cancel_at_period_end: Boolean(sub?.cancel_at_period_end),
+      expires_at: end,
+      subscription_id: String(sub?.stripe_subscription_id || sub?._id || ''),
+      paid: true,
+      kind: 'expired',
+      days_left: end ? daysLeftUntil(end, now) : null,
+    };
+  }
+  if (entry) {
+    return {
+      ...entry,
+      user,
+      sub: entry.audience === 'client' ? clientSub : proSub,
+      proSub,
+      clientSub,
+    };
+  }
+  if (user.role === 'client') {
+    if (paidHistory(clientSub) || ['active', 'trialing', 'past_due', 'unpaid', 'incomplete'].includes(String(clientSub?.status || ''))) return null;
+    const clientEnd = user.client_trial_ends_at ? new Date(user.client_trial_ends_at) : null;
+    if (clientEnd && !Number.isNaN(clientEnd.getTime()) && clientEnd.getTime() <= now.getTime()) {
+      return {
+        audience: 'client',
+        status: 'client_trial',
+        tier: 'trial',
+        billing_period: '',
+        cancel_at_period_end: false,
+        expires_at: clientEnd,
+        trial_started_at: user.client_trial_started_at || null,
+        subscription_id: '',
+        paid: false,
+        kind: 'trial_ended',
+        days_left: daysLeftUntil(clientEnd, now),
+        display_only: true,
+        user,
+        sub: clientSub,
+        proSub: null,
+        clientSub,
+      };
+    }
+    if (paidHistory(proSub) || paidHistory(clientSub) || ['active', 'trialing', 'past_due', 'unpaid', 'incomplete'].includes(String(clientSub?.status || ''))) return null;
+    const proEnd = proSub?.trial_end ? new Date(proSub.trial_end) : null;
+    if (proEnd && !Number.isNaN(proEnd.getTime()) && proEnd.getTime() <= now.getTime() && ['free_trial', 'trialing', 'expired'].includes(String(proSub?.status || '')) && !proSub?.stripe_subscription_id) {
+      return {
+        audience: 'client',
+        status: String(proSub.status || 'expired'),
+        tier: 'trial',
+        billing_period: '',
+        cancel_at_period_end: false,
+        expires_at: proEnd,
+        trial_started_at: proSub.trial_start || null,
+        subscription_id: '',
+        paid: false,
+        kind: 'trial_ended',
+        days_left: daysLeftUntil(proEnd, now),
+        display_only: true,
+        user,
+        sub: proSub,
+        proSub,
+        clientSub,
+      };
+    }
+  }
+  return null;
+}
+
+export async function loadRenewalEntryForUser(user, now = new Date()) {
+  if (!user?._id || !isSignedUpAccount(user) || isUserSuspendedOrBlocked(user)) return null;
+  const email = String(user.email || '').trim().toLowerCase();
+  const [proSub, clientSub, paidMail] = await Promise.all([
+    Subscription.findOne({ user_id: user._id }).select(PRO_SUB_FIELDS).lean(),
+    ClientSubscription.findOne({ user_id: user._id }).select(CLIENT_SUB_FIELDS).lean(),
+    email
+      ? EmailDelivery.find({ source: 'campaign_journey', recipient: email, ...prefixRange('renewal:') }).select('idempotency_key').lean()
+      : Promise.resolve([]),
+  ]);
+  return renewalEntryFromLoaded(user, proSub, clientSub, paidMail, now);
 }
 
 export function countKinds(entries, cfg = {}) {
@@ -360,14 +482,38 @@ function roleKeyOf(role) {
 async function sentCountsByEmail(emails) {
   if (!emails.length) return new Map();
   const deliveryAgg = await EmailDelivery.aggregate([
-    { $match: { source: 'campaign_journey', idempotency_key: { $regex: /^renewal:/ }, recipient: { $in: emails }, status: 'sent' } },
+    { $match: { source: 'campaign_journey', ...prefixRange('renewal:'), recipient: { $in: emails }, status: 'sent' } },
     { $group: { _id: '$recipient', count: { $sum: 1 }, last_at: { $max: '$updatedAt' } } },
   ]);
   return new Map(deliveryAgg.map((row) => [String(row._id || '').trim().toLowerCase(), { count: row.count || 0, last_at: row.last_at || null }]));
 }
 
+const RENEWAL_LIST_MS = 15 * 1000;
+const RENEWAL_DETAIL_MS = 20 * 1000;
+let renewalListCache = null;
+const renewalDetailCache = new Map();
+
+export function clearRenewalSnapshots() {
+  renewalListCache = null;
+  renewalDetailCache.clear();
+  clearCampaignStatsCache();
+}
+
+function renewalListState(now) {
+  if (renewalListCache && Date.now() - renewalListCache.at < RENEWAL_LIST_MS) return renewalListCache.value;
+  const value = buildRenewalListState(now);
+  const entry = { at: Infinity, value };
+  renewalListCache = entry;
+  value.then(() => {
+    entry.at = Date.now();
+  }, () => {
+    if (renewalListCache === entry) renewalListCache = null;
+  });
+  return value;
+}
+
 export async function renewalContactCounts(now = new Date()) {
-  const data = await renewalContacts({ filter: 'all', page: 1, limit: 1 }, now);
+  const data = await renewalContacts({ filter: 'all', page: 1, limit: 1, counts_only: true }, now);
   return data.counts;
 }
 
@@ -376,10 +522,34 @@ export async function renewalCurrentEmails(now = new Date()) {
   return data.emails || [];
 }
 
-export async function renewalContacts({ search = '', filter = 'all', phase = 'all', role = 'all', page = 1, limit = 25, emails_only = false } = {}, now = new Date()) {
+async function buildRenewalListState(now = new Date()) {
   const [cfg, entries] = await Promise.all([loadRenewalConfig(), loadEligibleRenewalEntries(now, { history: true })]);
   const userIds = entries.map((e) => e.user._id);
-  const states = userIds.length ? await CampaignRenewalState.find({ user_id: { $in: userIds } }).lean() : [];
+  const statesPromise = userIds.length ? CampaignRenewalState.find({ user_id: { $in: userIds } }).lean().exec() : Promise.resolve([]);
+  const entryEmails = entries.map((entry) => String(entry.user.email || '').trim().toLowerCase()).filter(Boolean);
+  const sentPromise = sentCountsByEmail(entryEmails);
+  const suppressionPromise = entryEmails.length
+    ? Promise.all([
+      EmailSuppression.find({ email: { $in: entryEmails } }).select('email').lean(),
+      EmailCampaignEnrollment.find({ email: { $in: entryEmails }, status: { $in: ['active', 'paused'] } }).select('email').lean(),
+    ])
+    : Promise.resolve([[], []]);
+  const winbackPromise = entries.length
+    ? EmailDelivery.find({
+      ...prefixRange('renewal:winback:'),
+      recipient: { $in: entryEmails },
+      status: { $in: ['queued', 'sending', 'sent'] },
+    }).select('idempotency_key').lean().exec()
+    : Promise.resolve([]);
+  const expiredPromise = entries.length
+    ? EmailDelivery.find({
+      ...prefixRange('renewal:expired:'),
+      recipient: { $in: entryEmails },
+      status: { $in: ['queued', 'sending', 'sent'] },
+    }).select('idempotency_key status').lean().exec()
+    : Promise.resolve([]);
+  for (const pending of [statesPromise, sentPromise, suppressionPromise, winbackPromise, expiredPromise]) Promise.resolve(pending).catch(() => {});
+  const states = await statesPromise;
 
   const stateByUser = new Map(states.map((s) => [String(s.user_id), s]));
   const entryByUser = new Map(entries.map((entry) => [String(entry.user._id), entry]));
@@ -437,28 +607,18 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
     };
   });
 
-  const sentByEmailAll = await sentCountsByEmail(rows.map((row) => row.email).filter(Boolean));
+  const sentByEmailAll = await sentPromise;
   for (const row of rows) {
     const sentInfo = sentByEmailAll.get(row.email) || { count: 0, last_at: null };
     row.sent_count = sentInfo.count;
     row.last_sent_at = sentInfo.last_at;
   }
 
-  const suppressedRenewal = rows.length
-    ? new Set((await EmailSuppression.find({ email: { $in: rows.map((row) => row.email).filter(Boolean) } }).select('email').lean()).map((row) => String(row.email || '').trim().toLowerCase()))
-    : new Set();
-  const winbackRows = rows.length
-    ? await EmailDelivery.find({
-      idempotency_key: { $regex: '^renewal:winback:' },
-      status: { $in: ['queued', 'sending', 'sent'] },
-    }).select('idempotency_key').lean()
-    : [];
-  const expiredRows = rows.length
-    ? await EmailDelivery.find({
-      idempotency_key: { $regex: '^renewal:expired:' },
-      status: { $in: ['queued', 'sending', 'sent'] },
-    }).select('idempotency_key status').lean()
-    : [];
+  const [suppressedDocs, openRoleDocs] = await suppressionPromise;
+  const suppressedRenewal = new Set(suppressedDocs.map((row) => String(row.email || '').trim().toLowerCase()));
+  const openRoleEmails = new Set(openRoleDocs.map((row) => String(row.email || '').trim().toLowerCase()));
+  const winbackRows = await winbackPromise;
+  const expiredRows = await expiredPromise;
   const winbackUsers = new Set();
   for (const delivery of winbackRows) {
     const userId = String(delivery.idempotency_key || '').split(':')[3] || '';
@@ -489,29 +649,53 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
     else if (entry?.winback_sent && row.kind === 'expired') row.nurture_stage = 'Win-back sent';
     else if (entry?.display_only) row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left }, state, cfg, now);
     else row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left, winback_sent: entry?.winback_sent, expired_sent: entry?.expired_sent }, state, cfg, now);
-    if (row.hold || suppressedRenewal.has(row.email) || entry?.winback_sent || entry?.display_only) {
+    if (row.hold || suppressedRenewal.has(row.email) || entry?.winback_sent) {
       row.next_action = null;
       row.next_action_label = '';
     }
     if (!isCurrentPhaseMember(row, cfg)) {
       row.phase = 0;
       row.phase_key = '';
-      row.phase_label = row.nurture_stage === 'Trial ended before tracking' ? 'Trial ended before tracking' : 'Not in a send phase';
+      row.phase_label = row.kind === 'trial_ended' ? 'Trial ended before tracking' : 'Not in a send phase';
+      if (row.kind === 'trial_ended') row.nurture_stage = 'Trial ended before tracking, no win-back';
+    } else if (row.display_only && row.kind === 'trial_ended') {
+      const pm = phaseMetaFor(2);
+      row.phase = pm.phase;
+      row.phase_key = pm.key;
+      row.phase_label = pm.label;
     }
+    if (openRoleEmails.has(row.email)) row.in_role_campaign = true;
   }
   const counts = countKinds(rows, cfg);
-  const qualified = (row) => ['phase1', 'phase2', 'phase3'].includes(row.phase_key) && row.kind !== 'trial_active' && !row.display_only && isCurrentPhaseMember(row, cfg);
-  const qualifiedRows = rows.filter(qualified);
+  // A role campaign no longer hides someone from renewal. The row says which campaign they are in.
+  const listed = (row) => row.kind !== 'trial_active' && (
+    row.display_only
+    || (['phase1', 'phase2', 'phase3'].includes(row.phase_key) && isCurrentPhaseMember(row, cfg))
+  );
+  const listedRows = rows.filter(listed);
   const historyCount = counts.history;
-  Object.assign(counts, countKinds(qualifiedRows, cfg), { history: historyCount });
+  const phaseRows = listedRows.filter((row) => row.kind !== 'trial_active' && isCurrentPhaseMember(row, cfg));
+  Object.assign(counts, countKinds(listedRows, cfg), { history: historyCount });
+  const phaseCounts = countKinds(phaseRows, cfg);
+  counts.phase1 = phaseCounts.phase1;
+  counts.phase2 = phaseCounts.phase2;
+  counts.phase3 = phaseCounts.phase3;
+  counts.all = listedRows.length;
+  counts.in_role_campaign = listedRows.filter((row) => openRoleEmails.has(row.email)).length;
+  return { cfg, rows, listedRows, counts, entryByUser, stateByUser };
+}
+
+export async function renewalContacts({ search = '', filter = 'all', phase = 'all', role = 'all', page = 1, limit = 25, emails_only = false, counts_only = false } = {}, now = new Date()) {
+  const { cfg, rows: builtRows, listedRows, counts, entryByUser, stateByUser } = await renewalListState(now);
+  let rows = builtRows;
   if (filter === 'history') {
     rows = rows.filter((r) => r.sent_count > 0);
   } else {
-    rows = rows.filter(qualified);
+    rows = [...listedRows];
     if (filter && filter !== 'all') {
-    rows = filter === 'canceled' || filter === 'expired'
-      ? rows.filter((r) => r.kind === 'expired')
-      : rows.filter((r) => r.kind === filter);
+      rows = filter === 'canceled' || filter === 'expired'
+        ? rows.filter((r) => r.kind === 'expired')
+        : rows.filter((r) => r.kind === filter);
     }
   }
   const phaseFilter = String(phase || 'all').trim().toLowerCase();
@@ -534,6 +718,13 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
   });
 
   const total = rows.length;
+  if (counts_only) {
+    return {
+      campaign_key: RENEWAL_CAMPAIGN_KEY,
+      counts,
+      total,
+    };
+  }
   if (emails_only) {
     return {
       campaign_key: RENEWAL_CAMPAIGN_KEY,
@@ -545,7 +736,7 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
   const size = Math.max(1, Math.min(100, parseInt(limit, 10) || 25));
   const totalPages = Math.max(1, Math.ceil(total / size));
   const current = Math.min(totalPages, Math.max(1, parseInt(page, 10) || 1));
-  const pageRows = rows.slice((current - 1) * size, current * size);
+  const pageRows = rows.slice((current - 1) * size, current * size).map((row) => ({ ...row }));
   const pageIds = pageRows.map((row) => entryByUser.get(row.user_id)?.user?._id).filter(Boolean);
   const payments = pageIds.length
     ? await SubscriptionPayment.aggregate([
@@ -597,6 +788,18 @@ export async function renewalContacts({ search = '', filter = 'all', phase = 'al
 }
 
 export async function renewalContactDetail(userId, now = new Date()) {
+  const key = String(userId || '');
+  const held = renewalDetailCache.get(key);
+  if (held && Date.now() - held.at < RENEWAL_DETAIL_MS) return held.value;
+  const value = loadRenewalContactDetail(userId, now);
+  renewalDetailCache.set(key, { at: Date.now(), value });
+  value.catch(() => {
+    renewalDetailCache.delete(key);
+  });
+  return value;
+}
+
+async function loadRenewalContactDetail(userId, now = new Date()) {
   if (!userId || !mongoose.Types.ObjectId.isValid(String(userId))) return null;
   const user = await User.findById(userId)
     .select('email first_name last_name phone role is_active suspended_at suspended_reason client_trial_started_at client_trial_ends_at last_login_at profile_image cover_image cover_image_position cover_image_zoom createdAt updatedAt')
@@ -605,21 +808,22 @@ export async function renewalContactDetail(userId, now = new Date()) {
 
   const email = String(user.email || '').trim().toLowerCase();
   const idText = String(user._id);
-  const idRegex = new RegExp('^renewal:[^:]+:[^:]+:' + idText.replace(/[.*+?^$()|[\]\\]/g, '\\$&') + ':');
 
+  const deliveriesPromise = email
+    ? EmailDelivery.find({
+      source: 'campaign_journey',
+      recipient: email,
+      ...prefixRange('renewal:'),
+    }).sort({ createdAt: -1 }).limit(50).lean().exec()
+    : Promise.resolve([]);
+  const legacyPromise = deliveriesPromise.then((rows) => legacyUpgradeSteps(rows));
   const [cfg, proSub, clientSub, state, payments, deliveries, events, pref, suppression, professionalProfile, identities, sendStatuses] = await Promise.all([
     loadRenewalConfig(),
-    Subscription.findOne({ user_id: user._id }).lean(),
-    ClientSubscription.findOne({ user_id: user._id }).lean(),
+    Subscription.findOne({ user_id: user._id }).select(PRO_SUB_FIELDS).lean(),
+    ClientSubscription.findOne({ user_id: user._id }).select(CLIENT_SUB_FIELDS).lean(),
     CampaignRenewalState.findOne({ user_id: user._id }).lean(),
     SubscriptionPayment.find({ user_id: user._id }).sort({ paid_at: -1, createdAt: -1 }).limit(15).lean(),
-    EmailDelivery.find({
-      source: 'campaign_journey',
-      $or: [
-        { idempotency_key: idRegex },
-        ...(email ? [{ recipient: email, idempotency_key: { $regex: /^renewal:/ } }] : []),
-      ],
-    }).sort({ createdAt: -1 }).limit(50).lean(),
+    deliveriesPromise,
     email
       ? CampaignEvent.find({ campaign_id: RENEWAL_CAMPAIGN_KEY, email }).sort({ occurred_at: -1, createdAt: -1 }).limit(80).lean()
       : Promise.resolve([]),
@@ -631,7 +835,7 @@ export async function renewalContactDetail(userId, now = new Date()) {
   ]);
 
   const suspended = isUserSuspendedOrBlocked(user);
-  const listed = suspended ? null : (await loadEligibleRenewalEntries(now, { history: true })).find((item) => String(item.user._id) === idText) || null;
+  const listed = suspended ? null : renewalEntryFromLoaded(user, proSub, clientSub, deliveries, now);
   const entry = listed;
   const audience = entry?.audience || (user.role === 'client' ? 'client' : 'professional');
   const activeSub = audience === 'client' ? clientSub : proSub;
@@ -647,9 +851,11 @@ export async function renewalContactDetail(userId, now = new Date()) {
   let phaseMeta = autoPhase;
   if (entry && !isCurrentPhaseMember({ ...entry, last_step: state?.last_step || '', display_only: Boolean(entry.display_only) }, cfg)) {
     phaseMeta = { phase: 0, key: '', label: entry.kind === 'trial_ended' ? 'Trial ended before tracking' : 'Not in a send phase' };
+  } else if (entry?.display_only && entry.kind === 'trial_ended') {
+    phaseMeta = phaseMetaFor(2);
   }
 
-  const legacySteps = await legacyUpgradeSteps(deliveries);
+  const legacySteps = await legacyPromise;
   const sentEmails = deliveries.map((d) => {
     const parsed = parseRenewalDeliveryKey(d.idempotency_key);
     const stepId = legacySteps.get(String(d.idempotency_key)) || parsed?.step_id || '';

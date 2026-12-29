@@ -5,6 +5,7 @@ import EmailDelivery from '../../../models/EmailDelivery.js';
 import User from '../../../models/User.js';
 import { hasPaidPlan } from '../campaignEligibility.js';
 import { LIFECYCLE_GROUP_KEYS, LIFECYCLE_GROUP_NAMES, lifecycleStepsFor } from '../lifecycleTemplates.js';
+import { lifecycleDeliveryKeyFilter } from '../deliveryKeyRange.js';
 
 export const LIFECYCLE_ADMIN_KEYS = LIFECYCLE_GROUP_KEYS;
 export const LIFECYCLE_ADMIN_NAMES = LIFECYCLE_GROUP_NAMES;
@@ -21,8 +22,7 @@ const DELIVERY_PATTERNS = {
 };
 
 export function lifecycleDeliveryFilter(key) {
-  const pattern = DELIVERY_PATTERNS[String(key || '')];
-  return pattern ? { idempotency_key: { $regex: pattern } } : { _id: { $exists: false } };
+  return lifecycleDeliveryKeyFilter(key);
 }
 
 export function lifecycleGroupForDelivery(idempotencyKey) {
@@ -78,7 +78,11 @@ export function lifecycleStepFromKey(key, idempotencyKey, eventStep = '') {
 export function lifecycleStepLabel(key, stepId) {
   const step = lifecycleStepsFor(key).find((s) => s.id === stepId);
   if (step) return step.timing || step.id;
-  if (String(stepId || '').startsWith('weekly_')) return 'Weekly ' + String(stepId).slice(7);
+  if (String(stepId || '').startsWith('weekly_')) {
+    const day = String(stepId).slice(7);
+    const name = day ? day.charAt(0).toUpperCase() + day.slice(1) : 'Weekly';
+    return `${name} (earlier sends, week not recorded)`;
+  }
   return String(stepId || '').replaceAll('_', ' ') || 'Email';
 }
 

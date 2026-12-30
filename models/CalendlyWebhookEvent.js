@@ -20,6 +20,8 @@ const calendlyWebhookEventSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 // Keep a 30-day trail; duplicates within that window are still recognised.
+calendlyWebhookEventSchema.index({ status: 1, next_attempt_at: 1 });
+calendlyWebhookEventSchema.index({ status: 1, locked_at: 1 });
 calendlyWebhookEventSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 
 export default mongoose.models.CalendlyWebhookEvent

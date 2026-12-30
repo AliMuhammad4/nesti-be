@@ -69,7 +69,7 @@ async function assertUserCanPurchasePlan(user, subscription) {
   return professionalCheckoutBlocked(user, blocking[0]);
 }
 
-export async function createCheckoutSessionForUser(user, planKey, billingPeriod) {
+export async function createCheckoutSessionForUser(user, planKey, billingPeriod, touch = null) {
   const plan = getPlan(planKey);
   if (!plan) {
     return { ok: false, code: 400, message: 'Invalid subscription plan.' };
@@ -101,6 +101,7 @@ export async function createCheckoutSessionForUser(user, planKey, billingPeriod)
       planKey: plan.plan_key,
       billingPeriod: charge.billingPeriod,
       audience: 'professional',
+      touch,
     }).catch(() => {});
     return { ok: true, session };
   };

@@ -46,7 +46,7 @@ export const trackProfileView = async (req, res, next) => {
     const { slug } = req.params;
     const visitorData = {
       visitor_id: req.body.visitor_id || req.ip,
-      visitor_user_id: req.user?.user_id || null,
+      visitor_user_id: req.user?._id || req.user?.user_id || null,
       event_type: req.body.event_type || 'profile_view',
       event_data: req.body.event_data || {},
       session_id: req.body.session_id,

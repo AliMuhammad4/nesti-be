@@ -67,6 +67,10 @@ const subscriptionSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    last_period_end: {
+      type: Date,
+      default: null,
+    },
     cancel_at_period_end: {
       type: Boolean,
       default: false,
@@ -138,5 +142,6 @@ subscriptionSchema.index(
 
 subscriptionSchema.index({ status: 1, updatedAt: -1 });
 subscriptionSchema.index({ status: 1, createdAt: -1 });
+subscriptionSchema.index({ status: 1, trial_end: 1 });
 
 export default mongoose.model('Subscription', subscriptionSchema);

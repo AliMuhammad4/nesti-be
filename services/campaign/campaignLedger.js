@@ -3,6 +3,7 @@ import CampaignEvent from '../../models/CampaignEvent.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import NewsletterSubscriber from '../../models/NewsletterSubscriber.js';
 import LeadProfile from '../../models/LeadProfile.js';
+import { stopJourneys } from './campaignJourney.js';
 
 export async function isSuppressed(email) {
   const address = String(email || '').trim().toLowerCase();
@@ -53,20 +54,60 @@ export async function optOutMarketingEmail(email, source = 'campaign') {
   if (!address) return false;
   await suppressEmail(address, 'unsubscribe', source);
   await EnterpriseInquiry.updateMany({ email: address }, { $set: { email_opted_out: true } });
-  const { stopJourneys } = await import('./campaignJourney.js');
-  await stopJourneys(address, { paid: true });
+  await stopJourneys(address, { reason: 'opted_out' });
   return true;
 }
 
+export async function journeyCampaignOrigin(delivery) {
+  if (delivery?.source !== 'campaign_journey') return null;
+  const key = String(delivery.idempotency_key || '');
+  if (!key || key.startsWith('renewal:')) return null;
+  const fields = 'campaign_id step_id variant cycle';
+  const email = String(delivery.recipient || '').trim().toLowerCase();
+  let queued = await CampaignEvent.findOne({ kind: 'queued', detail: key }).sort({ createdAt: -1 }).select(fields).lean();
+  if (!queued && email && (key.startsWith('inactive:') || key.startsWith('inactive-return:'))) {
+    queued = await CampaignEvent.findOne({
+      kind: 'queued',
+      email,
+      campaign_id: 'inactive',
+      step_id: key.startsWith('inactive-return:') ? 'inactive_return' : 'inactive',
+    }).sort({ createdAt: -1 }).select(fields).lean();
+  }
+  if (!queued?.campaign_id) return null;
+  let cycle = Number(queued.cycle) || 0;
+  if (!cycle) {
+    const parts = key.split(':');
+    const stamp = [...parts].reverse().find((part) => /^\d{10,}$/.test(part));
+    const day = parts.find((part) => /^\d{4}-\d{2}(-\d{2})?$/.test(part));
+    if (stamp) cycle = Number(stamp);
+    else if (day) cycle = Number(day.replace(/-/g, ''));
+  }
+  return {
+    campaign_id: queued.campaign_id,
+    step_id: queued.step_id || '',
+    variant: queued.variant || 'a',
+    cycle,
+    email,
+  };
+}
+
 export async function recordCampaignEvent(fields) {
-  return CampaignEvent.create({
-    campaign_id: fields.campaign_id || '',
-    step_id: fields.step_id || '',
-    variant: fields.variant || 'a',
-    email: String(fields.email || '').toLowerCase(),
-    kind: fields.kind,
-    message_id: String(fields.message_id || ''),
-    occurred_at: fields.occurred_at || null,
-    detail: String(fields.detail || '').slice(0, 500),
-  });
+
+  try {
+    return await CampaignEvent.create({
+      campaign_id: fields.campaign_id || '',
+      step_id: fields.step_id || '',
+      variant: fields.variant || 'a',
+      cycle: Number(fields.cycle) || 0,
+      email: String(fields.email || '').toLowerCase(),
+      kind: fields.kind,
+      message_id: String(fields.message_id || ''),
+      occurred_at: fields.occurred_at || null,
+      detail: String(fields.detail || '').slice(0, 500),
+      link: String(fields.link || ''),
+    });
+  } catch (error) {
+    if (error?.code === 11000) return null;
+    throw error;
+  }
 }

@@ -797,13 +797,13 @@ export async function sendAdminLeadEmailService(id, body) {
     return fail(409, 'This email was just sent. Confirm to send it again.');
   }
   const entry = {
-    to_email: to,
-    subject,
-    body: message,
+      to_email: to,
+      subject,
+      body: message,
     plan_cards: salesPlanCards(row.interest_role),
-    type: 'manual',
+      type: 'manual',
     status: 'queued',
-    idempotency_key: crypto.randomUUID(),
+      idempotency_key: crypto.randomUUID(),
     queued_at: new Date(),
     sent_at: null,
   };

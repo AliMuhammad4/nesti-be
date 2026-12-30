@@ -214,9 +214,49 @@ export async function syncLandingChatsOntoDesk(force = false) {
     .limit(40)
     .select('compatibility_factors')
     .lean();
+  const pending = [];
+  const emails = [];
+  const phones = [];
   for (const lead of leads) {
-    await placeLandingChatOnSubscriptionDesk({ leadMatch: lead });
+    const factors = lead?.compatibility_factors || {};
+    const contact = factors.contact || {};
+    const email = text(contact.email).toLowerCase();
+    const phone = text(contact.phone);
+    const name = text(contact.name);
+    if (!email && !phone) continue;
+    pending.push({ lead, email, phone, name, factors });
+    if (email) emails.push(email);
+    if (phone) phones.push(phone);
   }
+  const existing = pending.length
+    ? await EnterpriseInquiry.find({
+      source: 'landing_chat',
+      $or: [
+        ...(emails.length ? [{ email: { $in: emails } }] : []),
+        ...(phones.length ? [{ phone: { $in: phones } }] : []),
+      ],
+    }).select('email phone').lean()
+    : [];
+  const existingEmails = new Set(existing.map((row) => text(row.email).toLowerCase()).filter(Boolean));
+  const existingPhones = new Set(existing.map((row) => text(row.phone)).filter(Boolean));
+  const created = [];
+  for (const row of pending) {
+    if ((row.email && existingEmails.has(row.email)) || (!row.email && row.phone && existingPhones.has(row.phone))) continue;
+    created.push({
+      email: row.email,
+      phone: row.phone,
+      full_name: row.name,
+      company_name: row.name || 'Homepage chat',
+      interest_role: text(row.factors.audience_role) || 'client',
+      source: 'landing_chat',
+      message: text(row.factors.message_snippet),
+      status: 'pending',
+      pipeline_stage: 'new',
+    });
+    if (row.email) existingEmails.add(row.email);
+    if (row.phone) existingPhones.add(row.phone);
+  }
+  if (created.length) await EnterpriseInquiry.insertMany(created, { ordered: false }).catch(() => null);
 }
 
 export function queueLandingThanksEmail(inquiry) {

@@ -395,33 +395,146 @@ router.post('/voice/suggestions/:id/decision', adminDecideVoiceSuggestion);
 
 import {
   adminCampaignOverview,
+  adminCampaignList,
+  adminCampaignDetail,
   adminCampaignPreview,
   adminCampaignPause,
+  adminCampaignEnd,
+  adminCampaignRestart,
+  adminCampaignRestartPreview,
+  adminCampaignContactAction,
+  adminRemoveInvalidContacts,
+  adminCampaignAddContact,
   adminCampaignAnalytics,
   adminCampaignContacts,
+  adminGlobalContacts,
+  adminCampaignEnrollNew,
+  adminCampaignContactTimeline,
+  adminCampaignContactToSalesLead,
   adminGetPromotion,
   adminSavePromotion,
   adminImportProspects,
+  adminCampaignFromContacts,
   adminCampaignLaunch,
+  adminCampaignDeleteDraft,
   adminCampaignAudiences,
   adminCampaignTemplate,
   adminSaveCampaignTemplate,
   adminPublishCampaignTemplate,
+  adminSendCampaignTestEmail,
+  adminGetWeeklySchedule,
+  adminSaveWeeklySchedule,
+  adminGetCampaignSchedule,
+  adminSaveCampaignSchedule,
+  adminDuplicateCampaign,
+  adminGetRenewalOverview,
+  adminGetRenewalSummary,
+  adminSaveRenewalSettings,
+  adminGetRenewalTemplates,
+  adminPreviewRenewalTemplate,
+  adminGetRenewalAnalytics,
+  adminGetRenewalContacts,
+  adminGetRenewalContactDetail,
+  adminGetRenewalSentEmails,
+  adminPauseRenewal,
+  adminResumeRenewal,
+  adminStopRenewal,
+  adminStartRenewal,
+  adminRenewalStopPreview,
+  adminRenewalContactAction,
+  adminListAbTests,
+  adminUpsertAbTest,
+  adminUpdateAbTest,
+  adminDeleteAbTest,
+  adminGetFrequencyRules,
+  adminSaveFrequencyRules,
+  adminLifecycleSummaries,
+  adminLifecycleSummary,
+  adminLifecycleOverview,
+  adminLifecycleSaveSettings,
+  adminLifecycleContacts,
+  adminLifecycleContactDetail,
+  adminLifecycleContactAction,
+  adminLifecycleSentEmails,
+  adminLifecycleAnalytics,
+  adminLifecyclePause,
+  adminLifecycleResume,
+  adminLifecycleStopPreview,
+  adminLifecycleStop,
+  adminLifecycleStart,
 } from '../controllers/adminCampaignController.js';
+import { clearStudioReadsOnWrite, studioRead } from '../controllers/adminCampaign/studioReads.js';
 
-router.get('/campaigns/overview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignOverview);
+router.use('/campaigns', clearStudioReadsOnWrite);
+
+router.get('/campaigns/overview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignOverview));
+router.get('/campaigns/list', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignList));
+router.get('/campaigns/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminGlobalContacts));
+router.get('/campaigns/lifecycle', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminLifecycleSummaries));
+router.get('/campaigns/lifecycle/:key/summary', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminLifecycleSummary));
+router.get('/campaigns/lifecycle/:key', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminLifecycleOverview));
+router.put('/campaigns/lifecycle/:key/settings', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminLifecycleSaveSettings);
+router.get('/campaigns/lifecycle/:key/analytics', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminLifecycleAnalytics));
+router.get('/campaigns/lifecycle/:key/sent', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminLifecycleSentEmails));
+router.get('/campaigns/lifecycle/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminLifecycleContacts));
+router.get('/campaigns/lifecycle/:key/contacts/:contactId', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminLifecycleContactDetail);
+router.post('/campaigns/lifecycle/:key/contacts/:contactId/action', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminLifecycleContactAction);
+router.get('/campaigns/lifecycle/:key/stop-preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminLifecycleStopPreview);
+router.post('/campaigns/lifecycle/:key/pause', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminLifecyclePause);
+router.post('/campaigns/lifecycle/:key/resume', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminLifecycleResume);
+router.post('/campaigns/lifecycle/:key/stop', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminLifecycleStop);
+router.post('/campaigns/lifecycle/:key/start', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminLifecycleStart);
+router.get('/campaigns/renewal/summary', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminGetRenewalSummary));
+router.get('/campaigns/renewal', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminGetRenewalOverview));
+router.put('/campaigns/renewal/settings', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSaveRenewalSettings);
+router.get('/campaigns/renewal/templates', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGetRenewalTemplates);
+router.post('/campaigns/renewal/templates/:stepId/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminPreviewRenewalTemplate);
+router.get('/campaigns/renewal/analytics', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminGetRenewalAnalytics));
+router.get('/campaigns/renewal/sent', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminGetRenewalSentEmails));
+router.get('/campaigns/renewal/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminGetRenewalContacts));
+router.get('/campaigns/renewal/contacts/:userId', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGetRenewalContactDetail);
+router.post('/campaigns/renewal/contacts/:userId/action', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminRenewalContactAction);
+router.get('/campaigns/renewal/stop-preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminRenewalStopPreview);
+router.post('/campaigns/renewal/pause', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminPauseRenewal);
+router.post('/campaigns/renewal/resume', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminResumeRenewal);
+router.post('/campaigns/renewal/stop', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminStopRenewal);
+router.post('/campaigns/renewal/start', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminStartRenewal);
 router.get('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
 router.post('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
 router.get('/campaigns/:key/template', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignTemplate);
 router.put('/campaigns/:key/template', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSaveCampaignTemplate);
 router.post('/campaigns/:key/template/publish', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminPublishCampaignTemplate);
+router.post('/campaigns/:key/template/test', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSendCampaignTestEmail);
 router.post('/campaigns/:key/pause', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignPause);
 router.post('/campaigns/:key/launch', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignLaunch);
-router.get('/campaigns/:key/analytics', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignAnalytics);
-router.get('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContacts);
+router.post('/campaigns/:key/end', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignEnd);
+router.get('/campaigns/:key/restart-preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignRestartPreview);
+router.post('/campaigns/:key/restart', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignRestart);
+router.get('/campaigns/:key/analytics', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignAnalytics));
+router.get('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignContacts));
+router.get('/campaigns/:key/contacts/timeline', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContactTimeline);
+router.post('/campaigns/:key/contacts/sales-lead', requirePermission(P.LEADS_WRITE), adminCampaignContactToSalesLead);
+router.post('/campaigns/contacts/remove', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminRemoveInvalidContacts);
+router.post('/campaigns/:key/contacts/action', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignContactAction);
+router.post('/campaigns/:key/contacts/enroll-new', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignEnrollNew);
+router.post('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignAddContact);
 router.get('/campaigns/promotion', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGetPromotion);
 router.put('/campaigns/promotion', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSavePromotion);
-router.get('/campaigns/audiences', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignAudiences);
+router.get('/campaigns/audiences', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignAudiences));
+router.get('/campaigns/weekly-schedule', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGetWeeklySchedule);
+router.put('/campaigns/weekly-schedule', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSaveWeeklySchedule);
+router.get('/campaigns/:key/schedule', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGetCampaignSchedule);
+router.put('/campaigns/:key/schedule', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSaveCampaignSchedule);
+router.post('/campaigns/:key/duplicate', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminDuplicateCampaign);
+router.get('/campaigns/ab-tests', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminListAbTests);
+router.post('/campaigns/ab-tests', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminUpsertAbTest);
+router.put('/campaigns/ab-tests/:id', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminUpdateAbTest);
+router.delete('/campaigns/ab-tests/:id', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminDeleteAbTest);
+router.get('/campaigns/frequency-rules', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminGetFrequencyRules);
+router.put('/campaigns/frequency-rules', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminSaveFrequencyRules);
 router.post('/campaigns/prospects/import', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminImportProspects);
+router.post('/campaigns/from-contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignFromContacts);
+router.get('/campaigns/:key', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignDetail);
+router.delete('/campaigns/:key', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignDeleteDraft);
 
 export default router;

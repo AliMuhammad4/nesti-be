@@ -1,12 +1,14 @@
 import crypto from 'crypto';
 import express from 'express';
-import { suppressEmail, recordCampaignEvent } from '../services/campaign/campaignLedger.js';
+import { suppressEmail, journeyCampaignOrigin, recordCampaignEvent } from '../services/campaign/campaignLedger.js';
 import { parseDeliveryKey } from '../services/campaign/campaignStats.js';
 import CampaignEvent from '../models/CampaignEvent.js';
 import EmailDelivery from '../models/EmailDelivery.js';
 import logger from '../utils/logger.js';
 
 const router = express.Router();
+
+const TOLERANCE_SECONDS = 5 * 60;
 
 const TRACKED = {
   'email.delivered': 'delivered',
@@ -22,23 +24,43 @@ function verifySignature(raw, req) {
   const timestamp = req.get('svix-timestamp');
   const signature = req.get('svix-signature') || '';
   if (!id || !timestamp || !signature) return false;
+  const sentAt = Number(timestamp);
+  if (!Number.isFinite(sentAt) || Math.abs(Date.now() / 1000 - sentAt) > TOLERANCE_SECONDS) return false;
   const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
-  const expected = crypto.createHmac('sha256', key).update(`${id}.${timestamp}.${raw}`).digest('base64');
-  return signature.split(' ').some((part) => part.split(',')[1] === expected);
+  const expected = Buffer.from(crypto.createHmac('sha256', key).update(`${id}.${timestamp}.${raw}`).digest('base64'));
+  return signature.split(' ').some((part) => {
+    const given = Buffer.from(String(part.split(',')[1] || ''));
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  });
+}
+
+function addressOf(item) {
+  if (!item) return '';
+  if (typeof item === 'object') return String(item.email || item.address || '').trim().toLowerCase();
+  return String(item || '').trim().toLowerCase();
 }
 
 async function campaignSource(messageId) {
-  if (!messageId) return null;
-  const delivery = await EmailDelivery.findOne({ provider_message_id: messageId }).select('idempotency_key source').lean();
-  if (delivery?.source === 'campaign') return parseDeliveryKey(delivery.idempotency_key);
-  if (delivery) return null;
-  const sent = await CampaignEvent.findOne({ message_id: messageId, kind: 'sent' }).select('campaign_id step_id variant email').lean();
-  return sent ? { campaign_id: sent.campaign_id, step_id: sent.step_id, variant: sent.variant, email: sent.email } : null;
+  if (!messageId) return { origin: null, recipient: '' };
+  const delivery = await EmailDelivery.findOne({ provider_message_id: messageId }).select('idempotency_key source recipient').lean();
+  const recipient = String(delivery?.recipient || '').trim().toLowerCase();
+  if (delivery?.source === 'campaign') return { origin: parseDeliveryKey(delivery.idempotency_key), recipient };
+  if (delivery?.source === 'campaign_journey' && String(delivery.idempotency_key || '').startsWith('renewal:')) {
+    const { parseRenewalDeliveryKey } = await import('../services/campaign/renewalCampaign.js');
+    return { origin: parseRenewalDeliveryKey(delivery.idempotency_key), recipient };
+  }
+  if (delivery?.source === 'campaign_journey') return { origin: await journeyCampaignOrigin(delivery).catch(() => null), recipient };
+  if (delivery) return { origin: null, recipient };
+  const sent = await CampaignEvent.findOne({ message_id: messageId, kind: 'sent' }).select('campaign_id step_id variant email cycle').lean();
+  return sent
+    ? { origin: { campaign_id: sent.campaign_id, step_id: sent.step_id, variant: sent.variant, email: sent.email, cycle: sent.cycle || 0 }, recipient: String(sent.email || '').trim().toLowerCase() }
+    : { origin: null, recipient: '' };
 }
 
 router.post('/', async (req, res) => {
   const raw = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
   if (!verifySignature(raw, req)) {
+    logger.warn('Resend webhook signature rejected');
     return res.status(401).json({ success: false, message: 'Invalid Resend signature' });
   }
   let body = {};
@@ -56,18 +78,17 @@ router.post('/', async (req, res) => {
   const addresses = []
     .concat(data.to || [])
     .concat(data.email || [])
-    .map((item) => String(item || '').trim().toLowerCase())
+    .map(addressOf)
     .filter(Boolean);
-  const source = await campaignSource(messageId);
+  const resolved = await campaignSource(messageId);
+  const source = resolved.origin;
+  if (!addresses.length && resolved.recipient) addresses.push(resolved.recipient);
+  if (!addresses.length && source?.email) addresses.push(String(source.email).trim().toLowerCase());
   const negative = kind === 'bounced' || kind === 'complained';
   let recorded = 0;
   for (const email of addresses) {
     if (negative) await suppressEmail(email, kind === 'complained' ? 'complaint' : 'bounce', 'resend');
-    let origin = source;
-    if (!origin && negative) {
-      const last = await CampaignEvent.findOne({ email, kind: 'queued', campaign_id: { $ne: '' } }).sort({ createdAt: -1 }).select('campaign_id step_id variant').lean();
-      origin = last || { campaign_id: '', step_id: '', variant: 'a' };
-    }
+    const origin = source || (negative ? { campaign_id: '', step_id: '', variant: 'a' } : null);
     if (!origin) continue;
     if (messageId && await CampaignEvent.exists({ message_id: messageId, kind, email })) continue;
     await recordCampaignEvent({
@@ -76,6 +97,7 @@ router.post('/', async (req, res) => {
       campaign_id: origin.campaign_id || '',
       step_id: origin.step_id || '',
       variant: origin.variant || 'a',
+      cycle: origin.cycle || 0,
       message_id: messageId,
       occurred_at: Number.isNaN(occurredAt.getTime()) ? new Date() : occurredAt,
     });

@@ -13,9 +13,15 @@ const subscriptionPaymentSchema = new mongoose.Schema({
   variant: { type: String, default: '' },
   paid_at: { type: Date, default: null },
   billing_reason: { type: String, default: '' },
+  stripe_customer_id: { type: String, default: '' },
+  stripe_subscription_id: { type: String, default: '' },
+  link: { type: String, default: '' },
+  revenue_kind: { type: String, default: '' },
+  attribution_checked_at: { type: Date, default: null },
 }, { timestamps: true });
 
 subscriptionPaymentSchema.index({ stripe_invoice_id: 1 }, { unique: true });
 subscriptionPaymentSchema.index({ campaign_id: 1, paid_at: -1 });
+subscriptionPaymentSchema.index({ stripe_customer_id: 1 });
 
 export default mongoose.model('SubscriptionPayment', subscriptionPaymentSchema);

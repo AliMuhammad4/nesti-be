@@ -9,6 +9,7 @@ const checkoutIntentSchema = new mongoose.Schema({
   campaign_id: { type: String, default: '' },
   step_id: { type: String, default: '' },
   variant: { type: String, default: '' },
+  link: { type: String, default: '' },
   recovery_sent: { type: [String], default: [] },
 }, { timestamps: true });
 

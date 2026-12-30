@@ -27,6 +27,7 @@ const emailDeliverySchema = new mongoose.Schema({
 
 emailDeliverySchema.index({ idempotency_key: 1 }, { unique: true });
 emailDeliverySchema.index({ source: 1, status: 1, updatedAt: -1 });
+emailDeliverySchema.index({ source: 1, createdAt: -1 });
 emailDeliverySchema.index({ status: 1, next_attempt_at: 1 });
 emailDeliverySchema.index({ status: 1, lease_until: 1 });
 emailDeliverySchema.index({ status: 1, createdAt: 1 });

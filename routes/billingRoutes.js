@@ -70,7 +70,8 @@ const listPlans = async (req, res) => {
 const createCheckoutSession = async (req, res) => {
   try {
     if (!(await requireCredentialApproved(req, res))) return;
-    const result = await createCheckoutSessionForUser(req.user, req.body.plan_key, req.body.billing_period);
+    const { touchFromToken } = await import('../services/campaign/campaignJourney.js');
+    const result = await createCheckoutSessionForUser(req.user, req.body.plan_key, req.body.billing_period, touchFromToken(req.body.campaign_token));
     if (!result.ok) {
       return res.status(result.code || 400).json({ success: false, message: result.message });
     }

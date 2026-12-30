@@ -162,6 +162,36 @@ async function processStripeEvent(event) {
       } else {
         result = await syncStripeSubscription(stripeSub, { last_stripe_event_id: event.id, eventCreated: event.created });
       }
+      try {
+        const { backfillPaymentAttribution } = await import('../services/campaign/campaignJourney.js');
+        const customerId = String(typeof stripeSub?.customer === 'object' ? stripeSub.customer?.id || '' : stripeSub?.customer || '');
+        if (customerId) await backfillPaymentAttribution({ customerId });
+        let userId = result?.user_id || result?.userId || null;
+        if (!userId && stripeSubscriptionId) {
+          const Subscription = (await import('../models/Subscription.js')).default;
+          const ClientSubscription = (await import('../models/ClientSubscription.js')).default;
+          const row = routeToClient
+            ? await ClientSubscription.findOne({ stripe_subscription_id: stripeSubscriptionId }).select('user_id status').lean()
+            : await Subscription.findOne({ stripe_subscription_id: stripeSubscriptionId }).select('user_id status').lean();
+          userId = row?.user_id || null;
+        }
+        const cancelScheduled = event.type === 'customer.subscription.updated'
+          && stripeSub?.cancel_at_period_end === true
+          && event.data.previous_attributes?.cancel_at_period_end === false;
+        const cancelledNow = event.type === 'customer.subscription.deleted'
+          && !stripeSub?.cancel_at_period_end
+          && !['payment_failed', 'payment_disputed'].includes(String(stripeSub?.cancellation_details?.reason || ''));
+        if (userId && (cancelScheduled || cancelledNow)) {
+          const { recordSubscriptionCancellationBehavioral } = await import('../services/campaign/behavioralTriggers.js');
+          await recordSubscriptionCancellationBehavioral(userId, stripeSubscriptionId);
+        }
+        if (userId && String(stripeSub?.status || '') === 'active') {
+          const { reconcilePaidMembership } = await import('../services/campaign/renewalCampaign.js');
+          await reconcilePaidMembership(userId);
+        }
+      } catch (error) {
+        logger.warn('Campaign payment backfill skipped', { error: error?.message });
+      }
       break;
     }
     case 'subscription_schedule.created':
@@ -188,6 +218,19 @@ async function processStripeEvent(event) {
       } catch (error) {
         logger.warn('Campaign payment record skipped', { error: error?.message });
       }
+      try {
+        const amountPaid = Number(event.data.object?.amount_paid || 0);
+        if (amountPaid > 0) {
+          const SubscriptionPayment = (await import('../models/SubscriptionPayment.js')).default;
+          const payment = await SubscriptionPayment.findOne({ stripe_invoice_id: String(event.data.object?.id || '') }).select('user_id amount_cents').lean();
+          if (payment?.user_id && Number(payment.amount_cents || amountPaid) > 0) {
+            const { reconcilePaidMembership } = await import('../services/campaign/renewalCampaign.js');
+            await reconcilePaidMembership(payment.user_id);
+          }
+        }
+      } catch (error) {
+        logger.warn('Renewal payment exit skipped', { error: error?.message });
+      }
       break;
     case 'invoice.payment_failed':
       result = await updateInvoicePaymentState(event.data.object, 'failed', event.id, event.created);
@@ -196,7 +239,9 @@ async function processStripeEvent(event) {
       return null;
   }
 
-  await notifyBillingStripeEvent(event);
+  setImmediate(() => {
+    void notifyBillingStripeEvent(event).catch((err) => logger.warn('Stripe billing notification skipped', { event_id: event?.id, error: err?.message }));
+  });
   return result;
 }
 

@@ -26,7 +26,7 @@ export function zoneForRegion(region) {
   const raw = String(region || '').trim().toLowerCase();
   if (!raw) return 'America/Toronto';
   if (ZONES[raw]) return ZONES[raw];
-  const hit = Object.keys(ZONES).find((key) => raw.includes(key));
+  const hit = Object.keys(ZONES).find((key) => (key.length > 2 ? raw.includes(key) : new RegExp(`\\b${key}\\b`).test(raw)));
   return hit ? ZONES[hit] : 'America/Toronto';
 }
 
@@ -53,11 +53,12 @@ export function nextWeekdayWindow(now = new Date(), timeZone = 'America/Toronto'
   return start;
 }
 
-export function dailyCapForRates({ sent = 0, bounced = 0, complained = 0, base = 50 } = {}) {
-  const delivered = Number(sent) || 0;
-  if (delivered < 20) return base;
-  const bounceRate = (Number(bounced) || 0) / delivered;
-  const complaintRate = (Number(complained) || 0) / delivered;
+export function dailyCapForRates({ sent = 0, delivered, bounced = 0, complained = 0, base = 50 } = {}) {
+  const confirmed = delivered === undefined ? Number(sent) || 0 : Number(delivered) || 0;
+  if (confirmed < 20) return base;
+  const observed = delivered === undefined ? confirmed : confirmed + (Number(bounced) || 0);
+  const bounceRate = (Number(bounced) || 0) / observed;
+  const complaintRate = (Number(complained) || 0) / observed;
   if (bounceRate <= 0.02 && complaintRate <= 0.001) return Math.min(base * 2, 500);
   return base;
 }

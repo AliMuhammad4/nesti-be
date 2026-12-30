@@ -6,6 +6,7 @@ export const checkoutSessionSchema = Joi.object({
     .valid(...SUBSCRIPTION_PLAN_KEYS)
     .required(),
   billing_period: Joi.string().valid('month', 'year', 'annual', 'yearly').optional(),
+  campaign_token: Joi.string().allow('').max(4000).optional(),
 });
 
 export const storefrontTemplateCheckoutSessionSchema = Joi.object({

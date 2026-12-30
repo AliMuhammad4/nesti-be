@@ -167,6 +167,11 @@ test('listAdminSalesPipelineService counts the full filtered lead set instead of
     buildAdminSalesPipelineAggregation,
   } = await import('../services/admin/adminSalesPipelineService.js');
   const pipeline = buildAdminSalesPipelineAggregation({}, { skip: 0, limit: 2, activeOnly: false });
+  const projected = pipeline.find((step) => step.$project?.has_user_turn);
+  assert.deepEqual(projected.$project.has_user_turn, { $in: ['user', { $ifNull: ['$transcript.role', []] }] });
+  assert.equal(projected.$project.transcript, undefined);
+  const pageSlice = pipeline.at(-1).$facet.items.find((step) => step.$set?.transcript?.$slice);
+  assert.equal(pageSlice.$set.transcript.$slice[1], -12);
   const countGroup = pipeline.find((step) => step.$facet?.counts).$facet.counts[0].$group;
   assert.deepEqual(
     countGroup.open.$sum.$cond[0],

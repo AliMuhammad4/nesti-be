@@ -3,6 +3,7 @@ import logger from '../../utils/logger.js';
 import { EMAIL_BRAND, EMAIL_FONT, EMAIL_GREEN_CTA_STYLE, EMAIL_LINK_STYLE, renderBrandedEmailShell } from './emailTheme.js';
 import { supportContactUrl, supportEmail } from '../../constants/support.js';
 import { publicAppOrigin } from './publicAppOrigin.js';
+import { FREE_TRIAL_DAYS } from '../billing/subscriptionLocalService.js';
 
 /** Email HTML for the account owner: welcome, credentials approved, credentials need updates. */
 
@@ -250,7 +251,7 @@ function servicesList(services) {
  */
 export function renderCredentialsApprovedEmail({
   firstName = '',
-  trialDays = 14,
+  trialDays = FREE_TRIAL_DAYS,
   trialEnd = null,
   trialStart = null,
   planKey = 'basic',

@@ -1,22 +1,33 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import os from 'os';
 import logger from '../../utils/logger.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
-import { enqueueEmail } from '../email/emailDeliveryService.js';
-import { isSuppressed, recordCampaignEvent } from './campaignLedger.js';
-import { MARKETING_SOURCES } from './campaignCore.js';
-import { campaignByKey, nextStepDelayMs, stepsFor } from './campaignCatalog.js';
+import { enqueueEmail, holdQueuedCampaignEmail } from '../email/emailDeliveryService.js';
+import { campaignHoldReason, campaignHoldReasons } from './campaignSendStatus.js';
+import { recordCampaignEvent } from './campaignLedger.js';
+import { campaignDeliveryKey } from './campaignCore.js';
+import { sendBlockReason, sendBlockReasons } from './campaignEligibility.js';
+import { preferenceAllows, preferenceAllowsMany } from './emailPreferences.js';
+import { runScheduledCampaigns, runWeeklySchedule } from './weeklySchedule.js';
+import { runSubscriptionRenewal } from './subscriptionRenewal.js';
+import { applyAbContent, resolveAbTest } from './abTesting.js';
+import { resolveCampaign, nextStepDelayMs, stepsFor } from './campaignCatalog.js';
 import CampaignRelease from '../../models/CampaignRelease.js';
 import CampaignEvent from '../../models/CampaignEvent.js';
 import { dailyCapForRates, nextWeekdayWindow, zoneForRegion } from './campaignSchedule.js';
-import { publishedContent, renderCampaignEmail } from './campaignMail.js';
+import { activeAnnualPercent, publishedContent, renderCampaignEmail } from './campaignMail.js';
 import { greetingName } from './contactName.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
+import { runCampaignLifecycle } from './campaignLifecycle.js';
+import { conversionPriority, conversionPriorityBatch } from './campaignPriority.js';
 
 const DAILY_CAP = Number(process.env.CAMPAIGN_DAILY_CAP || 50);
-const FREQUENCY_PER_DAY = 2;
+const LOCK_ID = 'campaign:runner';
+export const LOCK_MS = 5 * 60 * 1000;
+const LIFECYCLE_MS = 10 * 60 * 1000;
 
 function reducedNext(index) {
   return [3, 7, 10].find((item) => item > index);
@@ -28,25 +39,16 @@ export function followingIndex(index, clicked, stepCount) {
   return reducedNext(index) ?? null;
 }
 
-async function underFrequency(email) {
-  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const count = await EmailDelivery.countDocuments({
-    recipient: email,
-    source: { $in: MARKETING_SOURCES },
-    createdAt: { $gte: since },
-  });
-  return count < FREQUENCY_PER_DAY;
-}
-
 async function sentToday(campaignKey) {
   const start = new Date();
   start.setUTCHours(0, 0, 0, 0);
-  const [sent, bounced, complained] = await Promise.all([
+  const [sent, delivered, bounced, complained] = await Promise.all([
     CampaignEvent.countDocuments({ campaign_id: campaignKey, kind: 'queued', createdAt: { $gte: start } }),
+    CampaignEvent.countDocuments({ campaign_id: campaignKey, kind: 'delivered', createdAt: { $gte: start } }),
     CampaignEvent.countDocuments({ campaign_id: campaignKey, kind: 'bounced', createdAt: { $gte: start } }),
     CampaignEvent.countDocuments({ campaign_id: campaignKey, kind: 'complained', createdAt: { $gte: start } }),
   ]);
-  return { sent, cap: dailyCapForRates({ sent, bounced, complained, base: DAILY_CAP }) };
+  return { sent, cap: dailyCapForRates({ sent, delivered, bounced, complained, base: DAILY_CAP }) };
 }
 
 function advanceEnrollment(row, steps, now) {
@@ -74,10 +76,15 @@ async function currentFirstName(row) {
 
 async function salesBlock(row, now) {
   const lead = row.inquiry_id
-    ? await EnterpriseInquiry.findById(row.inquiry_id).select('close_outcome guide_emails email_opted_out').lean()
-    : await EnterpriseInquiry.findOne({ email: row.email }).sort({ updatedAt: -1 }).select('close_outcome guide_emails email_opted_out').lean();
+    ? await EnterpriseInquiry.findById(row.inquiry_id).select('close_outcome guide_emails email_opted_out closed_at').lean()
+    : await EnterpriseInquiry.findOne({ email: row.email }).sort({ updatedAt: -1 }).select('close_outcome guide_emails email_opted_out closed_at').lean();
   if (!lead) return null;
-  if (lead.email_opted_out || lead.close_outcome === 'won' || lead.close_outcome === 'lost') return 'stop';
+  if (lead.email_opted_out) return 'stop';
+  if (lead.close_outcome === 'won' || lead.close_outcome === 'lost') {
+    const restarted = await CampaignEvent.findOne({ campaign_id: row.campaign_key, email: row.email, kind: 'restarted', detail: 'admin' }).sort({ createdAt: -1 }).select('createdAt occurred_at').lean();
+    const restartedAt = restarted ? new Date(restarted.occurred_at || restarted.createdAt).getTime() : 0;
+    if (!restartedAt || restartedAt < new Date(lead.closed_at || 0).getTime()) return 'stop';
+  }
   const recent = (lead.guide_emails || []).some((item) => {
     const at = new Date(item.sent_at || item.queued_at || 0).getTime();
     return at && now.getTime() - at < 7 * 24 * 60 * 60 * 1000;
@@ -86,48 +93,84 @@ async function salesBlock(row, now) {
 }
 
 export async function sendDueCampaignBatch(now = new Date()) {
-  const releases = await CampaignRelease.find({ status: 'live', paused: { $ne: true } }).select('key').lean();
+  const releases = await CampaignRelease.find({ status: 'live', paused: { $ne: true }, ended: { $ne: true } }).select('key').lean();
   const usage = new Map();
+  const campaigns = new Map();
   for (const release of releases) {
-    if (!campaignByKey(release.key)) continue;
+    const resolved = await resolveCampaign(release.key);
+    if (!resolved) continue;
+    campaigns.set(release.key, resolved);
     const today = await sentToday(release.key);
-    if (today.sent < today.cap) usage.set(release.key, today);
+    usage.set(release.key, today);
   }
   if (!usage.size) return 0;
   const due = await EmailCampaignEnrollment.find({
     status: 'active',
     campaign_key: { $in: [...usage.keys()] },
     next_send_at: { $lte: now },
-  }).sort({ next_send_at: 1 }).limit(25);
+  }).sort({ next_send_at: 1 }).limit(100);
+  const annualPercent = await activeAnnualPercent();
+  const contentCache = new Map();
+  const dueLookups = due.map((row) => ({ email: row.email, userId: row.user_id, campaignKey: row.campaign_key }));
+  const dueEmails = due.map((row) => row.email);
+  const [blockReasons, preferenceMap, priorityMap, holdReasons] = await Promise.all([
+    sendBlockReasons(dueLookups, { allowUnpaidAccount: true }),
+    preferenceAllowsMany(dueEmails, 'promotional'),
+    conversionPriorityBatch(dueLookups, now),
+    campaignHoldReasons(dueEmails, now, { weeklySameDay: true }),
+  ]);
   let sent = 0;
   for (const row of due) {
-    const campaign = campaignByKey(row.campaign_key);
+    if (sent >= 25) break;
+    await new Promise((resolve) => setImmediate(resolve));
+    const campaign = campaigns.get(row.campaign_key);
     const today = usage.get(row.campaign_key);
-    if (!campaign || !today || today.sent >= today.cap) continue;
+    if (!campaign || !today) continue;
     const openAt = nextWeekdayWindow(now, zoneForRegion(row.region));
     if (openAt.getTime() - now.getTime() > 60 * 1000) {
       row.next_send_at = openAt;
       await row.save();
       continue;
     }
-    if (await isSuppressed(row.email)) {
+    const address = String(row.email || '').trim().toLowerCase();
+    const blocked = blockReasons.get(address) || '';
+    if (blocked) {
       row.status = 'stopped';
+      row.stop_reason = blocked;
       await row.save();
       continue;
     }
-    if (!(await underFrequency(row.email))) {
+    if (preferenceMap.get(address) === false) {
       row.next_send_at = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      row.held = true;
+      row.stop_reason = 'Waiting because promotional emails are turned off for this contact.';
       await row.save();
       continue;
     }
+    const priority = priorityMap.get(address) || await conversionPriority({ email: row.email, userId: row.user_id, now });
+    if (priority.active) {
+      row.next_send_at = priority.until && priority.until > now ? priority.until : new Date(now.getTime() + 15 * 60 * 1000);
+      row.held = true;
+      row.stop_reason = priority.reason;
+      await row.save();
+      continue;
+    }
+    if (row.held && row.stop_reason) {
+      row.held = false;
+      row.stop_reason = '';
+    }
+    const holdReason = holdReasons.has(address) ? holdReasons.get(address) : await campaignHoldReason(row.email, now, { roleOverlap: false, weeklySameDay: true });
     const sales = await salesBlock(row, now);
     if (sales === 'stop') {
       row.status = 'stopped';
+      row.stop_reason = 'sales';
       await row.save();
       continue;
     }
     if (sales === 'pause') {
       row.next_send_at = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      row.held = true;
+      row.stop_reason = 'Waiting because a sales email was sent in the last 7 days.';
       await row.save();
       continue;
     }
@@ -138,14 +181,46 @@ export async function sendDueCampaignBatch(now = new Date()) {
       await row.save();
       continue;
     }
-    const idempotencyKey = `campaign:${campaign.key}:${step.id}:${row.email}:${row.variant}`;
+    const cycle = Number(row.enrollment_cycle) || 0;
+    let ab;
+    try {
+      ab = await resolveAbTest({
+        campaignKey: campaign.key,
+        stepId: step.id,
+        email: row.email,
+        fallbackVariant: row.variant || 'a',
+        now,
+        timeZone: zoneForRegion(row.region),
+      });
+    } catch (error) {
+      logger.warn('Campaign A/B lookup failed', { campaign: campaign.key, step: step.id, message: error?.message });
+      row.next_send_at = new Date(now.getTime() + 15 * 60 * 1000);
+      await row.save();
+      continue;
+    }
+    if (ab.deferUntil) {
+      row.next_send_at = ab.deferUntil;
+      await row.save();
+      continue;
+    }
+    if (ab.active && ab.variant !== row.variant) {
+      const priorKey = campaignDeliveryKey(campaign.key, step.id, row.email, row.variant, cycle);
+      if (!(await EmailDelivery.exists({ idempotency_key: priorKey }))) row.variant = ab.variant;
+    }
+    const idempotencyKey = campaignDeliveryKey(campaign.key, step.id, row.email, row.variant, cycle);
     const delivery = await EmailDelivery.findOne({ idempotency_key: idempotencyKey }).select('status provider_message_id last_error updatedAt').lean();
-    const eventKey = { campaign_id: campaign.key, step_id: step.id, variant: row.variant, email: row.email };
+    const eventFields = { campaign_id: campaign.key, step_id: step.id, variant: row.variant, email: row.email, cycle };
+    const eventKey = { campaign_id: campaign.key, step_id: step.id, variant: row.variant, email: row.email, cycle: cycle > 0 ? cycle : { $in: [0, null] } };
     if (delivery?.status === 'sent') {
       if (!(await CampaignEvent.exists({ ...eventKey, kind: 'sent' }))) {
-        await recordCampaignEvent({ ...eventKey, kind: 'sent', message_id: delivery.provider_message_id, occurred_at: delivery.updatedAt || now });
+        await recordCampaignEvent({ ...eventFields, kind: 'sent', message_id: delivery.provider_message_id, occurred_at: delivery.updatedAt || now });
       }
-      advanceEnrollment(row, steps, now);
+      advanceEnrollment(row, steps, delivery.updatedAt || now);
+      await row.save();
+      continue;
+    }
+    if (today.sent >= today.cap) {
+      row.next_send_at = new Date(now.getTime() + 24 * 60 * 60 * 1000);
       await row.save();
       continue;
     }
@@ -154,14 +229,27 @@ export async function sendDueCampaignBatch(now = new Date()) {
       await row.save();
       continue;
     }
-    if (delivery && ['failed', 'uncertain'].includes(delivery.status)) {
+    if (delivery?.status === 'uncertain') {
+      const uncertainAt = new Date(delivery.updatedAt || now);
+      if (now.getTime() - uncertainAt.getTime() < 24 * 60 * 60 * 1000) {
+        row.next_send_at = new Date(now.getTime() + 15 * 60 * 1000);
+        await row.save();
+        continue;
+      }
+      row.status = 'stopped';
+      row.stop_reason = 'uncertain_delivery';
+      await row.save();
+      continue;
+    }
+    if (delivery?.status === 'failed') {
       const failedAt = new Date(delivery.updatedAt || now);
       if (!(await CampaignEvent.exists({ ...eventKey, kind: 'failed', occurred_at: failedAt }))) {
-        await recordCampaignEvent({ ...eventKey, kind: 'failed', occurred_at: failedAt, detail: delivery.last_error });
+        await recordCampaignEvent({ ...eventFields, kind: 'failed', occurred_at: failedAt, detail: delivery.last_error });
       }
       const failures = await CampaignEvent.countDocuments({ ...eventKey, kind: 'failed' });
       if (failures >= 3) {
         row.status = 'stopped';
+        row.stop_reason = 'delivery_failed';
         await row.save();
         continue;
       }
@@ -172,8 +260,11 @@ export async function sendDueCampaignBatch(now = new Date()) {
       }
     }
     const person = { ...row.toObject(), first_name: await currentFirstName(row) };
-    const content = await publishedContent(campaign, step, row.variant);
-    const rendered = renderCampaignEmail(campaign, step, person, row.variant, { content });
+    const contentKey = `${campaign.key}|${step.id}|${row.variant || 'a'}`;
+    const baseContent = contentCache.has(contentKey) ? contentCache.get(contentKey) : await publishedContent(campaign, step, row.variant);
+    contentCache.set(contentKey, baseContent);
+    const content = ab.active ? applyAbContent(baseContent, ab.content) : baseContent;
+    const rendered = renderCampaignEmail(campaign, step, person, row.variant, { content, annualPercent });
     let result = null;
     try {
       result = await enqueueEmail({
@@ -192,21 +283,19 @@ export async function sendDueCampaignBatch(now = new Date()) {
       await row.save();
       continue;
     }
+    if (result.queued && holdReason) await holdQueuedCampaignEmail(idempotencyKey, holdReason);
     if (result.alreadySent) {
-      advanceEnrollment(row, steps, now);
+      const sentDelivery = await EmailDelivery.findOne({ idempotency_key: idempotencyKey }).select('updatedAt').lean();
+      advanceEnrollment(row, steps, sentDelivery?.updatedAt || now);
       await row.save();
       continue;
     }
     if (!result.duplicate) {
-      await recordCampaignEvent({
-        campaign_id: campaign.key,
-        step_id: step.id,
-        variant: row.variant,
-        email: row.email,
-        kind: 'queued',
-      });
+      await recordCampaignEvent({ ...eventFields, kind: 'queued' }).catch(() => null);
       today.sent += 1;
       sent += 1;
+    } else if (!(await CampaignEvent.exists({ ...eventKey, kind: 'queued' }))) {
+      await recordCampaignEvent({ ...eventFields, kind: 'queued' }).catch(() => null);
     }
     row.next_send_at = new Date(now.getTime() + 15 * 60 * 1000);
     await row.save();
@@ -215,22 +304,91 @@ export async function sendDueCampaignBatch(now = new Date()) {
 }
 
 export async function claimCampaignTick(now = new Date()) {
-  const minute = now.toISOString().slice(0, 16);
+  const token = crypto.randomUUID();
   try {
-    await mongoose.connection.collection('job_locks').insertOne({
-      _id: `campaign:${minute}`,
-      host: os.hostname(),
-      pid: process.pid,
-      started_at: now,
-    });
-    return true;
+    const result = await mongoose.connection.collection('job_locks').findOneAndUpdate(
+      { _id: LOCK_ID, $or: [{ locked_until: { $lt: now } }, { locked_until: null }] },
+      { $set: { locked_until: new Date(now.getTime() + LOCK_MS), token, host: os.hostname(), pid: process.pid, started_at: now } },
+      { upsert: true, returnDocument: 'after' },
+    );
+    const lock = result && Object.prototype.hasOwnProperty.call(result, 'ok') && Object.prototype.hasOwnProperty.call(result, 'value') ? result.value : result;
+    return lock ? { token, lifecycleAt: lock.lifecycle_at || null, lifecycleStep: Number(lock.lifecycle_step) || 0 } : null;
   } catch (error) {
-    if (error?.code === 11000) return false;
+    if (error?.code === 11000) return null;
     throw error;
   }
 }
 
+export async function renewCampaignTick(token, now = new Date()) {
+  await mongoose.connection.collection('job_locks').updateOne(
+    { _id: LOCK_ID, token },
+    { $set: { locked_until: new Date(now.getTime() + LOCK_MS) } },
+  );
+}
+
+export async function releaseCampaignTick(token, patch = {}) {
+  await mongoose.connection.collection('job_locks').updateOne(
+    { _id: LOCK_ID, token },
+    { $set: { locked_until: new Date(0), ...patch } },
+  );
+}
+
+let indexesReady = false;
+
+async function ensureCampaignIndexes() {
+  if (indexesReady) return;
+  indexesReady = true;
+  const specs = [
+    [{ message_id: 1, kind: 1, email: 1 }, { name: 'campaign_event_message_unique', unique: true, partialFilterExpression: { message_id: { $gt: '' } } }],
+    [{ campaign_id: 1, step_id: 1, variant: 1, email: 1, cycle: 1, kind: 1 }, { name: 'campaign_event_sent_unique', unique: true, partialFilterExpression: { kind: 'sent' } }],
+  ];
+  for (const [keys, options] of specs) {
+    try {
+      await CampaignEvent.collection.createIndex(keys, options);
+    } catch (error) {
+      logger.warn('Campaign event index was not created', { index: options.name, message: error?.message });
+    }
+  }
+}
+
+async function runCampaignTick() {
+  if (mongoose.connection.readyState !== 1) return;
+  await ensureCampaignIndexes();
+  const claim = await claimCampaignTick();
+  if (!claim) return;
+  const now = new Date();
+  let lifecycleAt = claim.lifecycleAt;
+  let lifecycleStep = claim.lifecycleStep || 0;
+  const renew = setInterval(() => {
+    renewCampaignTick(claim.token).catch((error) => logger.warn('Campaign lock renew failed', { message: error?.message }));
+  }, 60 * 1000);
+  renew.unref?.();
+  try {
+    await sendDueCampaignBatch(now);
+    await runScheduledCampaigns(now).catch((error) => logger.warn('Scheduled campaign launches failed', { message: error?.message }));
+    await runWeeklySchedule(now).catch((error) => logger.warn('Weekly schedule failed', { message: error?.message }));
+    await runSubscriptionRenewal(now).catch((error) => logger.warn('Subscription renewal campaign failed', { message: error?.message }));
+    if (!lifecycleAt || now.getTime() - new Date(lifecycleAt).getTime() >= LIFECYCLE_MS - 30 * 1000) {
+      const lifecycle = await runCampaignLifecycle(now, Date.now() + 25 * 1000, lifecycleStep);
+      lifecycleStep = lifecycle?.nextStep || 0;
+      lifecycleAt = lifecycleStep ? lifecycleAt : now;
+      const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+      await mongoose.connection.collection('job_locks').deleteMany({
+        $or: [
+          { _id: { $regex: /^campaign:\d/ }, started_at: { $lt: dayAgo } },
+          { _id: { $regex: /^from-contacts:/ }, started_at: { $lt: dayAgo } },
+          { _id: { $regex: /^import:/ }, updated_at: { $lt: dayAgo } },
+        ],
+      });
+    }
+  } finally {
+    clearInterval(renew);
+    await releaseCampaignTick(claim.token, { lifecycle_at: lifecycleAt, lifecycle_step: lifecycleStep });
+  }
+}
+
 let timer = null;
+let running = false;
 
 export function scheduleCampaignJob() {
   if (timer) return false;
@@ -238,23 +396,15 @@ export function scheduleCampaignJob() {
     .then((mod) => mod.seedEmailSuppressions())
     .catch((error) => logger.warn('Suppression seed skipped', { message: error?.message }));
   timer = setInterval(() => {
-    void (async () => {
-      if (mongoose.connection.readyState !== 1) return;
-      if (!(await claimCampaignTick())) return;
-      const now = new Date();
-      await sendDueCampaignBatch(now);
-      if (now.getUTCMinutes() % 10 !== 0) return;
-      const { runCampaignLifecycle } = await import('./campaignLifecycle.js');
-      await runCampaignLifecycle(now);
-      if (now.getUTCMinutes() === 0) {
-        await mongoose.connection.collection('job_locks').deleteMany({
-          _id: { $regex: /^campaign:\d/ },
-          started_at: { $lt: new Date(now.getTime() - 24 * 60 * 60 * 1000) },
-        });
-      }
-    })().catch((error) => {
-      logger.warn('Campaign tick failed', { message: error?.message });
-    });
+    if (running) return;
+    running = true;
+    runCampaignTick()
+      .catch((error) => {
+        logger.warn('Campaign tick failed', { message: error?.message });
+      })
+      .finally(() => {
+        running = false;
+      });
   }, 60 * 1000);
   timer.unref?.();
   return true;

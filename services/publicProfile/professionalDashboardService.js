@@ -741,7 +741,7 @@ export const generateStorefrontDraftService = async (userId, input = {}) => {
     status: 200,
     body: {
       success: true,
-      message: 'AI storefront draft generated. Review it before publishing.',
+      message: 'Storefront draft generated. Review it before publishing.',
       generated: {
         headline: generated.headline,
         tagline: generated.tagline,

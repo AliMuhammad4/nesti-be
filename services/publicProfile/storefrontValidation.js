@@ -653,6 +653,85 @@ const LAWYER_SOLIS_BLOCK_TYPES = Object.freeze([
   'cta',
   'footer',
 ]);
+const LAWYER_HALSTEAD_LAW_TEMPLATE_ID = 'lawyer-halstead-law';
+const LAWYER_HALSTEAD_LAW_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'practice-areas',
+  'services',
+  'guidance',
+  'about',
+  'document-checklist',
+  'credentials',
+  'faq',
+  'testimonials',
+  'cta',
+  'footer',
+]);
+const LAWYER_REID_TEMPLATE_ID = 'lawyer-reid';
+const LAWYER_REID_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'services',
+  'fee-guidance',
+  'about',
+  'guidance',
+  'document-checklist',
+  'engagement-scope',
+  'credentials',
+  'practice-logistics',
+  'consultation-options',
+  'testimonials',
+  'faq',
+  'footer',
+]);
+const LAWYER_VANCE_LAW_TEMPLATE_ID = 'lawyer-vance-law';
+const LAWYER_VANCE_LAW_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'guidance',
+  'who-we-help',
+  'document-checklist',
+  'services',
+  'about',
+  'testimonials',
+  'faq',
+  'fee-guidance',
+  'engagement-scope',
+  'credentials',
+  'consultation-options',
+  'practice-logistics',
+  'footer',
+]);
+const LAWYER_ELENA_VANCE_TEMPLATE_ID = 'lawyer-elena-vance';
+const LAWYER_ELENA_VANCE_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'services',
+  'fee-guidance',
+  'about',
+  'guidance',
+  'testimonials',
+  'consultation-options',
+  'faq',
+  'practice-logistics',
+  'engagement-scope',
+  'document-checklist',
+  'practice-areas',
+  'cta',
+  'footer',
+]);
+const LAWYER_BENNETT_TEMPLATE_ID = 'lawyer-bennett-property';
+const LAWYER_BENNETT_BLOCK_TYPES = Object.freeze([
+  'hero',
+  'services',
+  'credentials',
+  'who-we-help',
+  'document-checklist',
+  'about',
+  'guidance',
+  'practice-logistics',
+  'testimonials',
+  'faq',
+  'consultation-options',
+  'footer',
+]);
 const LAWYER_HALSTEAD_BLOCK_TYPES = Object.freeze([
   'hero',
   'practice-areas',
@@ -735,7 +814,8 @@ const AGENT_REALEST_PATH_BLOCK_TYPES = Object.freeze([
 const MAX_CONTENT_DEPTH = 5;
 // Heroes and specialty sections accumulate dual CTAs, design versions, slides,
 // proof fields, and migration leftovers. 30 was rejecting newer templates.
-const MAX_CONTENT_KEYS = 60;
+const MAX_CONTENT_KEYS = 500;
+const MAX_CONTENT_KEY_LENGTH = 160;
 const MAX_CONTENT_ITEMS = 30;
 const MAX_CONTENT_TEXT_LENGTH = 2000;
 const MAX_URL_LENGTH = 2048;
@@ -893,7 +973,7 @@ function sanitizeStorefrontContent(value, depth = 0, key = '') {
   }
   const next = {};
   for (const [childKey, childValue] of entries) {
-    if (!childKey || childKey.length > 80 || ['__proto__', 'constructor', 'prototype'].includes(childKey)) {
+    if (!childKey || childKey.length > MAX_CONTENT_KEY_LENGTH || ['__proto__', 'constructor', 'prototype'].includes(childKey)) {
       return { value, error: 'contains an invalid field name' };
     }
     const result = sanitizeStorefrontContent(childValue, depth + 1, childKey);
@@ -976,9 +1056,9 @@ const storefrontLayoutSchema = Joi.object({
   width: Joi.string().valid('full', 'contained', 'narrow').optional(),
   hiddenOn: Joi.array().items(Joi.string().valid('desktop', 'tablet', 'mobile')).unique().max(3).optional(),
   hiddenFields: Joi.array()
-    .items(Joi.string().pattern(/^content\.[a-z_]+(::[A-Za-z0-9_-]+)?$/))
+    .items(Joi.string().pattern(/^content\.[A-Za-z0-9_.:-]{1,160}(::[A-Za-z0-9_.-]{1,80})?$/))
     .unique()
-    .max(24)
+    .max(400)
     .optional(),
   variant: Joi.string().valid('standard', 'editorial', 'split', 'feature-grid', 'lead-magnet', 'premium', 'minimal').optional(),
   mediaPosition: Joi.string().valid('none', 'left', 'right', 'background', 'portrait', 'cover').optional(),
@@ -998,17 +1078,17 @@ const storefrontLayoutSchema = Joi.object({
   buttonLayout: Joi.string().valid('inline', 'stacked').optional(),
   navigator: Joi.object({
     labels: Joi.object()
-      .pattern(/^[A-Za-z0-9_.:-]{1,80}$/, Joi.string().trim().max(80))
-      .max(48)
+      .pattern(/^[A-Za-z0-9_.:-]{1,160}$/, Joi.string().trim().max(80))
+      .max(400)
       .optional(),
     hidden: Joi.array()
-      .items(Joi.string().pattern(/^[A-Za-z0-9_.:-]{1,80}$/))
+      .items(Joi.string().pattern(/^[A-Za-z0-9_.:-]{1,160}$/))
       .unique()
-      .max(48)
+      .max(400)
       .optional(),
     devices: Joi.object()
       .pattern(
-        /^[A-Za-z0-9_.:-]{1,80}$/,
+        /^[A-Za-z0-9_.:-]{1,160}$/,
         Joi.array().items(Joi.string().valid('desktop', 'tablet', 'mobile')).unique().max(3),
       )
       .max(48)
@@ -1039,11 +1119,22 @@ const storefrontBlockSchema = Joi.object({
   data: storefrontBlockDataSchema,
 }).unknown(false);
 
+const storefrontImageUrlSchema = Joi.string().max(MAX_URL_LENGTH).custom((value, helpers) => {
+  const isSafeLocalPath = value.startsWith('/')
+    && !value.startsWith('//')
+    && !value.includes('..')
+    && !/[\\\u0000-\u001f]/.test(value);
+  if (isSafeLocalPath) return value;
+
+  const { error } = Joi.string().uri({ scheme: ['http', 'https'] }).validate(value);
+  return error ? helpers.error('string.uri') : value;
+}).allow(null, '');
+
 const storefrontBrandKitSchema = Joi.object({
-  logo_url: Joi.string().uri({ scheme: ['http', 'https'] }).max(MAX_URL_LENGTH).allow(null, '').optional(),
-  logo_dark_url: Joi.string().uri({ scheme: ['http', 'https'] }).max(MAX_URL_LENGTH).allow(null, '').optional(),
-  cover_url: Joi.string().uri({ scheme: ['http', 'https'] }).max(MAX_URL_LENGTH).allow(null, '').optional(),
-  profile_photo_url: Joi.string().uri({ scheme: ['http', 'https'] }).max(MAX_URL_LENGTH).allow(null, '').optional(),
+  logo_url: storefrontImageUrlSchema.optional(),
+  logo_dark_url: storefrontImageUrlSchema.optional(),
+  cover_url: storefrontImageUrlSchema.optional(),
+  profile_photo_url: storefrontImageUrlSchema.optional(),
   logo_size: Joi.number().integer().min(24).max(72).allow(null).optional(),
   cover_position_x: Joi.number().min(0).max(100).optional(),
   cover_position_y: Joi.number().min(0).max(100).optional(),
@@ -1060,7 +1151,7 @@ const storefrontBrandKitSchema = Joi.object({
   button_shape: Joi.string().valid('square', 'rounded', 'pill').allow(null, '').optional(),
   image_style: Joi.string().trim().max(80).allow(null, '').optional(),
   tagline: Joi.string().trim().max(200).allow(null, '').optional(),
-  favicon_url: Joi.string().uri({ scheme: ['http', 'https'] }).max(MAX_URL_LENGTH).allow(null, '').optional(),
+  favicon_url: storefrontImageUrlSchema.optional(),
   ember_theme: Joi.string().trim().max(80).allow(null, '').optional(),
   ember_muted_color: Joi.string().pattern(COLOR_VALUE_PATTERN).allow(null, '').optional(),
   ember_surface_color: Joi.string().pattern(COLOR_VALUE_PATTERN).allow(null, '').optional(),
@@ -1471,6 +1562,36 @@ export function allowedStorefrontBlockTypes(role, templateId = '') {
     && templateId === LAWYER_SOLIS_TEMPLATE_ID
   ) {
     return [...LAWYER_SOLIS_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_HALSTEAD_LAW_TEMPLATE_ID
+  ) {
+    return [...LAWYER_HALSTEAD_LAW_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_REID_TEMPLATE_ID
+  ) {
+    return [...LAWYER_REID_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_VANCE_LAW_TEMPLATE_ID
+  ) {
+    return [...LAWYER_VANCE_LAW_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_ELENA_VANCE_TEMPLATE_ID
+  ) {
+    return [...LAWYER_ELENA_VANCE_BLOCK_TYPES];
+  }
+  if (
+    role === PROFESSIONAL_TYPE.LAWYER
+    && templateId === LAWYER_BENNETT_TEMPLATE_ID
+  ) {
+    return [...LAWYER_BENNETT_BLOCK_TYPES];
   }
   return [
     ...SHARED_BLOCK_TYPES,

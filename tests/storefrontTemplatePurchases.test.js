@@ -177,6 +177,11 @@ test('specialty templates added in the latest catalog are paid and role-scoped',
       'lawyer-strata',
       'lawyer-halvorsen',
       'lawyer-solis',
+      'lawyer-halstead-law',
+      'lawyer-reid',
+      'lawyer-vance-law',
+      'lawyer-elena-vance',
+      'lawyer-bennett-property',
     ].map((templateId) => {
       const template = getStorefrontTemplateTier(templateId);
       return {
@@ -232,6 +237,11 @@ test('specialty templates added in the latest catalog are paid and role-scoped',
       { id: 'lawyer-strata', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
       { id: 'lawyer-halvorsen', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
       { id: 'lawyer-solis', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
+      { id: 'lawyer-halstead-law', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
+      { id: 'lawyer-reid', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
+      { id: 'lawyer-vance-law', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
+      { id: 'lawyer-elena-vance', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
+      { id: 'lawyer-bennett-property', tier: 'premium', amount: 9900, professional_type: 'lawyer' },
     ],
   );
 });

@@ -266,6 +266,34 @@ test('storefront draft validation accepts element editing metadata', () => {
   assert.deepEqual(value.draft.blocks[0].data.layout.hiddenFields, ['content.body']);
 });
 
+test('storefront draft validation keeps html auto-field removals', () => {
+  const { error, value } = saveStorefrontDraftSchema.validate({
+    draft: {
+      blocks: [{
+        id: 'hero',
+        type: 'hero',
+        data: {
+          content: {
+            html_copy_all_sunlit_hero_label_3: 'From $1.2M',
+          },
+          layout: {
+            hiddenFields: [
+              'content.html_copy_all_sunlit-hero_label_3',
+              'content.items::service-1',
+            ],
+          },
+        },
+      }],
+    },
+  });
+
+  assert.equal(error, undefined);
+  assert.deepEqual(value.draft.blocks[0].data.layout.hiddenFields, [
+    'content.html_copy_all_sunlit-hero_label_3',
+    'content.items::service-1',
+  ]);
+});
+
 test('storefront draft validation accepts navigator names and visibility', () => {
   const { error, value } = saveStorefrontDraftSchema.validate({
     draft: {
@@ -395,6 +423,23 @@ test('storefront draft validation allows repeated block types but rejects duplic
     draft: { brandKit: { primary_color: '#112233', unexpected: 'value' } },
   });
   assert.ok(unknownBrandKit.error);
+});
+
+test('storefront draft validation accepts safe local brand image paths', () => {
+  const valid = saveStorefrontDraftSchema.validate({
+    draft: {
+      brandKit: {
+        cover_url: '/images/storefronts/spotlight/sumolo-hero.png',
+        profile_photo_url: '/storefront/templates/agent/grove/nadia-portrait.jpg?v=2',
+      },
+    },
+  });
+  assert.equal(valid.error, undefined);
+
+  const invalid = saveStorefrontDraftSchema.validate({
+    draft: { brandKit: { cover_url: '//outside.example/image.jpg' } },
+  });
+  assert.ok(invalid.error);
 });
 
 test('agent default AI draft uses role block set and preserves the full brand kit', () => {
@@ -966,7 +1011,7 @@ test('storefront content allows richer hero fields used by newer templates', () 
   assert.equal(accepted.error, undefined);
 
   const tooMany = {};
-  for (let index = 0; index < 61; index += 1) tooMany[`field_${index}`] = 'x';
+  for (let index = 0; index < 501; index += 1) tooMany[`field_${index}`] = 'x';
   const rejected = saveStorefrontDraftSchema.validate({
     draft: {
       blocks: [{ id: 'hero-1', type: 'hero', data: { enabled: true, content: tooMany, layout: {}, style: {} } }],

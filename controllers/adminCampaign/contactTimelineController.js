@@ -18,7 +18,7 @@ import { loadContactIdentities, personRoleLabel } from '../../services/campaign/
 import { loadSendStatus, roleSendNote } from '../../services/campaign/campaignSendStatus.js';
 import { prefixRange } from '../../services/campaign/deliveryKeyRange.js';
 
-const SALES_SOURCES = ['landing_chat', 'direct_inquiry'];
+const SALES_SOURCES = ['landing_chat', 'direct_inquiry', 'campaign'];
 
 async function upcomingEmails(campaign, steps, enrollment, sentSteps) {
   if (!enrollment || !['active', 'paused'].includes(enrollment.status)) return [];
@@ -75,7 +75,7 @@ export async function adminCampaignContactTimeline(req, res) {
     ProspectContact.findOne({ email }).select('first_name last_name phone role region consent_basis consent_at source createdAt').lean(),
     EnterpriseInquiry.findOne({ email }).select('full_name phone company_name city').lean(),
     User.findOne({ email }).select('_id email first_name last_name role phone profile_image cover_image cover_image_position cover_image_zoom').lean(),
-    EnterpriseInquiry.findOne({ email, source: { $in: SALES_SOURCES } }).sort({ createdAt: -1 }).select('source status pipeline_stage close_outcome voice_outcome createdAt').lean(),
+    EnterpriseInquiry.findOne({ email, source: { $in: SALES_SOURCES } }).sort({ createdAt: -1 }).select('source status pipeline_stage close_outcome voice_outcome voice_outcome_note createdAt').lean(),
   ]);
   if (!enrollment && !prospect) return res.status(404).json({ success: false, message: 'Contact not found.' });
   const profileUserId = account?._id || enrollment?.user_id || null;
@@ -176,6 +176,9 @@ export async function adminCampaignContactTimeline(req, res) {
         id: String(salesLead._id),
         stage: resolveAdminPipelineStage(salesLead),
         added_at: salesLead.createdAt,
+        call_result: salesLead.voice_outcome || '',
+        call_note: salesLead.voice_outcome_note || '',
+        email_hold: enrollment?.held ? (enrollment.stop_reason || 'held') : '',
       } : null,
       upcoming,
       timeline,

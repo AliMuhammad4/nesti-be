@@ -12,6 +12,22 @@ import { isSuppressed } from './campaignLedger.js';
 import { IMPLIED_CONSENT_MS, MARKETING_SOURCES, consentIsCurrent } from './campaignCore.js';
 
 export const PAID_STATUSES = ['active', 'past_due', 'trialing', 'unpaid', 'incomplete'];
+export const ACQUISITION_PAID_STATUSES = [...PAID_STATUSES, 'free_trial'];
+
+export function canonicalCampaignRole(role) {
+  const raw = String(role || '').trim().toLowerCase();
+  if (raw === 'agent' || raw === 'realtor') return 'agent';
+  if (raw === 'mortgage_broker' || raw === 'broker') return 'mortgage_broker';
+  if (raw === 'lawyer') return 'lawyer';
+  if (raw === 'client') return 'client';
+  return '';
+}
+
+export function roleMismatch(userRole, campaignRole) {
+  const u = canonicalCampaignRole(userRole);
+  const c = canonicalCampaignRole(campaignRole);
+  return Boolean(u && c && u !== c);
+}
 export const OPEN_ENROLLMENT = ['active', 'paused'];
 export const FREQUENCY_PER_DAY = 2;
 export const FREQUENCY_PER_WEEK = 3;
@@ -138,11 +154,11 @@ export async function inOnboardingOrTrialOverlap(email, userId = null, now = new
   return false;
 }
 
-export async function hasPaidPlan(userId) {
+export async function hasPaidPlan(userId, statuses = PAID_STATUSES) {
   if (!userId) return false;
   const [pro, client] = await Promise.all([
-    Subscription.exists({ user_id: userId, status: { $in: PAID_STATUSES } }),
-    ClientSubscription.exists({ user_id: userId, status: { $in: PAID_STATUSES } }),
+    Subscription.exists({ user_id: userId, status: { $in: statuses } }),
+    ClientSubscription.exists({ user_id: userId, status: { $in: statuses } }),
   ]);
   return Boolean(pro || client);
 }
@@ -152,10 +168,10 @@ export async function hasCurrentConsent(email, now = Date.now()) {
   if (!address) return false;
   const prospect = await ProspectContact.findOne({ email: address }).select('consent_basis consent_at').lean();
   if (prospect && consentIsCurrent(prospect, now)) return true;
-  const inquiries = await EnterpriseInquiry.find({ email: address, email_opted_out: { $ne: true } }).select('follow_up_consent voice_pipeline.follow_up_consent message createdAt').lean();
+  const inquiries = await EnterpriseInquiry.find({ email: address, email_opted_out: { $ne: true } }).select('follow_up_consent voice_pipeline.follow_up_consent message createdAt source').lean();
   const fromInquiry = inquiries.some((row) => row.follow_up_consent
     || row.voice_pipeline?.follow_up_consent
-    || (row.message !== IMPORTED_INQUIRY_MESSAGE && now - new Date(row.createdAt || 0).getTime() <= IMPLIED_CONSENT_MS));
+    || (row.source !== 'campaign' && row.message !== IMPORTED_INQUIRY_MESSAGE && row.message !== 'Engaged with a campaign email.' && now - new Date(row.createdAt || 0).getTime() <= IMPLIED_CONSENT_MS));
   if (fromInquiry) return true;
   return Boolean(await NewsletterSubscriber.exists({ email: address, unsubscribed_at: null, consent: { $ne: false } }));
 }
@@ -187,13 +203,13 @@ export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = fal
     EnterpriseInquiry.find({ email: { $in: addresses }, email_opted_out: true }).select('email').lean(),
     User.find({ email: { $in: addresses } }).select('_id email').lean(),
     ProspectContact.find({ email: { $in: addresses } }).select('email consent_basis consent_at').lean(),
-    EnterpriseInquiry.find({ email: { $in: addresses }, email_opted_out: { $ne: true } }).select('email follow_up_consent voice_pipeline.follow_up_consent message createdAt').lean(),
+    EnterpriseInquiry.find({ email: { $in: addresses }, email_opted_out: { $ne: true } }).select('email follow_up_consent voice_pipeline.follow_up_consent message createdAt source').lean(),
     NewsletterSubscriber.find({ email: { $in: addresses }, unsubscribed_at: null, consent: { $ne: false } }).select('email').lean(),
     elsewhere && campaignKey
       ? EmailCampaignEnrollment.find({ email: { $in: addresses }, campaign_key: { $ne: campaignKey }, status: { $in: OPEN_ENROLLMENT } }).select('email').lean()
       : [],
-    Subscription.find({ user_id: { $in: userIds }, status: { $in: PAID_STATUSES } }).select('user_id').lean(),
-    ClientSubscription.find({ user_id: { $in: userIds }, status: { $in: PAID_STATUSES } }).select('user_id').lean(),
+    Subscription.find({ user_id: { $in: userIds }, status: { $in: ACQUISITION_PAID_STATUSES } }).select('user_id').lean(),
+    ClientSubscription.find({ user_id: { $in: userIds }, status: { $in: ACQUISITION_PAID_STATUSES } }).select('user_id').lean(),
   ]);
   const suppressedSet = new Set(suppressed.map((row) => normal(row.email)));
   const optedSet = new Set(optedOut.map((row) => normal(row.email)));
@@ -201,8 +217,8 @@ export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = fal
   const accountIds = accounts.map((row) => row._id);
   const [paidProAccounts, paidClientAccounts] = accountIds.length
     ? await Promise.all([
-      Subscription.find({ user_id: { $in: accountIds }, status: { $in: PAID_STATUSES } }).select('user_id').lean(),
-      ClientSubscription.find({ user_id: { $in: accountIds }, status: { $in: PAID_STATUSES } }).select('user_id').lean(),
+      Subscription.find({ user_id: { $in: accountIds }, status: { $in: ACQUISITION_PAID_STATUSES } }).select('user_id').lean(),
+      ClientSubscription.find({ user_id: { $in: accountIds }, status: { $in: ACQUISITION_PAID_STATUSES } }).select('user_id').lean(),
     ])
     : [[], []];
   const paidIds = new Set([...paidPro, ...paidClient, ...paidProAccounts, ...paidClientAccounts].map((row) => String(row.user_id)));
@@ -233,7 +249,7 @@ export async function sendBlockReasons(rows, { campaignKey = '', elsewhere = fal
         const consented = (prospect && consentIsCurrent(prospect, now))
           || (inquiriesBy.get(address) || []).some((inquiry) => inquiry.follow_up_consent
             || inquiry.voice_pipeline?.follow_up_consent
-            || (inquiry.message !== IMPORTED_INQUIRY_MESSAGE && now - new Date(inquiry.createdAt || 0).getTime() <= IMPLIED_CONSENT_MS))
+            || (inquiry.source !== 'campaign' && inquiry.message !== IMPORTED_INQUIRY_MESSAGE && inquiry.message !== 'Engaged with a campaign email.' && now - new Date(inquiry.createdAt || 0).getTime() <= IMPLIED_CONSENT_MS))
           || subscriberSet.has(address);
         if (!consented && !(allowUnpaidAccount && row.userId && account)) reasons.set(address, 'no_consent');
         else if (elsewhere && campaignKey && elsewhereSet.has(address)) reasons.set(address, 'in_other_campaign');
@@ -252,7 +268,7 @@ export async function sendBlockReason({ email, userId = null, campaignKey = '', 
   const account = await User.findOne({ email: address }).select('_id').lean();
   const accountBlock = roleAccountBlock({
     hasAccount: Boolean(account),
-    paid: await hasPaidPlan(userId) || (account && await hasPaidPlan(account._id)),
+    paid: await hasPaidPlan(userId, ACQUISITION_PAID_STATUSES) || (account && await hasPaidPlan(account._id, ACQUISITION_PAID_STATUSES)),
     allowUnpaidAccount,
     userId,
   });

@@ -61,6 +61,21 @@ export const adminPipelineStageSchema = Joi.object({
   stage: Joi.string().valid('new', 'calling', 'ready', 'closed').required(),
 });
 
+export const adminSalesCallQueueSchema = Joi.object({
+  action: Joi.string().valid('approve', 'snooze', 'skip', 'reopen', 'team_result', 'enqueue').required(),
+  outcome: Joi.string().valid('interested', 'callback', 'declined', 'plan_recommended', 'no_answer', 'do_not_call', 'needs_review').optional(),
+  snooze_until: Joi.string().isoDate().allow('', null).optional(),
+  skip_reason: Joi.string().trim().max(240).allow('', null).optional(),
+  note: Joi.string().trim().max(240).allow('', null).optional(),
+  transcription_consent: Joi.boolean().optional(),
+  allow_default_timezone: Joi.boolean().optional(),
+});
+
+export const adminSalesLeadCampaignSchema = Joi.object({
+  consent_basis: Joi.string().valid('express', 'implied', 'account').required(),
+  consent_at: Joi.string().trim().max(40).required(),
+});
+
 export const adminNurtureFollowupSchema = Joi.object({
   enabled: Joi.boolean().required(),
 });
@@ -73,27 +88,6 @@ export const adminSalesLeadCloseSchema = Joi.object({
   outcome: Joi.string().valid('won', 'lost').required(),
   note: Joi.string().trim().allow('', null).max(1000),
 });
-
-export const adminSalesLeadEmailSendSchema = Joi.object({
-  subject: Joi.string().trim().min(1).max(200).required(),
-  body: Joi.string().trim().min(1).max(6000).required(),
-  confirm_resend: Joi.boolean().optional(),
-});
-
-export const adminSalesLeadEmailDraftSchema = Joi.object({
-  source: Joi.string().valid('conversation', 'minutes', '').optional(),
-  instruction: Joi.string().trim().allow('').max(800),
-  subject: Joi.string().trim().allow('').max(200),
-  body: Joi.string().trim().allow('').max(6000),
-});
-
-export const adminSalesLeadEmailSaveSchema = Joi.object({
-  subject: Joi.string().trim().allow('').max(200),
-  body: Joi.string().trim().allow('').max(6000),
-  source: Joi.string().valid('conversation', 'minutes', '').optional(),
-  epoch: Joi.number().integer().min(0).optional(),
-});
-
 const LANDING_PERSONALITIES = ['friendly', 'executive', 'consultative', 'sales', 'luxury', 'caring'];
 const LANDING_FORMALITIES = ['formal', 'professional', 'casual'];
 const landingText = (max) => Joi.string().trim().allow('', null).max(max);

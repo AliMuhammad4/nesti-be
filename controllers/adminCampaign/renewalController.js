@@ -68,6 +68,7 @@ export async function adminGetRenewalSummary(_req, res) {
       source: 'campaign_journey',
       status: { $in: ['failed', 'uncertain'] },
       ...prefixRange('renewal:'),
+      updatedAt: { $gte: new Date(now.getTime() - 48 * 60 * 60 * 1000) },
     }),
     EmailDelivery.countDocuments({
       source: 'campaign_journey',

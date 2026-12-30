@@ -30,7 +30,7 @@ import {
 import { leadConversationMessageSchema } from '../schemas/leadSchemas.js';
 import { embedGenerateBodySchema, embedPatchBodySchema } from '../schemas/chatSchemas.js';
 import { objectId } from '../schemas/common.js';
-import { adminNurtureFollowupSchema, adminPipelineRoleSchema, adminPipelineStageSchema, adminSalesLeadCloseSchema, adminSalesLeadEmailDraftSchema, adminSalesLeadEmailSaveSchema, adminSalesLeadEmailSendSchema, landingChatFaqGenerateSchema, landingChatPreviewSchema, landingChatSettingsSchema } from '../schemas/opsSchemas.js';
+import { adminNurtureFollowupSchema, adminPipelineRoleSchema, adminPipelineStageSchema, adminSalesCallQueueSchema, adminSalesLeadCampaignSchema, adminSalesLeadCloseSchema, landingChatFaqGenerateSchema, landingChatPreviewSchema, landingChatSettingsSchema } from '../schemas/opsSchemas.js';
 import { runProfileUpload } from '../middleware/uploadProfileImage.js';
 import { runCallRecordingUpload } from '../middleware/uploadCallRecording.js';
 import {
@@ -104,14 +104,18 @@ import {
   adminGetNurtureFollowup,
   adminSetNurtureFollowup,
   adminGetSalesLead,
-  adminDraftSalesLeadEmail,
-  adminSaveSalesLeadEmailDraft,
-  adminSendSalesLeadEmail,
   adminInsightSalesLead,
   adminCloseSalesLead,
   adminMoveSalesLeadStage,
   adminUpdateSalesLeadRole,
+  adminDecideSalesCallQueue,
+  adminListSalesCallQueue,
+  adminPauseSalesCallList,
+  adminAddSalesLeadToCampaign,
+  adminSalesLeadCallLink,
+  adminSaveSalesLeadCallPermission,
   adminDeleteSalesLead,
+  adminDeleteBouncedSalesLeads,
   listAdminProperties,
   getAdminProperty,
   patchAdminProperty,
@@ -350,13 +354,17 @@ router.patch(
   adminSetNurtureFollowup,
 );
 router.get('/sales-pipeline', requirePermission(P.LEADS_READ), adminListSalesPipeline);
+router.get('/sales-pipeline/call-list', requirePermission(P.LEADS_READ), adminListSalesCallQueue);
+router.post('/sales-pipeline/bounced/delete', requirePermission(P.LEADS_WRITE), adminDeleteBouncedSalesLeads);
+router.post('/sales-pipeline/call-list/pause', requirePermission(P.LEADS_WRITE), adminPauseSalesCallList);
 router.get('/sales-pipeline/:id', requirePermission(P.LEADS_READ), adminGetSalesLead);
 router.delete('/sales-pipeline/:id', requirePermission(P.LEADS_WRITE), adminDeleteSalesLead);
-router.post('/sales-pipeline/:id/email/draft', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadEmailDraftSchema), adminDraftSalesLeadEmail);
-router.put('/sales-pipeline/:id/email/draft', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadEmailSaveSchema), adminSaveSalesLeadEmailDraft);
-router.post('/sales-pipeline/:id/email/send', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadEmailSendSchema), adminSendSalesLeadEmail);
 router.post('/sales-pipeline/:id/insights', requirePermission(P.LEADS_WRITE), adminInsightSalesLead);
 router.post('/sales-pipeline/:id/close', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadCloseSchema), adminCloseSalesLead);
+router.post('/sales-pipeline/:id/call-queue', requirePermission(P.LEADS_WRITE), validateBody(adminSalesCallQueueSchema), adminDecideSalesCallQueue);
+router.post('/sales-pipeline/:id/campaign', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadCampaignSchema), adminAddSalesLeadToCampaign);
+router.get('/sales-pipeline/:id/call-link', requirePermission(P.LEADS_READ), adminSalesLeadCallLink);
+router.post('/sales-pipeline/:id/call-permission', requirePermission(P.LEADS_WRITE), adminSaveSalesLeadCallPermission);
 router.patch(
   '/sales-pipeline/:id/stage',
   requirePermission(P.LEADS_WRITE),
@@ -378,11 +386,11 @@ router.get('/voice/sales-settings', adminGetSalesSettings);
 router.put('/voice/sales-settings', adminSaveSalesSettings);
 router.post('/voice/sales-settings/sample', runCallRecordingUpload, adminSaveSalesVoiceSample);
 router.post('/voice/calls', adminStartVoiceCall);
-router.post('/voice/calls/preview', adminStartVoicePreview);
+router.post('/voice/calls/preview', (_req, res) => res.status(410).json({ success: false, message: 'Text preview is turned off.' }));
 router.post('/voice/calls/livekit', adminStartLiveKitVoice);
 router.post('/voice/test-calls', adminStartTestVoice);
 router.get('/voice/test-calls/:id/minutes', adminTestCallMinutes);
-router.post('/voice/calls/:id/turns', adminVoicePreviewTurn);
+router.post('/voice/calls/:id/turns', (_req, res) => res.status(410).json({ success: false, message: 'Text preview is turned off.' }));
 router.post('/voice/calls/:id/stop', adminStopVoiceCall);
 router.get('/voice/calls', adminListVoiceCalls);
 router.get('/voice/sales-analytics', adminVoiceSalesAnalytics);
@@ -390,8 +398,8 @@ router.get('/voice/calls/:id/recordings', adminListCallRecordings);
 router.post('/voice/calls/:id/recording', runCallRecordingUpload, adminStoreCallRecording);
 router.get('/voice/recordings/:id/playback', adminRecordingPlayback);
 router.get('/voice/calls/:id/transcript', adminCallTranscript);
-router.get('/voice/calls/:id/suggestions', adminListVoiceSuggestions);
-router.post('/voice/suggestions/:id/decision', adminDecideVoiceSuggestion);
+router.get('/voice/calls/:id/suggestions', (_req, res) => res.status(410).json({ success: false, message: 'Voice suggestions are turned off.' }));
+router.post('/voice/suggestions/:id/decision', (_req, res) => res.status(410).json({ success: false, message: 'Voice suggestions are turned off.' }));
 
 import {
   adminCampaignOverview,

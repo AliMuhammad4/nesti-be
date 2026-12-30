@@ -49,6 +49,8 @@ const professionalCallSchema = new mongoose.Schema(
     provider_parent_call_sid: { type: String, default: '' },
     voice_target_type: { type: String, enum: ['', 'lead', 'client', 'sales', 'test'], default: '' },
     voice_target_id: { type: String, default: '', index: true },
+    voice_practice: { type: Boolean, default: false },
+    result_synced_at: { type: Date, default: null },
     voice_to_phone: { type: String, default: '' },
     voice_lead_ids: { type: [String], default: [] },
     voice_empty_turns: { type: Number, default: 0 },

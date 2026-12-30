@@ -3,6 +3,7 @@ import CampaignEvent from '../../models/CampaignEvent.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import NewsletterSubscriber from '../../models/NewsletterSubscriber.js';
 import LeadProfile from '../../models/LeadProfile.js';
+import EmailDelivery from '../../models/EmailDelivery.js';
 import { stopJourneys } from './campaignJourney.js';
 
 export async function isSuppressed(email) {
@@ -15,13 +16,46 @@ export async function isSuppressed(email) {
 export async function suppressEmail(email, reason = 'unsubscribe', source = '') {
   const address = String(email || '').trim().toLowerCase();
   if (!address) return null;
-  return EmailSuppression.findOneAndUpdate(
+  const doc = await EmailSuppression.findOneAndUpdate(
     { email: address },
     { $setOnInsert: { email: address, reason, source } },
     { upsert: true, returnDocument: 'after' },
   );
+  const emailMatch = new RegExp('^\\s*' + address.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*$', 'i');
+  if (EnterpriseInquiry.db?.readyState === 1 && (reason === 'unsubscribe' || reason === 'complaint' || reason === 'do_not_call')) {
+    await EnterpriseInquiry.updateMany(
+      { email: emailMatch },
+      { $set: { email_opted_out: true, email_opted_out_at: new Date(), 'call_queue.status': 'cancelled' } },
+    ).catch(() => {});
+  }
+  if (reason === 'bounce' || reason === 'complaint') {
+    await stopSuppressedContact(address, emailMatch, reason).catch(() => {});
+  }
+  return doc;
 }
 
+
+async function stopSuppressedContact(address, emailMatch, reason) {
+  const EmailCampaignEnrollment = (await import('../../models/EmailCampaignEnrollment.js')).default;
+  if (EmailCampaignEnrollment.db?.readyState === 1) {
+    await EmailCampaignEnrollment.updateMany(
+      { email: emailMatch, status: { $in: ['active', 'paused'] } },
+      { $set: { status: 'stopped', stop_reason: reason === 'bounce' ? 'bounced' : 'complained', held: false } },
+    );
+  }
+  if (EmailDelivery.db?.readyState === 1) {
+    await EmailDelivery.updateMany(
+      { recipient: emailMatch, status: 'queued' },
+      { $set: { status: 'failed', last_error: reason === 'bounce' ? 'The email address bounced.' : 'The recipient reported spam.', lease_until: null } },
+    );
+  }
+  if (EnterpriseInquiry.db?.readyState === 1) {
+    await EnterpriseInquiry.updateMany(
+      { email: emailMatch, 'call_queue.status': { $in: ['pending', 'approved', 'held', 'snoozed', 'retry', 'needs_review', 'calling'] } },
+      { $set: { 'call_queue.status': 'cancelled' } },
+    );
+  }
+}
 
 export async function seedEmailSuppressions() {
   if (EmailSuppression.db?.readyState !== 1) return 0;
@@ -94,7 +128,7 @@ export async function journeyCampaignOrigin(delivery) {
 export async function recordCampaignEvent(fields) {
 
   try {
-    return await CampaignEvent.create({
+    const created = await CampaignEvent.create({
       campaign_id: fields.campaign_id || '',
       step_id: fields.step_id || '',
       variant: fields.variant || 'a',
@@ -106,6 +140,19 @@ export async function recordCampaignEvent(fields) {
       detail: String(fields.detail || '').slice(0, 500),
       link: String(fields.link || ''),
     });
+    if (['clicked', 'visited', 'replied'].includes(fields.kind) && fields.email) {
+      void import('../admin/salesCallQueueService.js')
+        .then((mod) => mod.syncCampaignEngagementToPipeline({
+          email: fields.email,
+          kind: fields.kind,
+          campaignId: fields.campaign_id || '',
+          stepId: fields.step_id || '',
+          variant: fields.variant || '',
+          link: fields.link || '',
+        }))
+        .catch(() => {});
+    }
+    return created;
   } catch (error) {
     if (error?.code === 11000) return null;
     throw error;

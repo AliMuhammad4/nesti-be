@@ -88,9 +88,7 @@ router.post('/client/ravi-calls/:id/end', protect, async (req, res, next) => {
 });
 router.post('/client/maya-calls/:id/turns', protect, async (req, res, next) => {
   try {
-    const { clientMayaTurn } = await import('../services/proChat/twilioVoiceService.js');
-    const result = await clientMayaTurn({ userId: req.user?._id, callId: req.params.id, text: req.body?.text });
-    res.status(result.status).json(result.body);
+    res.status(410).json({ success: false, message: 'The old text voice turn is turned off.' });
   } catch (error) {
     next(error);
   }

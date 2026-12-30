@@ -12,7 +12,7 @@ import User from '../../models/User.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import { greetingName } from '../../services/campaign/contactName.js';
 import { normalizeImportRow } from '../../services/campaign/prospectImport.js';
-import { activeElsewhere, OPEN_ENROLLMENT, sendBlockReason } from '../../services/campaign/campaignEligibility.js';
+import { activeElsewhere, OPEN_ENROLLMENT, roleMismatch, sendBlockReason } from '../../services/campaign/campaignEligibility.js';
 import { campaignNotFound, normalEmail, blockedEmails } from './helpers.js';
 import { clearCampaignStatsCache } from '../../services/campaign/campaignStats.js';
 
@@ -24,7 +24,7 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
   const emails = eligible.map((row) => normalEmail(row.email)).filter(Boolean);
   const [existing, users, optedOut, inquiries, blocked, elsewhere] = emails.length ? await Promise.all([
     EmailCampaignEnrollment.find({ campaign_key: campaign.key, email: { $in: emails } }).select('email status stop_reason').lean(),
-    User.find({ email: { $in: emails } }).select('email _id').lean(),
+    User.find({ email: { $in: emails } }).select('email _id role').lean(),
     EnterpriseInquiry.find({ email: { $in: emails }, email_opted_out: true }).select('email').lean(),
     EnterpriseInquiry.find({ email: { $in: emails } }).select('email _id').lean(),
     blockedEmails(emails),
@@ -71,6 +71,10 @@ export async function enrollCampaignContacts(campaign, release, only = '') {
     }
     if (elsewhereSet.has(email)) {
       skipped.in_other_campaign += 1;
+      continue;
+    }
+    if (roleMismatch(userByEmail.get(email)?.role, campaign.role)) {
+      skipped.wrong_role = (skipped.wrong_role || 0) + 1;
       continue;
     }
     const named = greetingName(row.first_name);
@@ -246,10 +250,12 @@ export async function adminCampaignAddContact(req, res) {
   const release = await CampaignRelease.findOne({ key: campaign.key }).lean();
   let joined = false;
   const otherCampaign = !enrolled && await activeElsewhere(parsed.email, campaign.key);
-  const account = await User.findOne({ email: parsed.email }).select('_id').lean();
-  const accountBlock = account
-    ? await sendBlockReason({ email: parsed.email, userId: account._id, campaignKey: campaign.key, elsewhere: true, allowUnpaidAccount: true })
-    : '';
+  const account = await User.findOne({ email: parsed.email }).select('_id role').lean();
+  const accountBlock = account?.role && roleMismatch(account.role, campaign.role)
+    ? 'wrong_role'
+    : account
+      ? await sendBlockReason({ email: parsed.email, userId: account._id, campaignKey: campaign.key, elsewhere: true, allowUnpaidAccount: true })
+      : '';
   if (!enrolled && !otherCampaign && release?.status === 'live' && !release.ended && !accountBlock) {
     try {
       await EmailCampaignEnrollment.create({

@@ -15,7 +15,7 @@ import { campaignDeliveryKeyFilter } from './deliveryKeyRange.js';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SETTLED_MS = 2 * DAY_MS;
 const MIN_VARIANT_SAMPLE = 100;
-const ROLE_LABELS = { agent: 'Realtors', mortgage_broker: 'Mortgage Brokers', lawyer: 'Lawyers', client: 'Clients' };
+const ROLE_LABELS = { agent: 'Agents', mortgage_broker: 'Mortgage Brokers', lawyer: 'Lawyers', client: 'Clients' };
 const RENEWAL_KEY = 'subscription_renewal';
 
 export function parseDeliveryKey(key) {

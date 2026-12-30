@@ -42,6 +42,7 @@ export function createCallTools(c) {
           kind: call.voice_target_type === 'sales' ? 'professional' : 'client',
           userId: caller.userId,
           planLabel: args?.plan,
+          campaignId: caller.campaignId,
         });
         if (link.url) {
           await ProfessionalCall.updateOne({ _id: callId }, { $set: { voice_checkout_url: link.url } });

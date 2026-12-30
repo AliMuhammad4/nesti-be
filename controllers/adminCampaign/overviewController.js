@@ -121,38 +121,31 @@ export async function adminCampaignOverview(req, res) {
   const requested = String(req.query?.campaign || '');
   const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 30));
   const profession = String(req.query.profession || req.query.role || '').trim();
+  const part = String(req.query.part || '');
   const earlyNow = new Date();
-  const earlyAutomated = requested ? null : (async () => {
-    Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => prefetchLifecycleSent(key).catch(() => null)));
-    return Promise.all([
-      Promise.all([
-        Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession }).catch(() => null))),
-        renewalAnalytics({ days, profession, includeHistory: false }).catch(() => null),
-      ]),
-      Promise.all([
-        Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession, allTime: true }).catch(() => null))),
-        renewalAnalytics({ days, profession, allTime: true, includeHistory: false }).catch(() => null),
-      ]),
-      Promise.all([
-        ...LIFECYCLE_GROUP_KEYS.map((key) => lifecycleCurrentEmails(key, earlyNow).catch(() => [])),
-        renewalCurrentEmails(earlyNow).catch(() => []),
-      ]),
-    ]);
-  })();
+  const earlyStats = requested || part === 'charts' ? null : campaignStats([], { days, profession });
+  if (earlyStats) earlyStats.catch(() => {});
+  const earlyAutomated = requested || part === 'summary' ? null : Promise.all([
+    Promise.all([
+      Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession }).catch(() => null))),
+      renewalAnalytics({ days, profession, includeHistory: false }).catch(() => null),
+    ]),
+    Promise.all([
+      Promise.all(LIFECYCLE_GROUP_KEYS.map((key) => lifecycleChartStats(key, { days, profession, allTime: true }).catch(() => null))),
+      renewalAnalytics({ days, profession, allTime: true, includeHistory: false }).catch(() => null),
+    ]),
+  ]).then(([charts, totalsPart]) => {
+    const emails = [
+      ...(totalsPart[0] || []).map((c) => c?.emails || []),
+      totalsPart[1]?.emails || [],
+    ];
+    return [charts, totalsPart, emails];
+  });
   if (earlyAutomated) earlyAutomated.catch(() => {});
-  const [campaigns, releases, statusGroups, stepGroups, enrolledEmails, activeEmails, activeEnrollments] = await Promise.all([
+  const [campaigns, releases, allEnrollments] = await Promise.all([
     allCampaigns(),
     releaseRows(),
-    EmailCampaignEnrollment.aggregate([
-      { $group: { _id: { key: '$campaign_key', status: '$status' }, count: { $sum: 1 } } },
-    ]),
-    EmailCampaignEnrollment.aggregate([
-      { $match: { journey: 'acquisition', status: { $in: ['active', 'paused'] } } },
-      { $group: { _id: { key: '$campaign_key', step: '$step_index' }, count: { $sum: 1 } } },
-    ]),
-    EmailCampaignEnrollment.distinct('email'),
-    EmailCampaignEnrollment.distinct('email', { status: { $in: ['active', 'paused'] } }),
-    EmailCampaignEnrollment.find({ status: 'active' }).select('campaign_key email status journey variant step_index next_send_at enrollment_cycle').batchSize(5000).lean(),
+    EmailCampaignEnrollment.find({}).select('campaign_key email status journey variant step_index next_send_at enrollment_cycle').batchSize(5000).lean(),
   ]);
   const scope = campaigns.some((c) => c.key === requested) ? [requested] : [];
   const now = earlyNow;
@@ -160,23 +153,30 @@ export async function adminCampaignOverview(req, res) {
   const enrolledByKey = new Map();
   const statusCounts = new Map();
   const stepCountsMap = new Map();
-  const enrolledSet = new Set(enrolledEmails.map((email) => String(email || '').toLowerCase()).filter(Boolean));
-  const activeEmailSet = new Set(activeEmails.map((email) => String(email || '').toLowerCase()).filter(Boolean));
-  for (const row of statusGroups) {
-    const key = row._id?.key;
-    const status = row._id?.status;
-    statusCounts.set(`${key}|${status}`, row.count || 0);
-    if (status === 'active' || status === 'paused') enrolledByKey.set(key, (enrolledByKey.get(key) || 0) + (row.count || 0));
-  }
-  for (const row of stepGroups) {
-    stepCountsMap.set(`${row._id?.key}|${row._id?.step}`, row.count || 0);
+  const enrolledSet = new Set();
+  const activeEmailSet = new Set();
+  const activeEnrollments = [];
+  for (const row of allEnrollments) {
+    const key = row.campaign_key;
+    const status = row.status;
+    const email = String(row.email || '').toLowerCase();
+    if (email) enrolledSet.add(email);
+    statusCounts.set(`${key}|${status}`, (statusCounts.get(`${key}|${status}`) || 0) + 1);
+    if (status === 'active' || status === 'paused') {
+      enrolledByKey.set(key, (enrolledByKey.get(key) || 0) + 1);
+      if (email) activeEmailSet.add(email);
+      if (row.journey === 'acquisition') {
+        stepCountsMap.set(`${key}|${row.step_index}`, (stepCountsMap.get(`${key}|${row.step_index}`) || 0) + 1);
+      }
+    }
+    if (status === 'active') activeEnrollments.push(row);
   }
   const allBatchIds = campaigns.map((c) => c.import_batch).filter(Boolean);
   const waitingBatches = campaigns.filter((c) => c.import_batch && !enrolledByKey.get(c.key)).map((c) => c.import_batch);
-  const includeAutomated = !scope.length;
+  const includeAutomated = !scope.length && part !== 'summary';
   const [[stats, actions, waitingEmails, batchCounts], automatedParts] = await Promise.all([
     Promise.all([
-      campaignStats(scope, { known: campaigns, days, profession }),
+      !scope.length && earlyStats ? earlyStats : campaignStats(scope, { known: campaigns, days, profession }),
       overviewActions(now, releaseByKey, campaigns, activeEnrollments),
       waitingBatches.length ? ProspectContact.distinct('email', { import_batch: { $in: waitingBatches } }) : [],
       allBatchIds.length ? ProspectContact.aggregate([{ $match: { import_batch: { $in: allBatchIds } } }, { $group: { _id: '$import_batch', count: { $sum: 1 } } }]) : [],
@@ -275,6 +275,62 @@ export async function adminCampaignOverview(req, res) {
     analyticsTotals.unsubscribe_rate = reached ? analyticsTotals.unsubscribed / reached : 0;
     analyticsTotals.complaint_rate = analyticsTotals.sent ? analyticsTotals.complained / analyticsTotals.sent : 0;
     analyticsTotals.open_rate = reached ? opened / reached : 0;
+  }
+  if (part === 'summary') {
+    return res.json({
+      success: true,
+      data: {
+        scope: scope[0] || 'all',
+        part: 'summary',
+        charts_pending: includeAutomated || !scope.length,
+        roles,
+        people: { enrolled: peopleActive, active: peopleActive, finished: Math.max(0, enrolledSet.size - peopleActive) },
+        actions,
+        campaigns: campaigns.filter((c) => !c.import_batch || (batchCountBy.get(c.import_batch) || 0) > 0 || (enrolledByKey.get(c.key) || 0) > 0).map((c) => ({
+          key: c.key,
+          name: campaignLabel(c),
+          type: c.type || 'role',
+          import_batch: c.import_batch || '',
+          role: c.role,
+          audience: c.audience,
+          status: releaseByKey.get(c.key)?.status || 'draft',
+          paused: Boolean(releaseByKey.get(c.key)?.paused),
+          ended: Boolean(releaseByKey.get(c.key)?.ended),
+          last_launch_error: releaseByKey.get(c.key)?.last_launch_error || '',
+          active_contacts: statusCounts.get(`${c.key}|active`) || 0,
+          paused_contacts: statusCounts.get(`${c.key}|paused`) || 0,
+          contacts: c.import_batch ? (batchCountBy.get(c.import_batch) || 0) : null,
+          steps: stepsFor(c).map((step) => ({ id: step.id, day: step.day + 1, subject: step.subject, theme: step.theme, cta: step.cta })),
+          journey: {
+            enrolled: enrolledByKey.get(c.key) || 0,
+            step_counts: stepsFor(c).map((_, index) => stepCountsMap.get(`${c.key}|${index}`) || 0),
+          },
+        })),
+      },
+    });
+  }
+  if (part === 'charts') {
+    return res.json({
+      success: true,
+      data: {
+        scope: scope[0] || 'all',
+        part: 'charts',
+        sent: totals.sent,
+        clicked: totals.clicks,
+        paid: totals.conversions,
+        revenue_cents: totals.revenue_cents,
+        click_rate: totals.click_rate,
+        failed: totals.failed + totals.bounced,
+        bounced: totals.bounced,
+        paused: totals.paused,
+        totals,
+        people,
+        daily: stats.daily,
+        analytics_totals: analyticsTotals,
+        graph_roles: graphRoles,
+        graph_daily: [...graphDaily.values()],
+      },
+    });
   }
   return res.json({
     success: true,

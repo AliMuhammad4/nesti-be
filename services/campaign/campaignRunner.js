@@ -74,22 +74,20 @@ async function currentFirstName(row) {
       : greetingName(row.first_name);
 }
 
-async function salesBlock(row, now) {
-  const lead = row.inquiry_id
-    ? await EnterpriseInquiry.findById(row.inquiry_id).select('close_outcome guide_emails email_opted_out closed_at').lean()
-    : await EnterpriseInquiry.findOne({ email: row.email }).sort({ updatedAt: -1 }).select('close_outcome guide_emails email_opted_out closed_at').lean();
-  if (!lead) return null;
-  if (lead.email_opted_out) return 'stop';
-  if (lead.close_outcome === 'won' || lead.close_outcome === 'lost') {
+async function salesBlock(row) {
+  const leads = await EnterpriseInquiry.find({ email: row.email }).select('close_outcome email_opted_out closed_at voice_pipeline.do_not_call pipeline_stage voice_outcome voice_outcome_at').lean();
+  if (!leads.length) return null;
+  if (leads.some((lead) => lead.voice_pipeline?.do_not_call)) return 'stop';
+  if (leads.some((lead) => lead.close_outcome === 'won' || lead.close_outcome === 'lost')) {
+    const closedAt = Math.max(...leads.map((lead) => new Date(lead.closed_at || 0).getTime()));
     const restarted = await CampaignEvent.findOne({ campaign_id: row.campaign_key, email: row.email, kind: 'restarted', detail: 'admin' }).sort({ createdAt: -1 }).select('createdAt occurred_at').lean();
     const restartedAt = restarted ? new Date(restarted.occurred_at || restarted.createdAt).getTime() : 0;
-    if (!restartedAt || restartedAt < new Date(lead.closed_at || 0).getTime()) return 'stop';
+    if (!restartedAt || restartedAt < closedAt) return 'stop';
   }
-  const recent = (lead.guide_emails || []).some((item) => {
-    const at = new Date(item.sent_at || item.queued_at || 0).getTime();
-    return at && now.getTime() - at < 7 * 24 * 60 * 60 * 1000;
-  });
-  return recent ? 'pause' : null;
+  if (leads.some((lead) => lead.pipeline_stage === 'calling' || lead.voice_outcome === 'callback')) return 'pause';
+  const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  if (leads.some((lead) => (lead.pipeline_stage === 'ready' || ['interested', 'plan_recommended'].includes(lead.voice_outcome)) && new Date(lead.voice_outcome_at || 0).getTime() > weekAgo)) return 'pause';
+  return null;
 }
 
 export async function sendDueCampaignBatch(now = new Date()) {
@@ -160,7 +158,7 @@ export async function sendDueCampaignBatch(now = new Date()) {
       row.stop_reason = '';
     }
     const holdReason = holdReasons.has(address) ? holdReasons.get(address) : await campaignHoldReason(row.email, now, { roleOverlap: false, weeklySameDay: true });
-    const sales = await salesBlock(row, now);
+    const sales = await salesBlock(row);
     if (sales === 'stop') {
       row.status = 'stopped';
       row.stop_reason = 'sales';
@@ -170,7 +168,7 @@ export async function sendDueCampaignBatch(now = new Date()) {
     if (sales === 'pause') {
       row.next_send_at = new Date(now.getTime() + 24 * 60 * 60 * 1000);
       row.held = true;
-      row.stop_reason = 'Waiting because a sales email was sent in the last 7 days.';
+      row.stop_reason = 'Waiting while sales is in conversation.';
       await row.save();
       continue;
     }
@@ -368,6 +366,12 @@ async function runCampaignTick() {
     await runScheduledCampaigns(now).catch((error) => logger.warn('Scheduled campaign launches failed', { message: error?.message }));
     await runWeeklySchedule(now).catch((error) => logger.warn('Weekly schedule failed', { message: error?.message }));
     await runSubscriptionRenewal(now).catch((error) => logger.warn('Subscription renewal campaign failed', { message: error?.message }));
+    await import('../admin/salesCallQueueService.js')
+      .then((mod) => mod.dispatchDueApprovedCalls({ now }))
+      .catch((error) => logger.warn('Sales call queue dispatch failed', { message: error?.message }));
+    await import('../proChat/callResultSync.js')
+      .then((mod) => mod.resumeHeldRoleEmails(now))
+      .catch((error) => logger.warn('Held campaign emails were not resumed', { message: error?.message }));
     if (!lifecycleAt || now.getTime() - new Date(lifecycleAt).getTime() >= LIFECYCLE_MS - 30 * 1000) {
       const lifecycle = await runCampaignLifecycle(now, Date.now() + 25 * 1000, lifecycleStep);
       lifecycleStep = lifecycle?.nextStep || 0;

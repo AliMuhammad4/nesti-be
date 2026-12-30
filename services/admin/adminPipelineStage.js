@@ -61,6 +61,8 @@ export function resolveAdminPipelineStage(row) {
   if (row?.close_outcome === 'lost') return 'closed';
   if (row?.close_outcome === 'won') return 'ready';
   const stored = text(row?.pipeline_stage);
+  if (stored === 'ready_to_call') return 'new';
+  if (stored === 'meeting_qualified') return 'ready';
   if (ADMIN_PIPELINE_STAGES.includes(stored)) return stored;
   return deriveAdminPipelineStage(row);
 }
@@ -81,9 +83,9 @@ export function recommendedAdminLeadAction(row) {
   }
   if (row?.close_outcome === 'lost' || row?.voice_outcome === 'declined') {
     return {
-      title: 'Continue nurture',
-      timing: 'Do not place another immediate sales call',
-      detail: 'Respect their timing. Send requested information and call again only if they ask or agree to a follow-up.',
+      title: 'Keep them in their campaign',
+      timing: 'No immediate sales call',
+      detail: 'Let the role campaign keep in touch. Call back only if they ask or agree to a follow-up, or when they reach the Ready to Call list.',
     };
   }
   if (row?.voice_outcome === 'callback') {

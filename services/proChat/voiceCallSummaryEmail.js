@@ -1,10 +1,8 @@
 import ClientProfile from '../../models/ClientProfile.js';
-import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import ProfessionalCall from '../../models/ProfessionalCall.js';
 import { supportEmail } from '../../constants/support.js';
 import { isResendConfigured } from '../../utils/sendEmail.js';
 import { enqueueEmail } from '../email/emailDeliveryService.js';
-import { salesLeadUnsubscribeUrl } from '../nurture/nurtureUnsubscribe.js';
 import { EMAIL_GREEN_CTA_STYLE, renderBrandedEmailShell } from '../email/emailTheme.js';
 import { escapeHtml } from '../email/userLifecycleEmails.js';
 import { painConnections, planPriceText } from './salesPipeline.js';
@@ -53,12 +51,6 @@ async function recipientFor(call) {
   const type = text(call?.voice_target_type);
   const id = text(call?.voice_target_id);
   if (!id) return null;
-  if (type === 'sales') {
-    const inquiry = await EnterpriseInquiry.findById(id).select('email full_name email_opted_out').lean();
-    return inquiry?.email
-      ? { email: text(inquiry.email), firstName: text(inquiry.full_name).split(/\s+/)[0], optedOut: Boolean(inquiry.email_opted_out) }
-      : null;
-  }
   if (type === 'client') {
     const client = await ClientProfile.findById(id).populate('user_id', 'email first_name').lean();
     const user = client?.user_id;
@@ -72,29 +64,11 @@ export async function sendVoiceCallSummary({ callId, pipeline }) {
   if (!isResendConfigured()) return { sent: false, reason: 'email not configured' };
   const call = await ProfessionalCall.findById(callId).select('voice_target_type voice_target_id voice_checkout_url').lean();
   if (!call || call.voice_target_type === 'test') return { sent: false, reason: 'not a live call' };
+  if (call.voice_target_type === 'sales') return { sent: false, reason: 'sales_summary_removed' };
   const to = await recipientFor(call);
   if (!to?.email) return { sent: false, reason: 'no email on file' };
-  if (to.optedOut) return { sent: false, reason: 'unsubscribed' };
-  const sales = call.voice_target_type === 'sales';
-  const message = renderVoiceCallSummary({ firstName: to.firstName, pipeline, checkoutUrl: text(call.voice_checkout_url), unsubscribeUrl: sales ? salesLeadUnsubscribeUrl(call.voice_target_id) : '' });
+  const message = renderVoiceCallSummary({ firstName: to.firstName, pipeline, checkoutUrl: text(call.voice_checkout_url) });
   const key = `ravi-call-summary:${callId}`;
-  const guideEmail = {
-    to_email: to.email,
-    subject: message.subject,
-    body: message.text,
-    type: 'automatic',
-    status: 'queued',
-    plan_cards: [],
-    idempotency_key: key,
-    queued_at: new Date(),
-    sent_at: null,
-  };
-  if (sales) {
-    await EnterpriseInquiry.updateOne(
-      { _id: call.voice_target_id, 'guide_emails.idempotency_key': { $ne: key } },
-      { $push: { guide_emails: guideEmail } },
-    );
-  }
   let result;
   try {
     result = await enqueueEmail({
@@ -104,25 +78,10 @@ export async function sendVoiceCallSummary({ callId, pipeline }) {
       htmlMessage: message.html,
       source: 'ravi_call_summary',
       idempotencyKey: key,
-      inquiryId: sales ? text(call.voice_target_id) : '',
       callId: text(callId),
     });
   } catch (error) {
-    if (sales) {
-      await EnterpriseInquiry.updateOne(
-        { _id: call.voice_target_id },
-        { $set: { 'guide_emails.$[email].status': 'failed', 'guide_emails.$[email].failure_reason': 'This email was not queued.' } },
-        { arrayFilters: [{ 'email.idempotency_key': key }] },
-      ).catch(() => {});
-    }
     throw error;
-  }
-  if (sales && result?.alreadySent) {
-    await EnterpriseInquiry.updateOne(
-      { _id: call.voice_target_id },
-      { $set: { 'guide_emails.$[email].status': 'sent', 'guide_emails.$[email].failure_reason': '' } },
-      { arrayFilters: [{ 'email.idempotency_key': key }] },
-    );
   }
   return { sent: Boolean(result?.queued || result?.alreadySent), queued: Boolean(result?.queued) };
 }

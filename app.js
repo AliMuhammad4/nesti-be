@@ -35,7 +35,6 @@ import proChatRoutes from './routes/proChatRoutes.js';
 import publicProfileRoutes from './routes/publicProfileRoutes.js';
 import professionalDashboardRoutes from './routes/professionalDashboardRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
-import twilioWebhookRoutes from './routes/twilioWebhookRoutes.js';
 import { configureR2 } from './services/media/r2Client.js';
 
 configureR2();
@@ -74,11 +73,9 @@ app.use(
   resendWebhookRoutes
 );
 
-app.use(
-  '/api/webhooks/twilio',
-  express.urlencoded({ extended: false }),
-  twilioWebhookRoutes,
-);
+app.use('/api/webhooks/twilio', express.urlencoded({ extended: false }), (_req, res) => {
+  res.status(410).json({ success: false, message: 'The old Twilio voice webhook is turned off.' });
+});
 
 app.use(express.json());
 

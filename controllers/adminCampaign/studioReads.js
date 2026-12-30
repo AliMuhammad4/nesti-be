@@ -1,4 +1,5 @@
 import logger from '../../utils/logger.js';
+import { clearCatalogCache } from '../../services/campaign/campaignCatalog.js';
 import { clearLifecycleSnapshots } from '../../services/campaign/lifecycleAdmin/lifecycleData.js';
 import { clearRenewalSnapshots } from '../../services/campaign/subscriptionRenewal.js';
 import { adminCampaignList, adminCampaignOverview } from './overviewController.js';
@@ -52,6 +53,17 @@ function readKey(path, query) {
 // marked `refreshing`, while a new one loads. Only for handlers that read query and params alone.
 export function studioRead(handler) {
   return async (req, res) => {
+    if (handler === adminCampaignOverview) {
+      const { overviewSnapshotKey, readSnapshot } = await import('../../services/admin/adminReadSnapshot.js');
+      const snapshotKey = overviewSnapshotKey(req.query || {});
+      if (snapshotKey) {
+        const served = await readSnapshot(snapshotKey, async () => {
+          const captured = await runHandler(handler, { query: { ...req.query }, params: { ...req.params } });
+          return captured.status === 200 ? captured.body : null;
+        });
+        if (served.body) return res.json(served.body);
+      }
+    }
     const input = { query: { ...req.query }, params: { ...req.params } };
     const key = readKey(req.path, input.query);
     let entry = entries.get(key);
@@ -80,6 +92,8 @@ export function studioRead(handler) {
 // A load that started before the clear keeps its own detached entry, so it cannot put old data back.
 export function clearStudioReads() {
   entries.clear();
+  void import('../../services/admin/adminReadSnapshot.js').then((mod) => mod.scheduleSnapshotRefresh()).catch(() => {});
+  clearCatalogCache();
   clearLifecycleSnapshots();
   clearRenewalSnapshots();
 }

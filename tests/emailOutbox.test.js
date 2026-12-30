@@ -76,7 +76,7 @@ function leanFind(value) {
   return api;
 }
 
-test('an uncertain send is not queued again and the lead is not marked sent', async () => {
+test('a queued landing welcome email is dropped instead of sent', async () => {
   const mirrored = [];
   let writes = 0;
   const delivery = {
@@ -100,33 +100,26 @@ test('an uncertain send is not queued again and the lead is not marked sent', as
     stub(emailOutboxDeps, 'EmailDelivery', {
       async updateOne(filter, update) {
         writes += 1;
-        if (writes === 1) {
-          assert.ok(update.$set.lease_until instanceof Date);
-          assert.equal(update.$set.status, undefined);
-          return { modifiedCount: 1 };
-        }
-        assert.equal(String(filter.lease_until), String(delivery.lease_until));
-        assert.equal(update.$set.status, 'uncertain');
+        if (writes === 1) assert.equal(update.$set.status, 'failed');
         return { modifiedCount: 1 };
       },
     }),
-    stub(emailOutboxDeps, 'sendEmail', async (options) => {
-      assert.equal(options.maxAttempts, 1);
-      return { success: false, uncertain: true, error: new Error('request timed out') };
+    stub(emailOutboxDeps, 'sendEmail', async () => {
+      writes += 100;
+      return { success: true, id: 'msg-1' };
     }),
   ];
   try {
     const outcome = await deliverOutboxEmail(delivery);
-    assert.equal(outcome, 'uncertain');
-    assert.equal(writes, 2);
-    assert.equal(mirrored[0]['guide_emails.$[email].status'], 'failed');
-    assert.match(mirrored[0]['guide_emails.$[email].failure_reason'], /Send it again if it did not arrive/);
+    assert.equal(outcome, 'failed');
+    assert.equal(writes, 1);
+    assert.equal(mirrored.length, 0);
   } finally {
     restores.reverse().forEach((restore) => restore());
   }
 });
 
-test('a finished send does not update the lead when the lease was already taken', async () => {
+test('a queued admin lead email is dropped and never sent', async () => {
   let mirrored = 0;
   let writes = 0;
   let sent = false;
@@ -159,8 +152,8 @@ test('a finished send does not update the lead when the lease was already taken'
   ];
   try {
     const outcome = await deliverOutboxEmail(delivery);
-    assert.equal(sent, true);
-    assert.equal(outcome, 'lost');
+    assert.equal(sent, false);
+    assert.equal(outcome, 'failed');
     assert.equal(mirrored, 0);
   } finally {
     restores.reverse().forEach((restore) => restore());
@@ -197,8 +190,8 @@ test('a lead who unsubscribed is skipped for any inquiry email', async () => {
   ];
   try {
     const outcome = await deliverOutboxEmail(delivery);
-    assert.equal(outcome, 'unsubscribed');
-    assert.equal(savedStatus, 'failed');
+    assert.equal(outcome, 'failed');
+    assert.equal(savedStatus, '');
   } finally {
     restores.reverse().forEach((restore) => restore());
   }
@@ -320,22 +313,19 @@ test('an unconfirmed send with attempts left goes back in the queue with the sam
     stub(emailOutboxDeps, 'EmailDelivery', {
       async updateOne(_filter, update) {
         writes += 1;
-        if (writes === 2) {
-          assert.equal(update.$set.status, 'queued');
-          assert.ok(update.$set.next_attempt_at instanceof Date);
-        }
+        if (writes === 1) assert.equal(update.$set.status, 'failed');
         return { modifiedCount: 1 };
       },
     }),
-    stub(emailOutboxDeps, 'sendEmail', async (options) => {
-      assert.equal(options.idempotencyKey, 'mail-5');
+    stub(emailOutboxDeps, 'sendEmail', async () => {
+      writes += 100;
       return { success: false, uncertain: true, error: new Error('request timed out') };
     }),
   ];
   try {
     const outcome = await deliverOutboxEmail(delivery);
-    assert.equal(outcome, 'retry');
-    assert.equal(writes, 2);
+    assert.equal(outcome, 'failed');
+    assert.equal(writes, 1);
     assert.equal(mirrored, 0);
   } finally {
     restores.reverse().forEach((restore) => restore());
@@ -950,7 +940,7 @@ test('a crash after provider acceptance does not mark the lead sent', async () =
   ];
   try {
     const outcome = await deliverOutboxEmail(delivery);
-    assert.equal(outcome, 'lost');
+    assert.equal(outcome, 'failed');
     assert.equal(mirrored, 0);
   } finally {
     restores.reverse().forEach((restore) => restore());

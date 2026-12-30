@@ -102,7 +102,7 @@ export function agentVoice(value) {
 }
 
 export function spokenGreeting() {
-  return 'Hi, I am Ravi from Nesti, and I am glad we connected. People use Nesti to track the goal, plan the money, and get matched with the right professional. What are you hoping to get done?';
+  return 'Hi, I am Ravi, Nesti’s AI assistant, and I am glad we connected. People use Nesti to track the goal, plan the money, and get matched with the right professional. What are you hoping to get done?';
 }
 
 function xmlEscape(value) {
@@ -150,7 +150,15 @@ async function clientPipelineLeadIds(userId) {
 async function askedNotToCall(targetType, targetId) {
   try {
     const found = await ProfessionalCall.exists({ voice_target_type: targetType, voice_target_id: String(targetId), 'voice_pipeline.do_not_call': true });
-    return Boolean(found);
+    if (found) return true;
+    if (targetType !== 'sales') return false;
+    const inquiry = await EnterpriseInquiry.findById(targetId).select('email phone voice_pipeline.do_not_call').lean();
+    if (inquiry?.voice_pipeline?.do_not_call) return true;
+    const match = [];
+    if (text(inquiry?.email)) match.push({ email: new RegExp(`^\\s*${text(inquiry.email).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') });
+    if (text(inquiry?.phone)) match.push({ phone: text(inquiry.phone) });
+    if (!match.length) return false;
+    return Boolean(await EnterpriseInquiry.exists({ $or: match, 'voice_pipeline.do_not_call': true }));
   } catch {
     return false;
   }
@@ -336,6 +344,30 @@ function earlyDialResult(dialing) {
   });
 }
 
+function unansweredReason(reason) {
+  return /rang (for \d+ seconds )?without an answer|hung up before answering|was not answered/i.test(text(reason));
+}
+
+async function savePhoneCallResult(callId, reason) {
+  const call = await ProfessionalCall.findById(callId).select('voice_target_type voice_target_id voice_outcome voice_practice').lean();
+  if (!call || call.voice_target_type !== 'sales' || call.voice_practice || call.voice_outcome) return;
+  const unanswered = unansweredReason(reason);
+  const outcome = unanswered ? 'no_answer' : '';
+  if (outcome) {
+    await ProfessionalCall.updateOne(
+      { _id: callId, voice_outcome: { $in: ['', null] } },
+      { $set: { voice_outcome: outcome, voice_outcome_at: new Date(), voice_outcome_note: text(reason).slice(0, 240) } },
+    );
+  }
+  const { syncCallResult } = await import('./callResultSync.js');
+  await syncCallResult({
+    callId,
+    inquiryId: call.voice_target_id,
+    outcome: unanswered ? 'no_answer' : 'dial_failed',
+    note: reason,
+  }).catch(() => {});
+}
+
 function watchPhoneDial({ callId, roomName, dialing, answered }) {
   const endUnanswered = async (reason) => {
     const message = text(reason).slice(0, 500);
@@ -343,6 +375,7 @@ function watchPhoneDial({ callId, roomName, dialing, answered }) {
       { _id: callId, status: { $in: ['connecting', 'ringing'] } },
       { $set: { ...terminalVoiceUpdate({}), transcription_error_message: message } },
     ).then((result) => Boolean(result?.modifiedCount)).catch(() => false);
+    if (ended) void savePhoneCallResult(callId, message);
     if (ended || !message) return ended;
     if (/rang (for \d+ seconds )?without an answer|hung up before answering|was not answered/i.test(message)) return false;
     await ProfessionalCall.updateOne(
@@ -385,9 +418,6 @@ export async function startAdminVoiceCall({
   sip,
 }) {
   if (!['lead', 'client', 'sales'].includes(targetType)) return fail(400, 'Invalid voice target');
-  if (transcriptionConsent !== true) {
-    return fail(400, 'Recording and transcription consent is required');
-  }
   if (!phoneCallingReady()) {
     logPhoneFailure('Phone calling is not set up yet. The LiveKit outbound trunk id is missing.');
     return fail(503, 'Phone calling is not set up yet');
@@ -403,6 +433,42 @@ export async function startAdminVoiceCall({
   const loaded = await loadTarget({ targetType, targetId });
   if (loaded.error) return loaded.error;
   if (await askedNotToCall(targetType, targetId)) return fail(409, 'This contact asked not to be called again');
+  if (targetType === 'sales') {
+    const inquiry = await EnterpriseInquiry.findById(targetId).lean();
+    const { evaluateReadyToCallEligibility } = await import('../admin/salesCallQueueService.js');
+    const gate = await evaluateReadyToCallEligibility(inquiry, { skipCooldown: true });
+    const phoneBlocks = {
+      do_not_call: 'This lead asked not to be called.',
+      test_record: 'This is a test lead, so calls are turned off.',
+      missing_phone: 'No phone number is saved for this lead.',
+      closed_won: 'This lead already joined, so calls are turned off.',
+      closed: 'This lead is closed, so calls are turned off.',
+      paid_subscriber: 'This lead already has a subscription, so calls are turned off.',
+    };
+    if (!gate.eligible && phoneBlocks[gate.reason]) {
+      return fail(409, phoneBlocks[gate.reason], { reason: gate.reason });
+    }
+    if (!inquiry?.call_permission?.allowed) {
+      const permissionPhone = gate.phone || normalizeE164(loaded.phone) || '';
+      await EnterpriseInquiry.updateOne(
+        { _id: inquiry._id },
+        { $set: { call_permission: { allowed: true, phone: permissionPhone, source: 'admin', wording: 'Call by phone started by an admin.', at: new Date(), admin_id: actorUser?._id || actorUser?.id || null } } },
+      );
+    }
+    await recordAdminAudit({
+      actorUserId: actorUser?._id || actorUser?.id || null,
+      action: 'sales.voice.phone_call',
+      targetType: 'sales_lead',
+      targetId: String(targetId),
+      meta: {
+        approved_by: String(actorUser?._id || actorUser?.id || ''),
+        approved_at: new Date().toISOString(),
+        consent_source: 'admin_click',
+        transcription_consent: true,
+        dispatched: Boolean(dispatch),
+      },
+    });
+  }
   const destination = normalizeE164(toPhone) || normalizeE164(loaded.phone);
   if (!destination) {
     logPhoneFailure('A destination phone number is required. The saved number is missing or not a full international number.');
@@ -519,7 +585,7 @@ export async function startAdminVoiceCall({
       { $set: { status: 'active', started_at: new Date(), invited_at: new Date() } },
     );
   }
-  if (targetType === 'sales') {
+  if (targetType === 'sales' && early?.pending !== true) {
     await EnterpriseInquiry.updateOne(
       { _id: targetId, status: 'pending' },
       { $set: { status: 'contacted' } },
@@ -637,6 +703,7 @@ export async function startAdminLiveKitVoice({ actorUser, targetType, targetId, 
     provider: CALL_PROVIDERS.LIVEKIT,
     voice_target_type: targetType,
     voice_target_id: String(targetId),
+    voice_practice: targetType === 'sales',
     voice_to_phone: loaded.phone || '',
     voice_lead_ids: loaded.leadIds || [],
     voice_agent_voice: agentVoice(voice),

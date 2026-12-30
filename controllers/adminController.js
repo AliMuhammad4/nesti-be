@@ -84,9 +84,12 @@ import {
   generateLandingChatFaqsService,
   landingChatPreviewService,
 } from '../services/admin/adminLandingChatService.js';
-import { deleteAdminSalesLeadService, getAdminSalesLeadService, listAdminSalesPipelineService, moveAdminLeadStageService, updateAdminSalesLeadRoleService } from '../services/admin/adminSalesPipelineService.js';
+import { deleteAdminSalesLeadService, deleteBouncedSalesLeadsService, getAdminSalesLeadService, listAdminSalesPipelineService, moveAdminLeadStageService, updateAdminSalesLeadRoleService } from '../services/admin/adminSalesPipelineService.js';
+import { decideSalesCallQueueService, listSalesCallQueueService, pauseSalesCallListService } from '../services/admin/salesCallQueueService.js';
+import { addSalesLeadToCampaignService } from '../services/admin/salesLeadCampaignService.js';
+import { salesLeadCallLinkService, saveAdminCallPermissionService } from '../services/admin/callPermissionService.js';
 import { readNurtureFollowupState, saveNurtureFollowupEnabled } from '../jobs/nurtureFollowupJob.js';
-import { closeAdminLeadService, draftAdminLeadEmailService, insightAdminLeadService, saveAdminLeadEmailDraftService, sendAdminLeadEmailService } from '../services/admin/adminLeadGuideEmailService.js';
+import { closeAdminLeadService, insightAdminLeadService } from '../services/admin/adminLeadGuideEmailService.js';
 import { sendStoredFile } from '../utils/fileResponse.js';
 import { adminVoiceSalesAnalyticsService } from '../services/admin/voiceSalesAnalyticsService.js';
 
@@ -364,14 +367,18 @@ export const adminListSalesPipeline = handle((req) => listAdminSalesPipelineServ
 export const adminGetNurtureFollowup = handle(() => readNurtureFollowupState());
 export const adminSetNurtureFollowup = handle((req) => saveNurtureFollowupEnabled(req.body?.enabled));
 export const adminGetSalesLead = handle((req) => getAdminSalesLeadService(req.params.id, req.query || {}));
-export const adminDraftSalesLeadEmail = handle((req) => draftAdminLeadEmailService(req.params.id, req.body || {}));
-export const adminSaveSalesLeadEmailDraft = handle((req) => saveAdminLeadEmailDraftService(req.params.id, req.body || {}));
-export const adminSendSalesLeadEmail = handle((req) => sendAdminLeadEmailService(req.params.id, req.body));
 export const adminInsightSalesLead = handle((req) => insightAdminLeadService(req.params.id));
 export const adminCloseSalesLead = handle((req) => closeAdminLeadService(req.params.id, req.body));
 export const adminMoveSalesLeadStage = handle((req) => moveAdminLeadStageService(req.params.id, req.body));
 export const adminUpdateSalesLeadRole = handle((req) => updateAdminSalesLeadRoleService(req.params.id, req.body));
+export const adminDecideSalesCallQueue = handle((req) => decideSalesCallQueueService(req.params.id, req.body, req.user));
+export const adminListSalesCallQueue = handle(() => listSalesCallQueueService());
+export const adminPauseSalesCallList = handle((req) => pauseSalesCallListService(req.body || {}, req.user));
+export const adminAddSalesLeadToCampaign = handle((req) => addSalesLeadToCampaignService(req.params.id, req.body || {}, req.user));
+export const adminSalesLeadCallLink = handle((req) => salesLeadCallLinkService(req.params.id));
+export const adminSaveSalesLeadCallPermission = handle((req) => saveAdminCallPermissionService(req.params.id, req.body || {}, req.user));
 export const adminDeleteSalesLead = handle((req) => deleteAdminSalesLeadService(req.params.id));
+export const adminDeleteBouncedSalesLeads = handle((req) => deleteBouncedSalesLeadsService(req.body || {}, req.user));
 export const adminGetLandingChatSettings = handle((req) => adminGetLandingChatSettingsService(req.user));
 export const adminSaveLandingChatSettings = handle((req) => adminSaveLandingChatSettingsService(req.body, req.user));
 export const adminPreviewLandingChat = handle((req) => landingChatPreviewService(req.body, req.user));

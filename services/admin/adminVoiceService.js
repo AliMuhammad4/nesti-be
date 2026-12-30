@@ -41,6 +41,7 @@ function serializeCall(call) {
     voice_outcome_plan: call.voice_outcome_plan || '',
     voice_outcome_note: call.voice_outcome_note || '',
     voice_outcome_at: call.voice_outcome_at || null,
+    practice: Boolean(call.voice_practice),
     minutes_status: call.minutes_status,
     transcript_segment_count: call.transcript_segment_count || 0,
     transcription_error_code: call.transcription_error_code || '',

@@ -246,12 +246,17 @@ export async function processMinutesForCall(call) {
       transcription_status: call.transcription_status || 'completed',
       minutes_status: 'ready',
     });
-    if (call?.voice_target_type === 'sales' && call?.voice_target_id) {
+    if (call?.voice_target_type === 'sales' && call?.voice_target_id && !call.voice_practice) {
       void import('../admin/adminLeadGuideEmailService.js')
-        .then((mod) => mod.queueAdminLeadFollowUp(call.voice_target_id, { source: 'minutes' }))
+        .then((mod) => mod.queueAdminLeadInsights(call.voice_target_id, { source: 'minutes' }))
         .catch((error) => {
-          logger.warn('Sales lead draft was not refreshed from the minutes', { call_id: text(call._id), message: error?.message });
+          logger.warn('Sales lead insights were not refreshed from the minutes', { call_id: text(call._id), message: error?.message });
         });
+      if (!call.voice_outcome && !call.voice_practice) {
+        void import('./callResultSync.js')
+          .then((mod) => mod.syncCallResult({ callId: call._id, inquiryId: call.voice_target_id, outcome: 'needs_review' }))
+          .catch(() => {});
+      }
     }
     return true;
   } catch (error) {

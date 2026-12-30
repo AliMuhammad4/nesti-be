@@ -1,7 +1,7 @@
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import logger from '../../utils/logger.js';
-import { notifyAdminsOfAdminLead, sendLandingThanksEmail } from '../chat/nestiLanding/notifyAdminsOfLandingLead.js';
-import { queueAdminLeadFollowUp } from './adminLeadGuideEmailService.js';
+import { notifyAdminsOfAdminLead } from '../chat/nestiLanding/notifyAdminsOfLandingLead.js';
+import { queueAdminLeadInsights } from './adminLeadGuideEmailService.js';
 import { emitAdminPlatformLead } from '../realtime/workspaceSocket.js';
 import { reopenNurtureLead } from './adminPipelineStage.js';
 import {
@@ -9,12 +9,12 @@ import {
   newsletterUnsubscribeUrl,
   sendNewsletterWelcomeEmail,
 } from './newsletterMail.js';
+import { queueAutoEnrollNewLead } from './salesLeadCampaignService.js';
 import NewsletterSubscriber from '../../models/NewsletterSubscriber.js';
 
 export const directInquiryDeps = {
   notifyAdminsOfAdminLead,
-  sendLandingThanksEmail,
-  queueAdminLeadFollowUp,
+  queueAdminLeadInsights,
   sendNewsletterWelcomeEmail,
 };
 
@@ -120,7 +120,7 @@ async function saveDirectInquiry({ email, phone, fullName, topic, note, input })
     }).catch((error) => {
       logger.warn('Returning direct query was not announced', { error: error?.message });
     });
-    directInquiryDeps.queueAdminLeadFollowUp(nurture._id);
+    directInquiryDeps.queueAdminLeadInsights(nurture._id, { source: 'inquiry' });
     return nurture;
   }
   const inquiry = await EnterpriseInquiry.create({
@@ -145,16 +145,7 @@ async function saveDirectInquiry({ email, phone, fullName, topic, note, input })
   }).catch((error) => {
     logger.warn('Direct query was not announced', { error: error?.message });
   });
-  directInquiryDeps.queueAdminLeadFollowUp(inquiry._id);
-  if (email) {
-    await directInquiryDeps.sendLandingThanksEmail({
-      email,
-      name: fullName,
-      idempotencyKey: `direct_inquiry_thanks:${String(inquiry._id)}`,
-      inquiryId: String(inquiry._id),
-    }).catch((error) => {
-      logger.warn('Direct inquiry thank-you email was not sent', { error: error?.message, inquiry_id: String(inquiry._id) });
-    });
-  }
+  directInquiryDeps.queueAdminLeadInsights(inquiry._id, { source: 'inquiry' });
+  queueAutoEnrollNewLead(inquiry);
   return inquiry;
 }

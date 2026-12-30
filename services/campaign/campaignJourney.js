@@ -123,7 +123,19 @@ async function settlePaidUser(userId, amountCents) {
   await CheckoutIntent.updateMany({ user_id: userId, status: 'open' }, { $set: { status: amountCents > 0 ? 'paid' : 'closed' } });
   if (amountCents <= 0) return;
   const user = await User.findById(userId).select('email').lean();
-  if (user?.email) await stopJourneys(user.email, { paid: true });
+  if (user?.email) {
+    await stopJourneys(user.email, { paid: true });
+    const { stopAcquisitionOnConversion } = await import('../admin/salesCallQueueService.js');
+    await stopAcquisitionOnConversion(user.email, 'paid').catch(() => {});
+    const EnterpriseInquiry = (await import('../../models/EnterpriseInquiry.js')).default;
+    const normAddr = String(user.email).trim().toLowerCase();
+    await EnterpriseInquiry.updateMany(
+      { email: new RegExp('^\\s*' + normAddr.replace(/[.*+?^$()|[\]\\]/g, '\\$&') + '\\s*$', 'i'), close_outcome: { $ne: 'won' } },
+      { $set: { close_outcome: 'won', closed_at: new Date(), status: 'resolved', 'call_queue.status': 'cancelled' } },
+    ).catch(() => {});
+    await import('../admin/salesPipelineVersion.js').then((mod) => mod.bumpSalesPipelineVersion()).catch(() => {});
+    await import('../admin/adminSalesPipelineService.js').then((mod) => mod.clearSalesPipelineCache()).catch(() => {});
+  }
 }
 
 async function revenueKind(userId, amountCents, billingReason, paidAt) {

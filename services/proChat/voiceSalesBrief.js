@@ -207,7 +207,7 @@ export function briefKey(role) {
 // "Homepage chat" is a placeholder company, not a person's workplace.
 export function salesCompany(value) {
   const company = text(value);
-  if (!company || /^homepage chat$/i.test(company)) return '';
+  if (!company || /^homepage chat$/i.test(company) || /^campaign contact$/i.test(company)) return '';
   return company;
 }
 
@@ -225,7 +225,27 @@ export function salesCallerRole(inquiry, user) {
 }
 
 export function salesCallerNote(inquiry) {
-  return [salesCompany(inquiry?.company_name), text(inquiry?.city), text(inquiry?.message)].filter(Boolean).join('. ');
+  const message = text(inquiry?.message);
+  const placeholder = /^(Imported from a campaign list\.|Moved from a campaign contact\.|Engaged with a campaign email\.|Campaign contact)$/i.test(message)
+    || /^campaign contact$/i.test(text(inquiry?.company_name));
+  return [salesCompany(inquiry?.company_name), text(inquiry?.city), placeholder ? '' : message].filter(Boolean).join('. ');
+}
+
+async function campaignContextNote(inquiry) {
+  const email = text(inquiry?.email).toLowerCase();
+  if (!email) return '';
+  const EmailCampaignEnrollment = (await import('../../models/EmailCampaignEnrollment.js')).default;
+  const CampaignEvent = (await import('../../models/CampaignEvent.js')).default;
+  const enrollment = await EmailCampaignEnrollment.findOne({ email, ...(inquiry.campaign_id ? { campaign_key: inquiry.campaign_id } : {}) }).sort({ updatedAt: -1 }).select('campaign_key role step_index').lean();
+  if (!enrollment) return '';
+  const sent = await CampaignEvent.findOne({ email, campaign_id: enrollment.campaign_key, kind: 'sent' }).sort({ createdAt: -1 }).select('step_id').lean();
+  const role = text(enrollment.role || inquiry.interest_role);
+  return [
+    `Nesti has been emailing them about the ${enrollment.campaign_key.replaceAll('_', ' ')} campaign`,
+    sent?.step_id ? `the latest email topic was ${sent.step_id}` : '',
+    role ? `their role is ${role}` : '',
+    'Do not say you saw them click.',
+  ].filter(Boolean).join('. ');
 }
 
 export function salesCallerFrom(inquiry, user) {
@@ -236,6 +256,8 @@ export function salesCallerFrom(inquiry, user) {
     userId,
     role: salesCallerRole(inquiry, user),
     kind: 'professional',
+    email: text(inquiry?.email || user?.email),
+    campaignId: text(inquiry?.campaign_id),
   };
 }
 
@@ -628,13 +650,15 @@ export async function loadCaller(call) {
     };
   }
   if (type === 'sales') {
-    const inquiry = await EnterpriseInquiry.findById(id).select('full_name company_name message user_id email city source interest_role').lean();
+    const inquiry = await EnterpriseInquiry.findById(id).select('full_name company_name message user_id email city source interest_role campaign_id').lean();
     let user = null;
     if (inquiry?.user_id) user = await User.findById(inquiry.user_id).select('first_name last_name role email').lean();
     if (!user && text(inquiry?.email)) {
       user = await User.findOne({ email: text(inquiry.email).toLowerCase() }).collation({ locale: 'en', strength: 2 }).select('first_name last_name role email').lean();
     }
-    return salesCallerFrom(inquiry, user);
+    const caller = salesCallerFrom(inquiry, user);
+    const campaignNote = await campaignContextNote(inquiry).catch(() => '');
+    return { ...caller, note: [caller.note, campaignNote].filter(Boolean).join('. ') };
   }
   const lead = await LeadMatch.findById(id).select('lead_profile_id').lean();
   const profile = lead?.lead_profile_id
@@ -664,9 +688,14 @@ function professionalPlanKey(planLabel) {
   return 'standard';
 }
 
-export async function prepareSignupLink({ kind, userId, planLabel }) {
+export async function prepareSignupLink({ kind, userId, planLabel, campaignId = '' }) {
   const fallback = { spoken: 'A specialist will send the next step.', url: '' };
-  if (!text(userId)) return fallback;
+  if (!text(userId)) {
+    const { absoluteAppUrl } = await import('../email/publicAppOrigin.js');
+    const path = kind === 'client' ? '/clients' : '/sign-up';
+    const url = absoluteAppUrl(campaignId ? `${path}?campaign_id=${encodeURIComponent(campaignId)}` : path);
+    return url ? { spoken: 'The signup link is ready.', url } : fallback;
+  }
   try {
     if (kind === 'client') {
       const session = await createClientCheckoutSession(userId, clientTier(planLabel));

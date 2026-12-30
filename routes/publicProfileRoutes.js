@@ -190,16 +190,6 @@ router.get('/email/click', async (req, res) => {
         kind: 'clicked',
         link,
       }).catch(() => {});
-      const hot = link === 'paid' || /checkout|pricing|billing|demo/.test(String(data.path || ''));
-      if (hot) {
-        const EnterpriseInquiry = (await import('../models/EnterpriseInquiry.js')).default;
-        await EnterpriseInquiry.updateMany({ email }, { $set: {
-          campaign_sales_ready: true,
-          campaign_id: data.campaign_id || '',
-          campaign_step: data.step_id || '',
-          campaign_variant: data.variant || '',
-        } }).catch(() => {});
-      }
       if (data.campaign_id) {
         await EmailCampaignEnrollment.updateOne(
           { campaign_key: data.campaign_id, email },
@@ -306,6 +296,18 @@ router.post('/email/storefront-view', optionalAuth, async (req, res) => {
   } catch {
     return res.json({ success: true, data: { tracked: false } });
   }
+});
+
+router.get('/call-request', async (req, res) => {
+  const { readCallRequestService } = await import('../services/admin/callPermissionService.js');
+  const result = await readCallRequestService(req.query.token);
+  return res.status(result.status).json(result.body);
+});
+
+router.post('/call-request', async (req, res) => {
+  const { saveCallRequestService } = await import('../services/admin/callPermissionService.js');
+  const result = await saveCallRequestService(req.body || {});
+  return res.status(result.status).json(result.body);
 });
 
 router.get('/email/contact', async (req, res) => {

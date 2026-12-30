@@ -17,7 +17,7 @@ const TRACKED = {
   'email.complained': 'complained',
 };
 
-function verifySignature(raw, req) {
+export function verifySignature(raw, req) {
   const secret = String(process.env.RESEND_WEBHOOK_SECRET || '').trim();
   if (!secret) return process.env.NODE_ENV !== 'production';
   const id = req.get('svix-id');

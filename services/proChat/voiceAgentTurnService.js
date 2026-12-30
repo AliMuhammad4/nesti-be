@@ -65,7 +65,7 @@ export function normalizeSuggestions(raw, { callId, targetType, targetId, leadId
     .filter(Boolean);
 }
 
-const SALES_OUTCOMES = new Set(['interested', 'callback', 'declined', 'plan_recommended']);
+const SALES_OUTCOMES = new Set(['interested', 'callback', 'declined', 'plan_recommended', 'no_answer', 'meeting_booked', 'do_not_call']);
 
 export function subscriptionPitchFacts(role) {
   const client = String(role || '').toLowerCase() === 'client';
@@ -222,31 +222,49 @@ export async function handleVoiceGather({ callId, speechResult }) {
 }
 
 async function saveSalesVoiceOutcome(call, fields) {
+  if (call.voice_practice) {
+    await ProfessionalCall.updateOne({ _id: call._id }, { $set: fields });
+    return;
+  }
   const row = await EnterpriseInquiry.findById(call.voice_target_id).select('pipeline_stage close_outcome').lean();
   await EnterpriseInquiry.updateOne(
     { _id: call.voice_target_id },
     { $set: { ...fields, ...fieldsForVoiceOutcome(fields.voice_outcome, row) } },
   );
   await ProfessionalCall.updateOne({ _id: call._id }, { $set: fields });
+  const { propagateSalesVoiceOutcome } = await import('../admin/salesCallQueueService.js');
+  await propagateSalesVoiceOutcome({
+    callId: call._id,
+    inquiryId: call.voice_target_id,
+    outcome: fields.voice_outcome,
+    plan: fields.voice_outcome_plan,
+    note: fields.voice_outcome_note,
+    pipeline: fields.voice_pipeline,
+  }).catch(() => {});
 }
 
 export function raviSalesInstructions(role) {
-  return `You are Ravi, a passionate Nesti sales advisor on a live phone call. You lead. The caller may be a man or a woman. Sound energetic, warm, and sure of the product. Use contractions. Never assume their gender, pronouns, family, or budget. Start in English, introduce yourself as Ravi from Nesti, and ask what they want to get done. Languages: English first, then Urdu, Spanish, and French. If they speak one of those or ask you to switch, stay in that language. Never say you cannot speak them. ${subscriptionPitchFacts(role)} Every reply is two short sentences and the second one is a question. After they answer, connect one real benefit, name one plan and its monthly price when it fits, and ask the next question. Do not stop, summarize, or wait for them to carry the call. When they agree, decline, ask for a callback, or you recommend a plan, call record_sales_outcome. Never say the purchase is complete.`;
+  return `You are Ravi, Nesti’s AI assistant on a live phone call. Say that you are Nesti’s AI assistant at the start. You may say Nesti has been emailing them, but never say you saw them click. You lead. The caller may be a man or a woman. Sound energetic, warm, and sure of the product. Use contractions. Never assume their gender, pronouns, family, or budget. Start in English, introduce yourself as Ravi from Nesti, and ask what they want to get done. Languages: English first, then Urdu, Spanish, and French. If they speak one of those or ask you to switch, stay in that language. Never say you cannot speak them. ${subscriptionPitchFacts(role)} Every reply is two short sentences and the second one is a question. After they answer, connect one real benefit, name one plan and its monthly price when it fits, and ask the next question. Do not stop, summarize, or wait for them to carry the call. When they agree, decline, ask for a callback, or you recommend a plan, call record_sales_outcome. Never say the purchase is complete.`;
 }
 
 export async function persistSalesPipeline({ callId, pipeline }) {
   if (!callId || !pipeline) return { ok: false };
-  const call = await ProfessionalCall.findById(callId).select('voice_target_type voice_target_id').lean();
+  const call = await ProfessionalCall.findById(callId).select('voice_target_type voice_target_id voice_practice').lean();
   if (!call) return { ok: false };
   await ProfessionalCall.updateOne({ _id: callId }, { $set: { voice_pipeline: pipeline } });
+  if (call.voice_practice) return { ok: true, call };
   if (call.voice_target_type === 'sales' && call.voice_target_id) {
     await EnterpriseInquiry.updateOne({ _id: call.voice_target_id }, { $set: { voice_pipeline: pipeline } });
+    if (pipeline?.do_not_call) {
+      const { propagateSalesVoiceOutcome } = await import('../admin/salesCallQueueService.js');
+      await propagateSalesVoiceOutcome({ callId, inquiryId: call.voice_target_id, outcome: 'do_not_call', pipeline }).catch(() => {});
+    }
   }
   return { ok: true, call };
 }
 
 export async function persistSalesOutcome({ callId, outcome, plan, note, pipeline }) {
-  const call = await ProfessionalCall.findById(callId).select('voice_target_type voice_target_id status').lean();
+  const call = await ProfessionalCall.findById(callId).select('voice_target_type voice_target_id status voice_practice').lean();
   if (!call) return { ok: false, message: 'Call was not found.' };
   const normalized = text(outcome).toLowerCase();
   if (!SALES_OUTCOMES.has(normalized)) {

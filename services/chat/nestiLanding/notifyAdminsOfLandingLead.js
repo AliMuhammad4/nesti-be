@@ -1,16 +1,11 @@
-import { supportEmail } from '../../../constants/support.js';
 import User from '../../../models/User.js';
 import ProfessionalNotification from '../../../models/ProfessionalNotification.js';
 import EnterpriseInquiry from '../../../models/EnterpriseInquiry.js';
-import NurtureLog from '../../../models/NurtureLog.js';
 import { emitAdminPlatformLead, emitNotification } from '../../realtime/workspaceSocket.js';
-import { enqueueEmail } from '../../email/emailDeliveryService.js';
 import logger from '../../../utils/logger.js';
-import { EMAIL_FONT, renderBrandedEmailShell } from '../../email/emailTheme.js';
 import { ADMIN_PERMISSION, adminHasPermission } from '../../../constants/adminPermissions.js';
-import { landingWelcomeCopy, loadLandingChatSettings } from './landingChatConfig.js';
-import { salesLeadUnsubscribeUrl } from '../../nurture/nurtureUnsubscribe.js';
-import { finishQueuedNurtureLog, upsertQueuedNurtureLog } from '../../nurture/nurtureSendLog.js';
+import { loadLandingChatSettings } from './landingChatConfig.js';
+import { queueAutoEnrollNewLead } from '../../admin/salesLeadCampaignService.js';
 
 function text(value) {
   return String(value || '').trim();
@@ -26,41 +21,6 @@ function roleLabel(value) {
 
 function adminLeadHref(inquiryId) {
   return inquiryId ? `/admin/leads/detail/${inquiryId}` : '/admin/leads';
-}
-
-function escapeHtml(value) {
-  return text(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function landingWelcomeHtml({ subject, message, joinUrl, botName, unsubscribeUrl = '' }) {
-  const paragraphs = text(message)
-    .split(/\n+/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('Join Nesti:') && !line.startsWith('Unsubscribe:'))
-    .map((line) => `<p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#334155;font-family:${EMAIL_FONT.body};">${escapeHtml(line)}</p>`)
-    .join('');
-  const join = /^https?:\/\//i.test(String(joinUrl || '')) ? String(joinUrl) : '';
-  const innerHtml = `
-    ${paragraphs}
-    ${join ? `<p style="margin:22px 0 0;">
-      <a href="${escapeHtml(join)}" style="display:inline-block;background:#0a6b3a;color:#ffffff !important;padding:14px 28px;border-radius:999px;text-decoration:none;font-weight:600;font-size:15px;font-family:${EMAIL_FONT.body};">Join Nesti</a>
-    </p>
-    <p style="margin:14px 0 0;font-size:13px;line-height:1.55;color:#64748b;font-family:${EMAIL_FONT.body};">
-      Or open this link: <a href="${escapeHtml(join)}" style="color:#0a6b3a;font-weight:600;">${escapeHtml(join)}</a>
-    </p>` : ''}
-    ${unsubscribeUrl ? `<p style="margin:18px 0 0;font-size:12px;line-height:1.55;color:#64748b;font-family:${EMAIL_FONT.body};">You are receiving this email because you contacted Nesti. <a href="${escapeHtml(unsubscribeUrl)}" style="color:#64748b;">Unsubscribe</a></p>` : ''}`;
-  return renderBrandedEmailShell({
-    kicker: escapeHtml(botName || 'Nesti'),
-    title: escapeHtml(subject),
-    innerHtml,
-    headerFrom: '#0a6b3a',
-    headerTo: '#004b25',
-    maxWidth: 600,
-  });
 }
 
 async function inquiryIdForLandingLead(leadMatch, sessionId) {
@@ -185,7 +145,7 @@ export async function placeLandingChatOnSubscriptionDesk({ leadMatch, contactInf
     ? await EnterpriseInquiry.findOne({ email, source: 'landing_chat' }).select('_id').lean()
     : await EnterpriseInquiry.findOne({ phone, source: 'landing_chat' }).select('_id').lean();
   if (existing) return existing;
-  return EnterpriseInquiry.create({
+  const created = await EnterpriseInquiry.create({
     email,
     phone,
     full_name: name,
@@ -196,6 +156,8 @@ export async function placeLandingChatOnSubscriptionDesk({ leadMatch, contactInf
     status: 'pending',
     pipeline_stage: 'new',
   });
+  if (text(factors.audience_role)) queueAutoEnrollNewLead(created);
+  return created;
 }
 
 let lastDeskSyncAt = 0;
@@ -259,176 +221,10 @@ export async function syncLandingChatsOntoDesk(force = false) {
   if (created.length) await EnterpriseInquiry.insertMany(created, { ordered: false }).catch(() => null);
 }
 
-export function queueLandingThanksEmail(inquiry) {
-  const email = text(inquiry?.email).toLowerCase();
-  if (!email || !inquiry?._id) return;
-  const inquiryId = String(inquiry._id);
-  if ((inquiry.guide_emails || []).some((item) => item.idempotency_key === `landing_welcome:${inquiryId}`)) return;
-  void sendLandingThanksEmail({
-    email,
-    name: text(inquiry.full_name),
-    idempotencyKey: `landing_welcome:${inquiryId}`,
-    inquiryId,
-  }).catch((error) => {
-    logger.warn('Landing welcome email was not sent', {
-      error: error?.message,
-      inquiry_id: inquiryId,
-    });
-  });
-}
-
-export async function sendLandingThanksEmail({ email, name, idempotencyKey, inquiryId = '', nurtureLog = null }) {
-  const to = text(email).toLowerCase();
-  if (!to) return { sent: false };
-  const settings = await loadLandingChatSettings().catch(() => null);
-  if (!settings?.auto_welcome_followup) return { sent: false };
-  const { subject, message: copy, joinUrl, botName } = landingWelcomeCopy(settings, name);
-  const unsubscribeUrl = inquiryId ? salesLeadUnsubscribeUrl(inquiryId) : '';
-  const message = unsubscribeUrl ? `${copy}\n\nUnsubscribe: ${unsubscribeUrl}` : copy;
-  const key = idempotencyKey || `landing_welcome:${to}`;
-  if (inquiryId) {
-    await EnterpriseInquiry.updateOne(
-      { _id: inquiryId, 'guide_emails.idempotency_key': { $ne: key } },
-      {
-        $push: {
-          guide_emails: {
-            to_email: to,
-            subject,
-            body: message,
-            type: 'automatic',
-            status: 'queued',
-            plan_cards: [],
-            idempotency_key: key,
-            queued_at: new Date(),
-            sent_at: null,
-          },
-        },
-      },
-    );
-  }
-  if (nurtureLog) {
-    await upsertQueuedNurtureLog(NurtureLog, key, {
-      ...nurtureLog,
-      to_email: to,
-      subject,
-      body: message,
-      status: 'queued',
-      automation_type: 'landing_welcome',
-      idempotency_key: key,
-    });
-  }
-  let result;
-  try {
-    result = await enqueueEmail({
-      email: to,
-      subject,
-      message,
-      htmlMessage: landingWelcomeHtml({ subject, message, joinUrl, botName, unsubscribeUrl }),
-      idempotencyKey: key,
-      source: 'landing_welcome',
-      replyTo: supportEmail(),
-      inquiryId: inquiryId ? String(inquiryId) : '',
-    });
-  } catch (error) {
-    if (inquiryId) {
-      await EnterpriseInquiry.updateOne(
-        { _id: inquiryId },
-        { $set: { 'guide_emails.$[email].status': 'failed', 'guide_emails.$[email].failure_reason': 'This email was not queued.' } },
-        { arrayFilters: [{ 'email.idempotency_key': key }] },
-      ).catch(() => {});
-    }
-    if (nurtureLog) await finishQueuedNurtureLog(NurtureLog, key, { success: false }).catch(() => {});
-    throw error;
-  }
-  if (nurtureLog) {
-    await finishQueuedNurtureLog(NurtureLog, key, {
-      success: Boolean(result?.queued || result?.alreadySent),
-      alreadySent: Boolean(result?.alreadySent && result?.status === 'sent'),
-    });
-  }
-  if (inquiryId && result?.alreadySent) {
-    await EnterpriseInquiry.updateOne(
-      { _id: inquiryId },
-      { $set: { 'guide_emails.$[email].status': 'sent', 'guide_emails.$[email].failure_reason': '' } },
-      { arrayFilters: [{ 'email.idempotency_key': key }] },
-    );
-  }
-  return {
-    sent: Boolean(result?.queued || result?.alreadySent),
-    queued: Boolean(result?.queued),
-    duplicate: Boolean(result?.duplicate),
-    status: result?.status || 'queued',
-    subject,
-    message,
-    to,
-  };
-}
-
-export async function recordLandingWelcomeOnAdminLead({ leadMatchId, email, sent }) {
-  if (!sent?.sent || !leadMatchId) return false;
-  const recipient = text(sent.to || email).toLowerCase();
-  if (!recipient) return false;
-  const inquiry = await EnterpriseInquiry.findOne({ email: recipient, source: 'landing_chat' })
-    .sort({ createdAt: -1 })
-    .select('_id')
-    .lean();
-  if (!inquiry?._id) return false;
-  const idempotencyKey = `landing_welcome:${String(leadMatchId)}`;
-  await EnterpriseInquiry.updateOne(
-    { _id: inquiry._id, 'guide_emails.idempotency_key': { $ne: idempotencyKey } },
-    {
-      $push: {
-        guide_emails: {
-          to_email: recipient,
-          subject: sent.subject || '',
-          body: sent.message || '',
-          type: 'automatic',
-          status: sent.status || 'sent',
-          plan_cards: [],
-          idempotency_key: idempotencyKey,
-          queued_at: new Date(),
-          sent_at: sent.status === 'sent' ? new Date() : null,
-        },
-      },
-    },
-  );
-  return true;
-}
-
 export async function maybeLandingSideEffects({ leadMatch, contactInfo }) {
   const settings = await loadLandingChatSettings().catch(() => null);
   if (!leadMatch?._id) return;
   if (settings?.dual_write_inquiry) {
     await placeLandingChatOnSubscriptionDesk({ leadMatch, contactInfo });
-  }
-  const email = text(contactInfo?.email || leadMatch.compatibility_factors?.contact?.email).toLowerCase();
-  const name = text(contactInfo?.name || leadMatch.compatibility_factors?.contact?.name);
-  if (!email) return;
-  const inquiry = await EnterpriseInquiry.findOne({ email, source: 'landing_chat' })
-    .sort({ createdAt: -1 })
-    .select('_id')
-    .lean();
-  if (!inquiry?._id) return;
-  const welcomeKey = `landing_welcome:${String(inquiry._id)}`;
-  const already = await NurtureLog.exists({
-    lead_match_id: leadMatch._id,
-    automation_type: 'landing_welcome',
-    status: { $in: ['sent', 'queued'] },
-  });
-  if (already) return;
-  const sent = await sendLandingThanksEmail({
-    email,
-    name,
-    idempotencyKey: welcomeKey,
-    inquiryId: String(inquiry._id),
-    nurtureLog: {
-      user_id: leadMatch.user_id,
-      lead_match_id: leadMatch._id,
-      lead_profile_id: leadMatch.lead_profile_id || null,
-      conversation_id: leadMatch.conversation_id || null,
-    },
-  });
-  if (!sent.sent) {
-    logger.warn('Landing welcome email was not sent', { lead_match_id: String(leadMatch._id) });
   }
 }

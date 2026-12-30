@@ -36,6 +36,9 @@ import {
   membershipEndAt,
   nextRenewalAction,
   isCurrentPhaseMember,
+  legacyRenewalMonthKey,
+  periodTag,
+  renewalDedupeKey,
   pendingRenewalStep,
   hasPaidPlanRecord,
   paidHistory,
@@ -55,7 +58,33 @@ function shortDay(value) {
 
 const HOLD_LABELS = { paused: 'Paused for this contact', stopped: 'Stopped for this contact' };
 
-function nurtureStageFor(entry, state, cfg, now) {
+function trialWinbackKeys(entry, state) {
+  const audience = entry?.audience || state?.audience;
+  const key = renewalDedupeKey('trialwb', audience === 'client' ? 'client' : 'pro', entry?.user?._id || state?.user_id, periodTag(entry?.expires_at));
+  const legacy = legacyRenewalMonthKey(key);
+  return legacy ? [key, legacy] : [key];
+}
+
+function trialWinbackLabel(entry, state, statuses) {
+  for (const key of trialWinbackKeys(entry, state)) {
+    if (!statuses?.has(key)) continue;
+    const status = statuses.get(key);
+    if (status === 'sent') return 'Trial win-back sent';
+    if (status === 'queued' || status === 'sending') return 'Trial win-back queued';
+    if (status === 'failed') return 'Trial win-back failed';
+    if (status === 'uncertain') return 'Trial win-back uncertain';
+    break;
+  }
+  return 'Trial win-back status unavailable';
+}
+
+function trialWinbackStatusMap(deliveries, sentEvents) {
+  const statuses = new Map(sentEvents.map((event) => [String(event.detail), 'sent']));
+  for (const delivery of deliveries) statuses.set(String(delivery.idempotency_key), delivery.status);
+  return statuses;
+}
+
+function nurtureStageFor(entry, state, cfg, now, trialWinbackStatuses = null) {
   const { kind, days_left: daysLeft } = entry;
   if (kind === 'past_due') return cfg?.past_due_enabled === false ? 'Payment past due (paused)' : 'Payment recovery queued';
   if (kind === 'active_upgrade') {
@@ -70,7 +99,7 @@ function nurtureStageFor(entry, state, cfg, now) {
     return endDay ? `Free trial ends ${endDay}` : 'Free trial active';
   }
   if (kind === 'trial_ended') {
-    if (state?.last_step === 'trial_winback') return 'Trial win-back sent';
+    if (state?.last_step === 'trial_winback') return trialWinbackLabel(entry, state, trialWinbackStatuses);
     if (cfg?.trial_winback_enabled === false) return 'Trial ended';
     const endedMs = entry.expires_at ? new Date(entry.expires_at).getTime() : 0;
     const cutoffMs = cfg?.trial_cutoff ? new Date(cfg.trial_cutoff).getTime() : NaN;
@@ -548,7 +577,14 @@ async function buildRenewalListState(now = new Date()) {
       status: { $in: ['queued', 'sending', 'sent'] },
     }).select('idempotency_key status').lean().exec()
     : Promise.resolve([]);
-  for (const pending of [statesPromise, sentPromise, suppressionPromise, winbackPromise, expiredPromise]) Promise.resolve(pending).catch(() => {});
+  const hasEndedTrials = entries.some((entry) => entry.kind === 'trial_ended');
+  const trialWinbackPromise = hasEndedTrials
+    ? EmailDelivery.find(prefixRange('renewal:trialwb:')).select('idempotency_key status').lean().exec()
+    : Promise.resolve([]);
+  const trialWinbackSentPromise = hasEndedTrials
+    ? CampaignEvent.find({ campaign_id: RENEWAL_CAMPAIGN_KEY, kind: 'sent', detail: { $regex: '^renewal:trialwb:' } }).select('detail').lean().exec()
+    : Promise.resolve([]);
+  for (const pending of [statesPromise, sentPromise, suppressionPromise, winbackPromise, expiredPromise, trialWinbackPromise, trialWinbackSentPromise]) Promise.resolve(pending).catch(() => {});
   const states = await statesPromise;
 
   const stateByUser = new Map(states.map((s) => [String(s.user_id), s]));
@@ -619,6 +655,8 @@ async function buildRenewalListState(now = new Date()) {
   const openRoleEmails = new Set(openRoleDocs.map((row) => String(row.email || '').trim().toLowerCase()));
   const winbackRows = await winbackPromise;
   const expiredRows = await expiredPromise;
+  const [trialWinbackRows, trialWinbackSentEvents] = await Promise.all([trialWinbackPromise, trialWinbackSentPromise]);
+  const trialWinbackStatuses = trialWinbackStatusMap(trialWinbackRows, trialWinbackSentEvents);
   const winbackUsers = new Set();
   for (const delivery of winbackRows) {
     const userId = String(delivery.idempotency_key || '').split(':')[3] || '';
@@ -647,8 +685,8 @@ async function buildRenewalListState(now = new Date()) {
     else if (row.hold === 'stopped') row.nurture_stage = 'Stopped';
     else if (suppressedRenewal.has(row.email)) row.nurture_stage = 'Unsubscribed';
     else if (entry?.winback_sent && row.kind === 'expired') row.nurture_stage = 'Win-back sent';
-    else if (entry?.display_only) row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left }, state, cfg, now);
-    else row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left, winback_sent: entry?.winback_sent, expired_sent: entry?.expired_sent }, state, cfg, now);
+    else if (entry?.display_only) row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left }, state, cfg, now, trialWinbackStatuses);
+    else row.nurture_stage = nurtureStageFor({ ...entry, days_left: row.days_left, winback_sent: entry?.winback_sent, expired_sent: entry?.expired_sent }, state, cfg, now, trialWinbackStatuses);
     if (row.hold || suppressedRenewal.has(row.email) || entry?.winback_sent) {
       row.next_action = null;
       row.next_action_label = '';
@@ -855,6 +893,19 @@ async function loadRenewalContactDetail(userId, now = new Date()) {
     phaseMeta = phaseMetaFor(2);
   }
 
+  let detailTrialWinbackStatuses = null;
+  if (entry?.kind === 'trial_ended' && state?.last_step === 'trial_winback') {
+    const keys = trialWinbackKeys(entry, state);
+    const [trialDeliveries, trialSentEvents] = await Promise.all([
+      deliveries.some((delivery) => delivery.idempotency_key === keys[0])
+        ? deliveries
+        : EmailDelivery.find({ idempotency_key: { $in: keys } }).select('idempotency_key status').lean(),
+      deliveries.some((delivery) => delivery.idempotency_key === keys[0])
+        ? []
+        : CampaignEvent.find({ campaign_id: RENEWAL_CAMPAIGN_KEY, kind: 'sent', detail: { $in: keys } }).select('detail').lean(),
+    ]);
+    detailTrialWinbackStatuses = trialWinbackStatusMap(trialDeliveries, trialSentEvents);
+  }
   const legacySteps = await legacyPromise;
   const sentEmails = deliveries.map((d) => {
     const parsed = parseRenewalDeliveryKey(d.idempotency_key);
@@ -965,7 +1016,7 @@ async function loadRenewalContactDetail(userId, now = new Date()) {
       phase_label: phaseMeta.label,
       days_left: entry?.expires_at ? daysLeftUntil(entry.expires_at, now) : null,
       hold: state?.hold || '',
-      nurture_stage: suspended ? 'Removed (account suspended)' : (state?.hold ? HOLD_LABELS[state.hold] : (entry ? nurtureStageFor(entry, state, cfg, now) : 'Not currently enrolled')),
+      nurture_stage: suspended ? 'Removed (account suspended)' : (state?.hold ? HOLD_LABELS[state.hold] : (entry ? nurtureStageFor(entry, state, cfg, now, detailTrialWinbackStatuses) : 'Not currently enrolled')),
       next_action: suspended || state?.hold ? null : nextAction,
       next_action_label: suspended || state?.hold || !nextAction ? '' : stepLabelFor(nextAction),
       status_note: renewalSendNote({ hold: state?.hold || '' }, sendStatuses.get(email)),

@@ -1,0 +1,14 @@
+import 'dotenv/config';
+import mongoose from 'mongoose';
+import EmailDelivery from '../models/EmailDelivery.js';
+import CampaignEvent from '../models/CampaignEvent.js';
+await mongoose.connect(process.env.MONGO_URI);
+const rows = await EmailDelivery.aggregate([{ $group: { _id: { source: '$source', status: '$status', p: { $arrayElemAt: [{ $split: ['$idempotency_key', ':'] }, 0] } }, n: { $sum: 1 }, min: { $min: '$createdAt' }, max: { $max: '$createdAt' } } }, { $sort: { n: -1 } }]);
+for (const r of rows) console.log(JSON.stringify(r));
+const ev = await CampaignEvent.aggregate([{ $group: { _id: { c: '$campaign_id', k: '$kind' }, n: { $sum: 1 } } }, { $sort: { '_id.c': 1 } }]);
+for (const r of ev) console.log('EV', JSON.stringify(r));
+const sample = await EmailDelivery.find({ source: { $in: ['campaign_journey', 'admin_lead', 'campaign_test'] } }).select('source idempotency_key recipient createdAt status').sort({ createdAt: -1 }).limit(8).lean();
+for (const s of sample) console.log('S', s.source, s.idempotency_key, s.status, s.createdAt?.toISOString());
+const cs = await EmailDelivery.find({ source: 'campaign' }).select('idempotency_key createdAt').sort({ createdAt: -1 }).limit(3).lean();
+for (const s of cs) console.log('C', s.idempotency_key, s.createdAt?.toISOString());
+await mongoose.disconnect();

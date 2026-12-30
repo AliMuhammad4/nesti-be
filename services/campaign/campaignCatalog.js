@@ -37,9 +37,21 @@ export function importedCampaign(release) {
   return { ...base, key: release.key, name: release.name || release.key, base_key: base.key, import_batch: release.import_batch, type: String(release.key).startsWith('sel_') ? 'selection' : 'import' };
 }
 
+let importedCache = null;
+let importedCacheAt = 0;
+const CATALOG_CACHE_MS = 15 * 1000;
+
+export function clearCatalogCache() {
+  importedCache = null;
+  importedCacheAt = 0;
+}
+
 export async function importedCampaigns() {
+  if (importedCache && Date.now() - importedCacheAt < CATALOG_CACHE_MS) return importedCache;
   const rows = await CampaignRelease.find({ import_batch: { $nin: ['', null] } }).sort({ createdAt: 1 }).lean();
-  return rows.map(importedCampaign).filter(Boolean);
+  importedCache = rows.map(importedCampaign).filter(Boolean);
+  importedCacheAt = Date.now();
+  return importedCache;
 }
 
 export async function importedBatches() {

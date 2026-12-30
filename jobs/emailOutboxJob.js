@@ -568,6 +568,9 @@ async function dropDelivery(delivery, reason) {
 }
 
 export async function deliverOutboxEmail(delivery) {
+  if (SALES_LEAD_SOURCES.includes(delivery?.source)) {
+    return dropDelivery(delivery, 'Sales lead nurture emails are disabled; use Campaign Studio.');
+  }
   if (isRenewalDelivery(delivery)) {
     const renewal = await renewalDispatchState(delivery);
     if (renewal.state === 'stopped' || renewal.state === 'stale') return dropDelivery(delivery, renewal.reason);

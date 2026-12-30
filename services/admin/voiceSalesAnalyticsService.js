@@ -14,7 +14,7 @@ const RANGES = { '7d': 7, '30d': 30, '90d': 90 };
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LIVE_TARGETS = ['sales', 'client', 'lead'];
 const FOLLOW_STEPS = new Set(['demo', 'summary_email', 'human_handoff']);
-const CATEGORY_LABELS = { agent: 'Realtors', broker: 'Mortgage brokers', lawyer: 'Real estate lawyers', client: 'Clients' };
+const CATEGORY_LABELS = { agent: 'Agents', broker: 'Mortgage brokers', lawyer: 'Real estate lawyers', client: 'Clients' };
 
 function rate(part, whole) {
   return whole ? Math.round((part / whole) * 1000) / 10 : 0;
@@ -116,8 +116,8 @@ export async function adminVoiceSalesAnalyticsService(query, actorUser) {
   }
   const range = RANGES[String(query?.range || '')] ? String(query.range) : '30d';
   const since = new Date(Date.now() - RANGES[range] * DAY_MS);
-  const calls = await ProfessionalCall.find({ voice_target_type: { $in: [...LIVE_TARGETS, 'test'] }, createdAt: { $gte: since } })
-    .select('voice_target_type voice_target_id voice_outcome voice_pipeline transcript_segment_count createdAt')
+  const calls = await ProfessionalCall.find({ voice_target_type: { $in: [...LIVE_TARGETS, 'test'] }, voice_practice: { $ne: true }, createdAt: { $gte: since } })
+    .select('voice_target_type voice_target_id voice_outcome voice_pipeline transcript_segment_count createdAt voice_practice')
     .sort({ createdAt: -1 })
     .limit(5000)
     .lean();

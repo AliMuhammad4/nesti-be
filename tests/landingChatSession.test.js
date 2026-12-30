@@ -115,8 +115,7 @@ test('a returning lead adopts the current chat session capability', async () => 
       return { sort: async () => (filter.email ? inquiry : null) };
     }),
     stub(landingChatLeadDeps, 'notifyAdminsOfAdminLead', async () => {}),
-    stub(landingChatLeadDeps, 'queueAdminLeadFollowUp', () => {}),
-    stub(landingChatLeadDeps, 'queueLandingThanksEmail', () => {}),
+    stub(landingChatLeadDeps, 'queueAdminLeadInsights', () => {}),
   ];
   try {
     const saved = await saveAdminLead({

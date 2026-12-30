@@ -1,6 +1,4 @@
 import OpenAI from 'openai';
-import crypto from 'crypto';
-import mongoose from 'mongoose';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
 import Subscription from '../../models/Subscription.js';
@@ -11,16 +9,9 @@ import ProfessionalCall from '../../models/ProfessionalCall.js';
 import ProfessionalCallMinutes from '../../models/ProfessionalCallMinutes.js';
 import ProfessionalCallTranscriptSegment from '../../models/ProfessionalCallTranscriptSegment.js';
 import { fail, ok } from './adminCommon.js';
-import sendEmail from '../../utils/sendEmail.js';
 import logger from '../../utils/logger.js';
-import { formalityFor, guideForAudience, landingBotIdentity, landingChatPlanCards, loadLandingChatSettings, personalityFor } from '../chat/nestiLanding/landingChatConfig.js';
-import { supportEmail } from '../../constants/support.js';
-import { enqueueEmail } from '../email/emailDeliveryService.js';
-import { salesLeadUnsubscribeUrl } from '../nurture/nurtureUnsubscribe.js';
-import { normalizeSalesEmailBody, renderSalesLeadEmail, repeatsTitledServiceCard, salesPlanCards, salesTemplateFor } from './salesLeadEmailTemplates.js';
-import { publicAppOrigin } from '../email/publicAppOrigin.js';
+import { guideForAudience, landingChatPlanCards, loadLandingChatSettings } from '../chat/nestiLanding/landingChatConfig.js';
 
-export const salesEmailDeps = { sendEmail, enqueueEmail };
 const AI_TIMEOUT_MS = 45_000;
 
 function text(value) {
@@ -129,55 +120,6 @@ function serviceCardsFor(audience) {
   return audience === 'client' || audience === 'investor' ? CLIENT_SERVICE_CARDS : PROFESSIONAL_SERVICE_CARDS;
 }
 
-function bulletTitle(line) {
-  const raw = text(line).replace(/^[-•*]\s+/, '');
-  const splitAt = raw.indexOf(':');
-  return (splitAt < 0 ? raw : raw.slice(0, splitAt)).trim();
-}
-
-function ensureServiceCards(body, audience) {
-  const cleaned = cleanEmailBody(body);
-  if (!cleaned) return '';
-  const specs = serviceCardsFor(audience);
-  const lines = cleaned.split('\n');
-  const intro = [];
-  const cards = [];
-  const closing = [];
-  let seenBullet = false;
-  lines.forEach((line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    if (/^[-•*]\s+/.test(trimmed) && !closing.length) {
-      seenBullet = true;
-      if (repeatsTitledServiceCard(trimmed, lines)) return;
-      cards.push(trimmed);
-      return;
-    }
-    if (/^here(?:'s|’s| is) how nesti can support\b/i.test(trimmed)) return;
-    if (!seenBullet) intro.push(trimmed);
-    else closing.push(trimmed);
-  });
-  const used = new Set();
-  const required = specs.map((spec) => {
-    const index = cards.findIndex((card, cardIndex) => !used.has(cardIndex) && spec.title.test(bulletTitle(card)));
-    if (index < 0) return `- ${spec.line}`;
-    used.add(index);
-    const card = cards[index].replace(/^[•*]\s+/, '- ');
-    if (spec.phrase.test(card)) return card;
-    const base = card.replace(/[.!?]+\s*$/, '');
-    return `${base}. ${spec.extra}`;
-  });
-  const extras = cards.filter((_, index) => !used.has(index)).map((card) => card.replace(/^[•*]\s+/, '- '));
-  return [intro.join('\n\n'), [...required, ...extras].join('\n'), closing.join('\n\n')]
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join('\n\n');
-}
-
-function cleanEmailBody(value) {
-  return normalizeSalesEmailBody(value);
-}
-
 function parseModelJson(raw) {
   const source = String(raw || '').trim();
   const candidates = [];
@@ -198,18 +140,11 @@ function parseModelJson(raw) {
   throw lastError || new Error('Invalid JSON');
 }
 
-function fallbackEmail({ name, audience, services, plans, role = '' }) {
-  const who = name || 'there';
-  const template = salesTemplateFor(role || audience);
-  return {
-    subject: template.subject,
-    body: ensureServiceCards(`Hi ${who},\n\n${template.intro} ${services}\n\nPlans you can start:\n${plans.split('\n').map((line) => `- ${line}`).join('\n')}\n\nCreate an account and start the subscription that fits. A specialist can walk you through it if you reply to this email.`, audience),
-  };
-}
+const LEAD_SOURCES = ['demo', 'landing_chat', 'direct_inquiry', 'campaign'];
 
 async function loadLead(id) {
   const row = await EnterpriseInquiry.findById(id);
-  if (!row || !['demo', 'contact', 'landing_chat', 'direct_inquiry'].includes(row.source || '')) return null;
+  if (!row || !LEAD_SOURCES.includes(row.source || '')) return null;
   return row;
 }
 
@@ -284,24 +219,6 @@ async function minutesForLead(id) {
     return `${who}: ${line}`;
   }).filter(Boolean).join('\n');
   return [written, spoken ? `What was said on the last call:\n${spoken}` : ''].filter(Boolean).join('\n\n');
-}
-
-// A nurture draft uses one source the admin picked: the chat, or the saved minutes.
-export function nurtureContext({ source = '', conversation = '', minutes = '' } = {}) {
-  const chosen = text(source).toLowerCase();
-  if (chosen === 'minutes') {
-    return text(minutes)
-      ? { ok: true, source: 'minutes', label: 'Meeting minutes', text: text(minutes) }
-      : { ok: false, message: 'No meeting minutes are ready for this lead yet.' };
-  }
-  if (chosen === 'conversation') {
-    return text(conversation)
-      ? { ok: true, source: 'conversation', label: 'Conversation', text: text(conversation) }
-      : { ok: false, message: 'No conversation is saved for this lead yet.' };
-  }
-  if (text(conversation)) return { ok: true, source: 'conversation', label: 'Conversation', text: text(conversation) };
-  if (text(minutes)) return { ok: true, source: 'minutes', label: 'Meeting minutes', text: text(minutes) };
-  return { ok: true, source: '', label: 'Lead note', text: '' };
 }
 
 export async function leadNurtureSources(row, hasTranscript = false, options = {}) {
@@ -381,519 +298,74 @@ async function readInsights(row, settings, minutes = '', knownConversation = und
   }
 }
 
-async function readEmail({ row, insight, instruction = '', currentSubject = '', currentBody = '', sourceLabel: pickedLabel = 'Lead note', sourceText = '', settings: givenSettings = null }) {
-  const sourceLabel = row.source === 'direct_inquiry' && pickedLabel === 'Conversation' && !transcriptLines(row.transcript).length ? 'Written request' : pickedLabel;
-  const audience = audienceKey(row.interest_role);
-  const settings = givenSettings || await loadLandingChatSettings().catch(() => null);
-  const services = guideForAudience(settings || {}, audience);
-  const plans = planLines(audience);
-  const { botName } = landingBotIdentity(settings || {});
-  const persona = personalityFor(settings?.personality);
-  const register = formalityFor(settings?.formality);
-  const fallback = fallbackEmail({ name: text(row.full_name), audience, services, plans, role: row.interest_role });
-  const serviceLines = (insight?.services || []).map((line) => `- ${line}`).join('\n');
-  const note = text(sourceText);
-  const clippedNote = note.length > 2800 ? note.slice(-2800) : note;
-  try {
-    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: AI_TIMEOUT_MS, maxRetries: 0 });
-    const completion = await client.chat.completions.create({
-      model: 'gpt-4o-mini',
-      temperature: 0.4,
-      max_tokens: 1100,
-      response_format: { type: 'json_object' },
-      messages: [
-        {
-          role: 'system',
-          content: `You are ${botName} at Nesti. ${persona.directive} ${register.directive} Write the subscription email in that voice. Return only JSON with keys subject and body. Body is plain text. When Current email is None yet, write a new email from the note and do not reuse an older pitch. Open with their name and one paragraph taken from the provided ${sourceLabel.toLowerCase()}. When that note is meeting minutes, write about the last call and what the caller asked for, using the minutes and the spoken lines. Do not invent a call, a chat, or a request that is not in that note. Then one line per service, each on its own line, starting with "- ", then the service name, a colon, and two sentences. Do not also describe those services in a paragraph or in a second list. For a professional, include all of these lines even when the chat mentioned only one: Chatbot, Storefront, Voice agent, Pipeline, Email marketing, and Support. The chatbot line must say they can place it on their own site or any page. The storefront line must say it is their own web page. The voice agent line must describe answering calls. The pipeline line must describe tracking each lead through follow-up. The email marketing line must describe personal campaigns. The support line must describe the support module for notes and client questions. You may add other relevant service lines after these. For a client or investor, include matched professionals, progress tracking, budget tools, and support, and do not add those professional modules. Each service line must start at the beginning of its own line. Do not place several services in one paragraph. Then one short paragraph that names the recommended plan and why it fits. Do not list the other plans or their features. Close by inviting them once to create an account and start that subscription. Never use asterisks or markdown. Do not mention a score. Do not say the purchase is complete. If a revision note is present, revise the current email to follow it, keep the same person, and still include every required service line.`,
-        },
-        {
-          role: 'user',
-          content: `Name: ${text(row.full_name) || 'there'}\nRole: ${audience}\nInsight summary: ${text(insight?.summary)}\nServices:\n${serviceLines || services}\nPlan fit: ${text(insight?.plan_fit)}\nNext step: ${text(insight?.next_step)}\nPlan list:\n${plans}\n${sourceLabel}:\n${clippedNote || 'None saved.'}\nRevision note: ${text(instruction) || 'None.'}\nCurrent subject: ${text(currentSubject) || 'None.'}\nCurrent email:\n${cleanEmailBody(currentBody) || 'None yet.'}`,
-        },
-      ],
-    });
-    const raw = completion.choices?.[0]?.message?.content || '';
-    const json = parseModelJson(raw);
-    return {
-      subject: text(json.subject).slice(0, 200) || fallback.subject,
-      body: ensureServiceCards(cleanEmailBody(json.body), audience).slice(0, 6000) || fallback.body,
-      used_template: false,
-    };
-  } catch (error) {
-    logger.warn(`Admin lead email draft used the role template. Reason: ${error?.message || 'the model reply could not be read'}.`);
-    return { ...fallback, used_template: true };
-  }
-}
-
-const DRAFT_PENDING_MS = 2 * 60 * 1000;
-export const DRAFT_NOT_WRITTEN = 'The email was not written. Try again.';
-const DESK_SOURCES = ['demo', 'contact', 'landing_chat', 'direct_inquiry'];
-
-export function emailDraftIsPending(draft, now = Date.now()) {
-  if (!draft?.pending) return false;
-  const at = new Date(draft.pending_at || 0).getTime();
-  return Boolean(at) && now - at < DRAFT_PENDING_MS;
-}
-
-function draftRecord({ subject, body, origin, source = '', usedTemplate = false, epoch = 0 }) {
-  const picked = source === 'minutes' || source === 'conversation' ? source : '';
-  const nextEpoch = Number(epoch);
+function fallbackInsights({ audience, services, plans }) {
   return {
-    subject: text(subject).slice(0, 200),
-    body: cleanEmailBody(body).slice(0, 6000),
-    origin: origin === 'manual' ? 'manual' : (origin === 'auto' ? 'auto' : ''),
-    source: picked,
-    pending: false,
-    pending_at: null,
-    used_template: Boolean(usedTemplate),
-    error: '',
-    epoch: Number.isFinite(nextEpoch) ? nextEpoch : 0,
-    updated_at: new Date(),
+    summary: `This ${audience.replaceAll('_', ' ')} is not on a plan yet. The next step is a subscription that matches the work they described.`,
+    services: serviceCardsFor(audience).map((card) => card.line),
+    plan_fit: plans.split('\n')[1] || plans.split('\n')[0] || 'Start with the middle plan.',
+    next_step: 'Call or follow up, then ask them to create an account and start the subscription.',
   };
 }
 
-function assignEmailDraft(row, subject, body, origin, source = '', usedTemplate = false) {
-  const picked = source === 'minutes' || source === 'conversation' ? source : text(row.email_draft?.source);
-  row.email_draft = draftRecord({
-    subject,
-    body,
-    origin,
-    source: picked,
-    usedTemplate,
-    epoch: Number(row.email_draft?.epoch || 0),
-  });
-}
+const insightTimers = new Map();
+const INSIGHT_DEBOUNCE_MS = 60_000;
 
-export function abandonStaleEmailDraft(row) {
-  if (!row?._id || !row.email_draft?.pending || emailDraftIsPending(row.email_draft)) return false;
-  void EnterpriseInquiry.updateOne(
-    { _id: row._id, 'email_draft.pending_at': row.email_draft.pending_at },
-    { $set: { 'email_draft.pending': false, 'email_draft.pending_at': null, 'email_draft.error': DRAFT_NOT_WRITTEN } },
-  ).catch(() => {});
-  return true;
-}
-
-export async function draftAdminLeadEmailService(id, input = {}) {
+export async function refreshAdminLeadInsights(id) {
   const row = await loadLead(id);
-  if (!row) return fail(404, 'Admin lead not found.');
-  if (!text(row.email)) return fail(400, 'This lead has no email address.');
-  const requested = text(input.source).toLowerCase();
-  const source = requested === 'minutes' || requested === 'conversation' ? requested : '';
-  const pendingAt = new Date();
+  if (!row) return null;
+  const settings = await loadLandingChatSettings().catch(() => null);
+  const [conversation, minutes] = await Promise.all([
+    conversationForLead(row).catch(() => ''),
+    minutesForLead(row._id).catch(() => ''),
+  ]);
+  const insight = await readInsights(row, settings, minutes, conversation);
+  const insights = { ...insight, generated_at: new Date() };
   await EnterpriseInquiry.updateOne(
     { _id: row._id },
-    { $set: { 'email_draft.pending': true, 'email_draft.pending_at': pendingAt, 'email_draft.error': '' } },
+    { $set: { insights, follow_up_pending: false } },
   );
-  void finishAdminLeadDraft(String(row._id), {
-    instruction: text(input.instruction).slice(0, 800),
-    currentSubject: text(input.subject).slice(0, 200),
-    currentBody: cleanEmailBody(input.body).slice(0, 6000),
-    source,
-    pendingAt,
-    lead: {
-      _id: row._id,
-      interest_role: row.interest_role,
-      full_name: row.full_name,
-      source: row.source,
-      message: row.message,
-      transcript: row.transcript,
-      insights: row.insights,
-      inquiry_topic: row.inquiry_topic,
-      city: row.city,
-      country: row.country,
-      company_name: row.company_name,
-      email: row.email,
-      session_id: row.session_id,
-      email_draft: { source: row.email_draft?.source || '', epoch: Number(row.email_draft?.epoch || 0) },
-    },
-  });
-  return ok({ pending: true, pending_at: pendingAt, to_email: text(row.email) });
-}
-
-function announceDraftReady(id) {
-  return import('../realtime/workspaceSocket.js').then(({ emitAdminPlatformLead }) => {
-    emitAdminPlatformLead({
-      kind: 'admin_lead_draft_ready',
-      inquiry_id: String(id),
-      href: `/admin/leads/detail/${id}`,
-    });
-  }).catch(() => {});
-}
-
-async function finishAdminLeadDraft(id, snapshot) {
-  try {
-    const stamp = await EnterpriseInquiry.findById(id).select('email_draft.pending_at email_draft.epoch').lean();
-    if (!stamp) return;
-    if (new Date(stamp.email_draft?.pending_at || 0).getTime() !== new Date(snapshot.pendingAt).getTime()) return;
-    const row = snapshot.lead;
-    const started = Date.now();
-    const [conversation, minutes] = await Promise.all([
-      conversationForLead(row),
-      snapshot.source === 'conversation' ? '' : minutesForLead(id),
-    ]);
-    const context = nurtureContext({ source: snapshot.source, conversation, minutes });
-    if (snapshot.source && !context.ok) {
-      await EnterpriseInquiry.updateOne(
-        { _id: id, 'email_draft.pending_at': snapshot.pendingAt },
-        { $set: { 'email_draft.pending': false, 'email_draft.pending_at': null, 'email_draft.error': context.message } },
-      );
-      await announceDraftReady(id);
-      return;
-    }
-    const settings = await loadLandingChatSettings().catch(() => null);
-    const audience = audienceKey(row.interest_role);
-    const insight = text(row.insights?.summary)
-      ? row.insights
-      : fallbackInsights({
-        audience,
-        services: guideForAudience(settings || {}, audience),
-        plans: planLines(audience),
-      });
-    const drafted = await readEmail({
-      row,
-      insight,
-      instruction: snapshot.instruction,
-      currentSubject: snapshot.currentSubject,
-      currentBody: snapshot.currentBody,
-      sourceLabel: context.label,
-      sourceText: context.ok ? context.text : '',
-      settings,
-    });
-    const source = snapshot.source === 'minutes' || snapshot.source === 'conversation'
-      ? snapshot.source
-      : text(row.email_draft?.source);
-    const saved = await EnterpriseInquiry.updateOne(
-      { _id: id, 'email_draft.pending_at': snapshot.pendingAt },
-      { $set: { email_draft: draftRecord({
-        subject: drafted.subject,
-        body: drafted.body,
-        origin: 'manual',
-        source,
-        usedTemplate: drafted.used_template,
-        epoch: Number(stamp.email_draft?.epoch || row.email_draft?.epoch || 0),
-      }) } },
-    );
-    if (saved?.modifiedCount) logger.info(`Nurture draft ready in ${Math.max(1, Math.round((Date.now() - started) / 1000))} seconds.`);
-    if (!saved?.modifiedCount) return;
-    await announceDraftReady(id);
-  } catch (error) {
-    logger.warn('Admin lead draft was not written', { error: error?.message, inquiry_id: id });
-    await EnterpriseInquiry.updateOne(
-      { _id: id, 'email_draft.pending_at': snapshot.pendingAt },
-      { $set: { 'email_draft.pending': false, 'email_draft.pending_at': null, 'email_draft.error': DRAFT_NOT_WRITTEN } },
-    ).catch(() => {});
-  }
-}
-
-const followUpQueue = new Map();
-const followUpTimers = new Map();
-const FOLLOW_UP_DEBOUNCE_MS = 60_000;
-
-function runAdminLeadFollowUp(key, source) {
-  if (followUpQueue.has(key)) {
-    followUpQueue.set(key, { state: 'again', source: source || followUpQueue.get(key).source });
-    return;
-  }
-  followUpQueue.set(key, { state: 'run', source });
-  const run = async (current) => {
-    try {
-      await prepareAdminLeadFollowUp(key, { source: current });
-    } catch (error) {
-      logger.warn('Admin lead follow-up was not prepared', { error: error?.message });
-    } finally {
-      const next = followUpQueue.get(key);
-      if (next?.state === 'again') {
-        followUpQueue.set(key, { state: 'run', source: next.source });
-        await run(next.source);
-      } else {
-        followUpQueue.delete(key);
-      }
-    }
-  };
-  void run(source);
-}
-
-export function queueAdminLeadFollowUp(id, options = {}) {
-  const key = String(id || '');
-  if (!key) return;
-  const pending = followUpTimers.get(key);
-  if (pending) clearTimeout(pending.timer);
-  const source = text(options.source) || pending?.source || '';
-  const timer = setTimeout(() => {
-    followUpTimers.delete(key);
-    runAdminLeadFollowUp(key, source);
-  }, FOLLOW_UP_DEBOUNCE_MS + Math.max(0, Number(options.delayMs) || 0));
-  timer.unref?.();
-  followUpTimers.set(key, { timer, source });
-  void EnterpriseInquiry.updateOne({ _id: key }, { $set: { follow_up_pending: true } }).catch((error) => {
-    logger.warn('Admin lead follow-up was not marked pending', { error: error?.message });
-  });
-}
-
-export async function resumePendingAdminLeadFollowUps() {
-  const rows = await EnterpriseInquiry.find({
-    $or: [
-      { follow_up_pending: true },
-      { email: { $nin: ['', null] }, 'insights.summary': { $in: ['', null] } },
-    ],
-  }).select('_id').limit(100).lean();
-  rows.forEach((row, index) => queueAdminLeadFollowUp(row._id, { delayMs: index * 5000 }));
-  return rows.length;
-}
-
-export async function prepareAdminLeadFollowUp(id, options = {}) {
-  const row = await loadLead(id);
-  if (!row || !text(row.email)) {
-    if (row?.follow_up_pending) {
-      await EnterpriseInquiry.updateOne({ _id: row._id }, { $set: { follow_up_pending: false } });
-    }
-    return null;
-  }
-  const hasDraft = text(row.email_draft?.subject) || text(row.email_draft?.body);
-  const manual = Boolean(hasDraft) && row.email_draft?.origin === 'manual';
-  const keepInsight = manual && text(row.insights?.summary) && options.source !== 'minutes';
-  const settings = keepInsight ? null : await loadLandingChatSettings().catch(() => null);
-  let conversation;
-  let minutes = '';
-  if (!manual) {
-    [conversation, minutes] = await Promise.all([
-      conversationForLead(row),
-      minutesForLead(row._id),
-    ]);
-  } else if (!keepInsight && options.source === 'minutes') {
-    minutes = await minutesForLead(row._id);
-  }
-  const insight = keepInsight ? row.insights : await readInsights(row, settings, minutes, conversation);
-  if (!keepInsight) row.insights = { ...insight, generated_at: new Date() };
-  let drafted = null;
-  if (!manual) {
-    const preferred = nurtureContext({ source: options.source || row.email_draft?.source, conversation, minutes });
-    const context = preferred.ok ? preferred : nurtureContext({ conversation, minutes });
-    drafted = await readEmail({
-      row,
-      insight,
-      sourceLabel: context.label,
-      sourceText: context.text,
-      settings,
-    });
-    assignEmailDraft(row, drafted.subject, drafted.body, 'auto', context.source);
-  }
-  const draftFilter = drafted ? {
-    'email_draft.origin': { $ne: 'manual' },
-    $or: [
-      { 'email_draft.pending': { $ne: true } },
-      { 'email_draft.pending_at': { $lt: new Date(Date.now() - DRAFT_PENDING_MS) } },
-    ],
-  } : {};
-  const saved = await EnterpriseInquiry.updateOne(
-    { _id: row._id, ...draftFilter },
-    { $set: { insights: row.insights, follow_up_pending: false, ...(drafted ? { email_draft: row.email_draft } : {}) } },
-  );
-  if (drafted && !saved?.modifiedCount) {
-    await EnterpriseInquiry.updateOne(
-      { _id: row._id },
-      { $set: { insights: row.insights, follow_up_pending: false } },
-    );
-  }
   const { emitAdminPlatformLead } = await import('../realtime/workspaceSocket.js');
   emitAdminPlatformLead({
     kind: 'admin_lead_updated',
     inquiry_id: String(row._id),
     href: `/admin/leads/detail/${row._id}`,
   });
-  return row;
+  return insights;
 }
 
-export async function saveAdminLeadEmailDraftService(id, input = {}) {
-  if (!mongoose.isValidObjectId(id)) return fail(400, 'Lead id is invalid.');
-  const subject = text(input.subject).slice(0, 200);
-  const body = cleanEmailBody(input.body).slice(0, 6000);
-  const expectedEpoch = Number.isInteger(input.epoch) ? input.epoch : 0;
-  const emailDraft = subject || body
-    ? draftRecord({ subject, body, origin: 'manual', source: text(input.source).toLowerCase(), epoch: expectedEpoch })
-    : draftRecord({ subject: '', body: '', origin: '', source: '', epoch: expectedEpoch });
-  const filter = { _id: id, source: { $in: DESK_SOURCES } };
-  if (expectedEpoch === 0) {
-    filter.$or = [
-      { 'email_draft.epoch': 0 },
-      { 'email_draft.epoch': null },
-      { 'email_draft.epoch': { $exists: false } },
-    ];
-  } else {
-    filter['email_draft.epoch'] = expectedEpoch;
-  }
-  const saved = await EnterpriseInquiry.updateOne(filter, { $set: { email_draft: emailDraft } });
-  const matched = saved?.matchedCount != null ? Number(saved.matchedCount) : Number(saved?.modifiedCount || 0);
-  if (!matched) {
-    const exists = await EnterpriseInquiry.exists({ _id: id, source: { $in: DESK_SOURCES } });
-    if (!exists) return fail(404, 'Admin lead not found.');
-    const current = await EnterpriseInquiry.findOne({ _id: id, source: { $in: DESK_SOURCES } }).select('email_draft.epoch').lean();
-    return ok({ skipped: true, epoch: Number(current?.email_draft?.epoch || 0) });
-  }
-  return ok({
-    subject: emailDraft.subject,
-    body: emailDraft.body,
-    source: emailDraft.source,
-    epoch: emailDraft.epoch,
-    updated_at: emailDraft.updated_at,
-  });
-}
-
-async function currentGuideEmails(id, fallback = []) {
-  const query = EnterpriseInquiry.findById(id);
-  if (query && typeof query.select === 'function') {
-    const fresh = await query.select('guide_emails').lean();
-    if (Array.isArray(fresh?.guide_emails)) return fresh.guide_emails;
-  }
-  const row = await query;
-  if (Array.isArray(row?.guide_emails)) return row.guide_emails;
-  return fallback;
-}
-
-function presentPlanCards(cards) {
-  if (!Array.isArray(cards)) return undefined;
-  return cards.map((plan) => ({
-    name: plan.name || '',
-    price: plan.price || '',
-    description: plan.description || '',
-    features: Array.isArray(plan.features) ? plan.features : [],
-    popular: Boolean(plan.popular),
-  }));
-}
-
-function presentGuideEmails(items) {
-  return (items || []).map((item) => ({
-    to_email: item.to_email,
-    subject: item.subject,
-    body: item.body,
-    plan_cards: presentPlanCards(item.plan_cards),
-    type: item.type || 'manual',
-    status: item.status,
-    failure_reason: item.failure_reason || '',
-    idempotency_key: item.idempotency_key || '',
-    sent_at: item.sent_at,
-  }));
-}
-
-export async function sendAdminLeadEmailService(id, body) {
-  const row = await loadLead(id);
-  if (!row) return fail(404, 'Admin lead not found.');
-  const to = text(row.email);
-  const subject = text(body?.subject).slice(0, 200);
-  const message = cleanEmailBody(body?.body).slice(0, 6000);
-  if (!to) return fail(400, 'This lead has no email address.');
-  if (!subject || !message) return fail(400, 'Subject and message are required.');
-  if (row.email_opted_out) return fail(409, 'This lead unsubscribed from Nesti emails.');
-  if (!publicAppOrigin()) return fail(503, 'The public site address is not configured, so this email was not sent.');
-  const unsubscribeUrl = salesLeadUnsubscribeUrl(row._id);
-  if (!unsubscribeUrl) return fail(503, 'The unsubscribe link is not configured, so this email was not sent.');
-  const justSent = (row.guide_emails || []).some((item) => (
-    item.status === 'sent'
-    && text(item.subject) === subject
-    && text(item.body) === message
-    && Date.now() - new Date(item.sent_at || 0).getTime() < 10 * 60 * 1000
-  ));
-  if (justSent && body?.confirm_resend !== true) {
-    return fail(409, 'This email was just sent. Confirm to send it again.');
-  }
-  const entry = {
-      to_email: to,
-      subject,
-      body: message,
-    plan_cards: salesPlanCards(row.interest_role),
-      type: 'manual',
-    status: 'queued',
-      idempotency_key: crypto.randomUUID(),
-    queued_at: new Date(),
-    sent_at: null,
-  };
-  const claimed = await EnterpriseInquiry.updateOne(
-    {
-      _id: row._id,
-      guide_emails: {
-        $not: {
-          $elemMatch: { status: { $in: ['queued', 'sending'] }, to_email: to, subject, body: message },
-        },
-      },
-    },
-    { $push: { guide_emails: entry } },
-  );
-  if (!claimed?.modifiedCount) {
-    const history = await currentGuideEmails(row._id, row.guide_emails);
-    return ok({ queued: true, sent: false, duplicate: true, guide_emails: presentGuideEmails(history) });
-  }
-  const history = [...(row.guide_emails || []), entry];
-  const rendered = renderSalesLeadEmail({
-    role: row.interest_role,
-    name: text(row.full_name),
-    subject,
-    body: message,
-    unsubscribeUrl,
-  });
-  try {
-    await salesEmailDeps.enqueueEmail({
-      email: to,
-      subject: rendered.subject,
-      message: rendered.text,
-      htmlMessage: rendered.html,
-      replyTo: supportEmail(),
-      idempotencyKey: entry.idempotency_key,
-      source: 'admin_lead',
-      inquiryId: String(row._id),
+export function queueAdminLeadInsights(id, options = {}) {
+  const key = String(id || '');
+  if (!key) return;
+  const pending = insightTimers.get(key);
+  if (pending) clearTimeout(pending);
+  const timer = setTimeout(() => {
+    insightTimers.delete(key);
+    refreshAdminLeadInsights(key).catch((error) => {
+      logger.warn('Admin lead insights were not refreshed', { inquiry_id: key, source: options.source || '', error: error?.message });
     });
-  } catch (error) {
-    logger.warn('Admin lead email was not queued', { error: error?.message, inquiry_id: String(row._id) });
-    entry.status = 'failed';
-    await EnterpriseInquiry.updateOne(
-      { _id: row._id },
-      { $set: { 'guide_emails.$[email].status': 'failed' } },
-      { arrayFilters: [{ 'email.idempotency_key': entry.idempotency_key }] },
-    ).catch(() => {});
-    return fail(502, 'The email could not be queued. The attempt has been recorded.');
-  }
-  const currentEpoch = Number(row.email_draft?.epoch || 0);
-  const clearFilter = { _id: row._id };
-  if (currentEpoch === 0) {
-    clearFilter.$or = [
-      { 'email_draft.epoch': 0 },
-      { 'email_draft.epoch': null },
-      { 'email_draft.epoch': { $exists: false } },
-    ];
-  } else {
-    clearFilter['email_draft.epoch'] = currentEpoch;
-  }
-  await EnterpriseInquiry.updateOne(
-    clearFilter,
-    { $set: { email_draft: draftRecord({
-      subject: '',
-      body: '',
-      origin: '',
-      source: '',
-      epoch: currentEpoch + 1,
-    }) } },
-  ).catch((error) => {
-    logger.warn('Admin lead draft was not cleared after the email was queued', { error: error?.message, inquiry_id: String(row._id) });
-  });
-  return ok({ queued: true, sent: false, guide_emails: presentGuideEmails(history) });
+  }, INSIGHT_DEBOUNCE_MS + Math.max(0, Number(options.delayMs) || 0));
+  timer.unref?.();
+  insightTimers.set(key, timer);
 }
 
-function fallbackInsights({ audience, services, plans }) {
-  return {
-    summary: `This ${audience.replaceAll('_', ' ')} is not on a plan yet. The next step is a subscription that matches the work they described.`,
-    services: serviceCardsFor(audience).map((card) => card.line),
-    plan_fit: plans.split('\n')[1] || plans.split('\n')[0] || 'Start with the middle plan.',
-    next_step: 'Send the nurture email, then ask them to create an account and start the subscription.',
-  };
+export async function resumeMissingAdminLeadInsights() {
+  if (EnterpriseInquiry.db?.readyState !== 1) return 0;
+  const rows = await EnterpriseInquiry.find({
+    source: { $in: LEAD_SOURCES },
+    $or: [
+      { follow_up_pending: true },
+      { 'insights.summary': { $in: ['', null] } },
+    ],
+  }).select('_id').limit(100).lean();
+  rows.forEach((row, index) => queueAdminLeadInsights(row._id, { delayMs: index * 5000, source: 'resume' }));
+  return rows.length;
 }
 
 export async function insightAdminLeadService(id) {
   const row = await loadLead(id);
   if (!row) return fail(404, 'Admin lead not found.');
-  const settings = await loadLandingChatSettings().catch(() => null);
-  const insight = await readInsights(row, settings, await minutesForLead(row._id).catch(() => ''));
-  row.insights = { ...insight, generated_at: new Date() };
-  await EnterpriseInquiry.updateOne({ _id: row._id }, { $set: { insights: row.insights } });
-  return ok({ insights: row.insights });
+  const insights = await refreshAdminLeadInsights(row._id);
+  return ok({ insights });
 }
 
 export async function closeAdminLeadService(id, body) {
@@ -927,7 +399,15 @@ export async function closeAdminLeadService(id, body) {
   if (outcome === 'won') row.pipeline_stage = 'ready';
   await row.save();
   const { stopJourneys } = await import('../campaign/campaignJourney.js');
-  if (row.email) await stopJourneys(row.email, { paid: true });
+  if (row.email) {
+    await stopJourneys(row.email, { paid: true });
+    if (outcome === 'won') {
+      const { stopAcquisitionOnConversion } = await import('./salesCallQueueService.js');
+      await stopAcquisitionOnConversion(row.email, 'closed_won').catch(() => {});
+    }
+  }
+  await import('./adminSalesPipelineService.js').then((mod) => mod.clearSalesPipelineCache()).catch(() => {});
+  await import('../../controllers/adminCampaign/studioReads.js').then((mod) => mod.clearStudioReads()).catch(() => {});
   const { emitAdminPlatformLead } = await import('../realtime/workspaceSocket.js');
   emitAdminPlatformLead({
     schema: 1,

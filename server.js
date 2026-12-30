@@ -12,7 +12,7 @@ import { startRecordingIngestion } from './services/proChat/recordingIngestionSe
 import { ensureTranscriptionWorkerRunning, ensureRaviWorkerRunning } from './services/proChat/callTranscriptionDispatchService.js';
 import { assertJwtSecretConfigured } from './utils/jwtSecret.js';
 import { dedupeCredentialDocuments, grandfatherExistingCredentials } from './services/credentials/credentialMigration.js';
-import { resumePendingAdminLeadFollowUps } from './services/admin/adminLeadGuideEmailService.js';
+import { resumeMissingAdminLeadInsights } from './services/admin/adminLeadGuideEmailService.js';
 import { startEmailOutbox } from './jobs/emailOutboxJob.js';
 import { scheduleCampaignJob } from './services/campaign/campaignRunner.js';
 import { prepareBulkNurtureIndexes } from './controllers/nurtureBulkController.js';
@@ -20,6 +20,7 @@ import { releaseProcessSendLocks } from './services/nurture/nurtureSendLog.js';
 import { confirmTwilioTrunk } from './services/proChat/twilioVoiceService.js';
 import { ensureDefaultAdmin } from './scripts/ensureDefaultAdmin.js';
 import { warmStudioReads } from './controllers/adminCampaign/studioReads.js';
+import { startSnapshotRefresh } from './services/admin/adminReadSnapshot.js';
 import './models/index.js';
 
 const PORT = process.env.PORT || 5000;
@@ -61,10 +62,13 @@ async function startServer() {
     startEmailOutbox();
     scheduleCampaignJob();
     void warmStudioReads();
+    void startSnapshotRefresh().catch((error) => {
+      logger.warn('Admin read snapshot startup skipped', { message: error?.message });
+    });
     scheduleTrialNoticeJob();
     scheduleCalendlyWebhookRetryJob();
-    void resumePendingAdminLeadFollowUps().catch((error) => {
-      logger.warn('Pending admin lead follow-ups were not resumed', { message: error?.message });
+    void resumeMissingAdminLeadInsights().catch((error) => {
+      logger.warn('Missing admin lead insights were not resumed', { message: error?.message });
     });
     startCallMinutesReconciliation();
     startRecordingIngestion();

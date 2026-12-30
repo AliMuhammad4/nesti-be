@@ -17,8 +17,9 @@ const enterpriseInquirySchema = new mongoose.Schema({
   campaign_variant: { type: String, default: '' },
   campaign_status: { type: String, default: '' },
   campaign_sales_ready: { type: Boolean, default: false },
+  campaign_sales_ready_at: { type: Date, default: null },
   interest_role: { type: String, default: '' },
-  source: { type: String, enum: ['demo', 'contact', 'landing_chat', 'direct_inquiry', ''], default: '' },
+  source: { type: String, enum: ['demo', 'contact', 'landing_chat', 'direct_inquiry', 'campaign', ''], default: '' },
   city: { type: String, default: '' },
   country: { type: String, default: '' },
   inquiry_topic: { type: String, enum: ['', 'demo', 'inquiry', 'support'], default: '' },
@@ -39,13 +40,29 @@ const enterpriseInquirySchema = new mongoose.Schema({
   },
   pipeline_stage: {
     type: String,
-    enum: ['', 'new', 'calling', 'ready'],
+    enum: ['', 'new', 'calling', 'ready_to_call', 'meeting_qualified', 'ready'],
     default: '',
   },
   voice_outcome: {
     type: String,
-    enum: ['', 'interested', 'callback', 'declined', 'plan_recommended'],
+    enum: ['', 'interested', 'callback', 'declined', 'plan_recommended', 'no_answer', 'meeting_booked', 'do_not_call'],
     default: '',
+  },
+  call_queue: {
+    status: { type: String, enum: ['', 'pending', 'snoozed', 'skipped', 'approved', 'calling', 'retry', 'done', 'cancelled', 'needs_review', 'held'], default: '' },
+    trigger: { type: String, default: '' },
+    route: { type: String, enum: ['', 'ravi', 'team'], default: '' },
+    hold_reason: { type: String, default: '' },
+    approved_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    approved_at: { type: Date, default: null },
+    scheduled_at: { type: Date, default: null },
+    snooze_until: { type: Date, default: null },
+    skip_reason: { type: String, default: '' },
+    call_attempts: { type: Number, default: 0 },
+    last_called_at: { type: Date, default: null },
+    last_call_id: { type: mongoose.Schema.Types.ObjectId, ref: 'ProfessionalCall', default: null },
+    previous_stage: { type: String, default: '' },
+    timezone: { type: String, default: '' },
   },
   voice_outcome_plan: { type: String, default: '' },
   voice_outcome_note: { type: String, default: '' },
@@ -111,6 +128,14 @@ const enterpriseInquirySchema = new mongoose.Schema({
   reopen_count: { type: Number, default: 0 },
   reopened_at: { type: Date, default: null },
   follow_up_pending: { type: Boolean, default: false },
+  call_permission: {
+    allowed: { type: Boolean, default: false },
+    phone: { type: String, default: '' },
+    source: { type: String, default: '' },
+    wording: { type: String, default: '' },
+    at: { type: Date, default: null },
+    admin_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  },
   email_opted_out: { type: Boolean, default: false },
   email_opted_out_at: { type: Date, default: null },
   email_draft: {
@@ -161,5 +186,6 @@ enterpriseInquirySchema.index({ source: 1, close_outcome: 1, createdAt: -1 });
 enterpriseInquirySchema.index({ source: 1, createdAt: -1 });
 enterpriseInquirySchema.index({ 'guide_emails.status': 1 });
 enterpriseInquirySchema.index({ follow_up_pending: 1 });
+enterpriseInquirySchema.index({ 'call_queue.status': 1, 'call_queue.scheduled_at': 1 });
 
 export default mongoose.model('EnterpriseInquiry', enterpriseInquirySchema);

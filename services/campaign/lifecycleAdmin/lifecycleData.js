@@ -606,12 +606,7 @@ export async function lifecycleContacts(key, { search = '', filter = 'all', role
 export async function lifecycleContactCounts(key, now = new Date()) {
   return snapshot(`counts:${key}`, async () => {
     const rows = await allContacts(key, now);
-    const counts = statusCounts(qualifiedLifecycleRows(key, rows));
-    const members = statusCounts(memberLifecycleRows(key, rows));
-    counts.trial_ended = members.trial_ended;
-    counts.converted = members.converted;
-    counts.trial_active = members.trial_active;
-    return counts;
+    return lifecycleListCounts(key, rows);
   });
 }
 
@@ -906,7 +901,7 @@ export async function lifecycleAnalytics(key, { days = 30 } = {}, now = new Date
     totals,
     daily: [...dailyMap.values()],
     steps: [...stepMap.values()],
-    contacts: qualifiedLifecycleRows(key, contacts).length,
+    contacts: memberLifecycleRows(key, contacts).length,
     contact_counts: lifecycleListCounts(key, contacts),
     history_total: sent.rows.length,
     tracking: {

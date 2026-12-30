@@ -16,13 +16,14 @@ import {
 import { cleanLandingReply, enabledRoleCustomization, finishLandingSpokenReply, landingBackupTone, landingFallbackReply, landingGreetingFallback, landingEmojisOn, nestiLandingFlow, replyFromSavedKnowledge, replyIsUsable, savedAnswerInstruction, scoreLandingLead, shortenLandingReply } from './nestiLandingFlow.js';
 import { agreesToWalkthrough, askedForWalkthrough, detectPain, mentionsPricing, painById, roleFallbackQuestion } from './landingPainPoints.js';
 import { appendChatEvents, nextChatState, questionFromReply, readChatState } from './landingChatState.js';
-import { notifyAdminsOfAdminLead, queueLandingThanksEmail } from './notifyAdminsOfLandingLead.js';
-import { queueAdminLeadFollowUp } from '../../admin/adminLeadGuideEmailService.js';
+import { notifyAdminsOfAdminLead } from './notifyAdminsOfLandingLead.js';
+import { queueAutoEnrollNewLead } from '../../admin/salesLeadCampaignService.js';
+import { queueAdminLeadInsights } from '../../admin/adminLeadGuideEmailService.js';
 import { nextAutoPipelineStage, reopenNurtureLead } from '../../admin/adminPipelineStage.js';
 import { withExclusiveKey } from '../../../utils/exclusiveKey.js';
 import logger from '../../../utils/logger.js';
 
-export const landingChatLeadDeps = { notifyAdminsOfAdminLead, queueAdminLeadFollowUp, queueLandingThanksEmail };
+export const landingChatLeadDeps = { notifyAdminsOfAdminLead, queueAdminLeadInsights };
 
 export function shouldReuseLandingInquiry(past) {
   return Boolean(past && past.close_outcome !== 'won');
@@ -132,8 +133,8 @@ async function saveAdminLeadOnce({ sessionId, contact, audience, spoken, reply, 
         logger.warn('Landing lead admin notify failed', { error: error?.message, inquiry_id: String(inquiry._id) });
       });
     }
-    landingChatLeadDeps.queueAdminLeadFollowUp(inquiry._id);
-    landingChatLeadDeps.queueLandingThanksEmail(inquiry);
+    landingChatLeadDeps.queueAdminLeadInsights(inquiry._id, { source: 'conversation' });
+    queueAutoEnrollNewLead(inquiry);
     return inquiry;
   }
   inquiry.email = email || inquiry.email;
@@ -161,8 +162,7 @@ async function saveAdminLeadOnce({ sessionId, contact, audience, spoken, reply, 
       logger.warn('Landing lead admin notify failed', { error: error?.message, inquiry_id: String(inquiry._id) });
     });
   }
-  landingChatLeadDeps.queueAdminLeadFollowUp(inquiry._id);
-  landingChatLeadDeps.queueLandingThanksEmail(inquiry);
+  landingChatLeadDeps.queueAdminLeadInsights(inquiry._id, { source: 'conversation' });
   return inquiry;
 }
 

@@ -98,7 +98,7 @@ router.post('/direct-inquiry', validateBody(enterpriseInquiryCreateSchema), asyn
       ...body,
       email,
       full_name: body.full_name,
-      interest_role: body.interest_role || '',
+      interest_role: body.interest_role || 'client',
       message: message || (newsletter ? 'Newsletter signup' : ''),
     });
     if (!inquiry) return res.status(400).json({ success: false, message: 'Could not save that request' });

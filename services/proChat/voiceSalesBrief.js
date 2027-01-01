@@ -688,12 +688,19 @@ function professionalPlanKey(planLabel) {
   return 'standard';
 }
 
-export async function prepareSignupLink({ kind, userId, planLabel, campaignId = '' }) {
+export async function prepareSignupLink({ kind, userId, planLabel, campaignId = '', email = '' }) {
   const fallback = { spoken: 'A specialist will send the next step.', url: '' };
   if (!text(userId)) {
     const { absoluteAppUrl } = await import('../email/publicAppOrigin.js');
     const path = kind === 'client' ? '/clients' : '/sign-up';
-    const url = absoluteAppUrl(campaignId ? `${path}?campaign_id=${encodeURIComponent(campaignId)}` : path);
+    let query = '';
+    if (campaignId) {
+      // A signed token lets signup credit the campaign; a bare campaign_id is ignored.
+      const { campaignToken } = await import('../campaign/campaignCore.js');
+      const token = campaignToken({ campaign_id: campaignId, email: text(email).toLowerCase(), step_id: '', variant: 'a', link: 'paid', source: 'ravi', exp: Date.now() + 30 * 24 * 60 * 60 * 1000 });
+      query = `?campaign_id=${encodeURIComponent(campaignId)}&ct=${encodeURIComponent(token)}`;
+    }
+    const url = absoluteAppUrl(`${path}${query}`);
     return url ? { spoken: 'The signup link is ready.', url } : fallback;
   }
   try {

@@ -99,7 +99,7 @@ export const googleSignupService = async ({ token, token_type, role, phone, invi
       is_verified: true,
       auth_provider: 'google',
       google_id: googleProfile.google_id,
-      acquisition: (await import('./signupService.js')).acquisitionFromPayload({ ...payload, email: googleProfile.email }) || undefined,
+      acquisition: (await (await import('./signupService.js')).creditedAcquisitionFromPayload({ ...payload, email: googleProfile.email })) || undefined,
       ...(role === USER_ROLE.CLIENT ? newClientTrialFields() : {}),
     });
   } catch (error) {

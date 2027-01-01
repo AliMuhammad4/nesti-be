@@ -6,6 +6,11 @@ import LeadProfile from '../../models/LeadProfile.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import { stopJourneys } from './campaignJourney.js';
 
+/** A bounce blocks email only. A spam complaint also stops waiting calls. */
+export function complaintStopsCalls(reason) {
+  return reason === 'complaint';
+}
+
 export async function isSuppressed(email) {
   const address = String(email || '').trim().toLowerCase();
   if (!address) return false;
@@ -49,7 +54,8 @@ async function stopSuppressedContact(address, emailMatch, reason) {
       { $set: { status: 'failed', last_error: reason === 'bounce' ? 'The email address bounced.' : 'The recipient reported spam.', lease_until: null } },
     );
   }
-  if (EnterpriseInquiry.db?.readyState === 1) {
+  // A bounce blocks email only. A spam complaint also stops waiting calls.
+  if (complaintStopsCalls(reason) && EnterpriseInquiry.db?.readyState === 1) {
     await EnterpriseInquiry.updateMany(
       { email: emailMatch, 'call_queue.status': { $in: ['pending', 'approved', 'held', 'snoozed', 'retry', 'needs_review', 'calling'] } },
       { $set: { 'call_queue.status': 'cancelled' } },

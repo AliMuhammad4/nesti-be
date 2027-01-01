@@ -1,4 +1,4 @@
-﻿import mongoose from 'mongoose';
+import mongoose from 'mongoose';
 import ProfessionalProfile from '../../models/ProfessionalProfile.js';
 import LeadMatch from '../../models/LeadMatch.js';
 import Referral from '../../models/Referral.js';
@@ -30,8 +30,8 @@ import { getStorefrontTemplateTier, normalizeTemplateId } from '../billing/store
 import { refreshStorefrontTemplateSubscriptionsForUser } from '../billing/storefrontTemplates/refresh.js';
 import { repairPlatformSubscriptionIfTemplateCollision } from '../billing/subscriptionStripeSyncService.js';
 import { listPaidInvoicesForUser } from '../billing/subscriptionInvoiceService.js';
-import { deriveLeadInquirySource } from './adminLeadService.js';
-import { PHONE_INVALID_MESSAGE, PHONE_TAKEN_MESSAGE, isPhoneDuplicateError, normalizePhoneE164 } from '../../utils/phone.js';
+import { deriveLeadInquirySource } from './adminLeadService.js';
+import { PHONE_INVALID_MESSAGE, PHONE_TAKEN_MESSAGE, isPhoneDuplicateError, normalizePhoneE164 } from '../../utils/phone.js';
 import { PERSON_NAME_MESSAGE, isValidPersonName } from '../../utils/personName.js';
 import { experienceLabel, experienceYearsEstimate } from '../../utils/experienceYears.js';
 
@@ -515,7 +515,7 @@ export async function listAdminProfessionalsService(query = {}) {
   const filter = and.length ? { $and: and } : {};
   const sort = parseSort(query, ['createdAt', 'updatedAt', 'full_name'], { updatedAt: -1 });
 
-  const [items, total] = await Promise.all([
+  const [items, total, typeGroups] = await Promise.all([
     ProfessionalProfile.find(filter)
       .select(LIST_SELECT)
       .sort(sort)
@@ -524,9 +524,21 @@ export async function listAdminProfessionalsService(query = {}) {
       .populate('user_id', USER_LIST)
       .lean(),
     ProfessionalProfile.countDocuments(filter),
+    ProfessionalProfile.aggregate([
+      { $group: { _id: '$professional_type', count: { $sum: 1 } } },
+    ]),
   ]);
 
+  const counts = { total: 0, agent: 0, mortgage_broker: 0, lawyer: 0 };
+  for (const group of typeGroups) {
+    counts.total += group.count;
+    if (group._id === 'agent' || group._id === 'mortgage_broker' || group._id === 'lawyer') {
+      counts[group._id] = group.count;
+    }
+  }
+
   return ok({
+    counts,
     items: items.map((row) => ({
       id: String(row._id),
       user: serializeUser(row.user_id),

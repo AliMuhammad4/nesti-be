@@ -100,6 +100,7 @@ async function saveDirectInquiry({ email, phone, fullName, topic, note, input })
       audience_role: text(recent.interest_role) || text(input.interest_role),
       href: `/admin/leads/detail/${recent._id}`,
     });
+    queueAutoEnrollNewLead(recent);
     return recent;
   }
   const nurture = email
@@ -121,6 +122,7 @@ async function saveDirectInquiry({ email, phone, fullName, topic, note, input })
       logger.warn('Returning direct query was not announced', { error: error?.message });
     });
     directInquiryDeps.queueAdminLeadInsights(nurture._id, { source: 'inquiry' });
+    queueAutoEnrollNewLead(nurture);
     return nurture;
   }
   const inquiry = await EnterpriseInquiry.create({

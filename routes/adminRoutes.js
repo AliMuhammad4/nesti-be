@@ -111,6 +111,7 @@ import {
   adminDecideSalesCallQueue,
   adminListSalesCallQueue,
   adminPauseSalesCallList,
+  adminLeadCampaignEnrollmentAction,
   adminAddSalesLeadToCampaign,
   adminSalesLeadCallLink,
   adminSaveSalesLeadCallPermission,
@@ -363,6 +364,7 @@ router.post('/sales-pipeline/:id/insights', requirePermission(P.LEADS_WRITE), ad
 router.post('/sales-pipeline/:id/close', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadCloseSchema), adminCloseSalesLead);
 router.post('/sales-pipeline/:id/call-queue', requirePermission(P.LEADS_WRITE), validateBody(adminSalesCallQueueSchema), adminDecideSalesCallQueue);
 router.post('/sales-pipeline/:id/campaign', requirePermission(P.LEADS_WRITE), validateBody(adminSalesLeadCampaignSchema), adminAddSalesLeadToCampaign);
+router.post('/sales-pipeline/:id/campaign-enrollment', requirePermission(P.LEADS_WRITE), adminLeadCampaignEnrollmentAction);
 router.get('/sales-pipeline/:id/call-link', requirePermission(P.LEADS_READ), adminSalesLeadCallLink);
 router.post('/sales-pipeline/:id/call-permission', requirePermission(P.LEADS_WRITE), adminSaveSalesLeadCallPermission);
 router.patch(
@@ -470,8 +472,10 @@ import {
   adminLifecycleStopPreview,
   adminLifecycleStop,
   adminLifecycleStart,
+  adminCampaignSentEmails,
 } from '../controllers/adminCampaignController.js';
 import { clearStudioReadsOnWrite, studioRead } from '../controllers/adminCampaign/studioReads.js';
+import { adminCampaignPeople } from '../controllers/adminCampaign/campaignPeopleController.js';
 
 router.use('/campaigns', clearStudioReadsOnWrite);
 
@@ -507,6 +511,7 @@ router.post('/campaigns/renewal/pause', requirePermission(ADMIN_PERMISSION.CAMPA
 router.post('/campaigns/renewal/resume', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminResumeRenewal);
 router.post('/campaigns/renewal/stop', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminStopRenewal);
 router.post('/campaigns/renewal/start', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminStartRenewal);
+router.get('/campaigns/sent-emails', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignSentEmails));
 router.get('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
 router.post('/campaigns/:key/preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPreview);
 router.get('/campaigns/:key/template', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignTemplate);
@@ -519,6 +524,7 @@ router.post('/campaigns/:key/end', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_
 router.get('/campaigns/:key/restart-preview', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignRestartPreview);
 router.post('/campaigns/:key/restart', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_WRITE), adminCampaignRestart);
 router.get('/campaigns/:key/analytics', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignAnalytics));
+router.get('/campaigns/:key/people', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignPeople);
 router.get('/campaigns/:key/contacts', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), studioRead(adminCampaignContacts));
 router.get('/campaigns/:key/contacts/timeline', requirePermission(ADMIN_PERMISSION.CAMPAIGNS_READ), adminCampaignContactTimeline);
 router.post('/campaigns/:key/contacts/sales-lead', requirePermission(P.LEADS_WRITE), adminCampaignContactToSalesLead);

@@ -166,7 +166,8 @@ export async function readSnapshot(key, compute) {
   if (!key || process.env.NODE_TEST_CONTEXT) return { snapshot: false, body: await compute() };
   await ensureLoaded();
   const entry = memory.get(key);
-  if (entry?.body) {
+  const outdated = key.startsWith('pipeline:') && Array.isArray(entry?.body?.items) && entry.body.items.some((item) => item && !Object.prototype.hasOwnProperty.call(item, 'profile_image'));
+  if (entry?.body && !outdated) {
     if (Date.now() - entry.at >= REFRESH_MS) void refreshSnapshot(key);
     return { snapshot: true, body: stamp(entry) };
   }

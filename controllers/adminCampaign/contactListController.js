@@ -39,7 +39,7 @@ async function enrichAccountFlags(items) {
     const account = userByEmail.get(email);
     const identity = identities.get(email);
     const sendStatus = sendStatuses.get(email);
-    const paying = Boolean((account && paidIds.has(String(account._id))) || row.stop_reason === 'paid');
+    const paying = Boolean(account && paidIds.has(String(account._id)));
     const signedUp = Boolean(account || paying || row.stop_reason === 'signed_up');
     return {
       ...row,

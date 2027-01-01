@@ -18,6 +18,34 @@ const MIN_VARIANT_SAMPLE = 100;
 const ROLE_LABELS = { agent: 'Agents', mortgage_broker: 'Mortgage Brokers', lawyer: 'Lawyers', client: 'Clients' };
 const RENEWAL_KEY = 'subscription_renewal';
 
+/** People who were emailed by these campaigns and never clicked. Unique by email. */
+export async function emailedNoClickPeople(keys, { start = null, end = null } = {}) {
+  const inRange = start || end ? { createdAt: { ...(start ? { $gte: start } : {}), ...(end ? { $lte: end } : {}) } } : {};
+  const [sent, clicked] = await Promise.all([
+    CampaignEvent.find({ campaign_id: { $in: keys }, kind: 'sent', ...inRange }).select('email campaign_id createdAt').lean(),
+    CampaignEvent.distinct('email', { campaign_id: { $in: keys }, kind: 'clicked' }),
+  ]);
+  const clickers = new Set(clicked.map((email) => String(email || '').toLowerCase()));
+  const seen = new Set();
+  const people = [];
+  for (const row of sent) {
+    const email = String(row.email || '').toLowerCase();
+    if (!email || clickers.has(email) || seen.has(email)) continue;
+    seen.add(email);
+    people.push({ email, campaign_id: row.campaign_id, at: row.createdAt });
+  }
+  if (!sent.length) {
+    const enrolled = await EmailCampaignEnrollment.find({ campaign_key: { $in: keys } }).select('email campaign_key').lean();
+    for (const row of enrolled) {
+      const email = String(row.email || '').toLowerCase();
+      if (!email || clickers.has(email) || seen.has(email)) continue;
+      seen.add(email);
+      people.push({ email, campaign_id: row.campaign_key, at: null });
+    }
+  }
+  return people;
+}
+
 export function parseDeliveryKey(key) {
   const parsed = parseCampaignDeliveryKey(key);
   if (parsed) return parsed;
@@ -61,6 +89,28 @@ function positive(row) {
   return Number(row.amount_cents || 0) > 0;
 }
 
+/** Amount kept after refunds and open or lost disputes. */
+export function netCents(row) {
+  return Math.max(0, Number(row.amount_cents || 0) - Number(row.refunded_cents || 0) - Number(row.disputed_cents || 0));
+}
+
+const CREDIT_WINDOW_MS = 30 * DAY_MS;
+
+/** Keep only signups whose address clicked that campaign in the 30 days before signing up. */
+export function clickedBeforeSignup(signups, clicks, accountCreated) {
+  const byPair = new Map();
+  for (const click of clicks) {
+    const pair = `${click.campaign_id}|${String(click.email || '').toLowerCase()}`;
+    if (!byPair.has(pair)) byPair.set(pair, []);
+    byPair.get(pair).push(new Date(click.occurred_at || click.createdAt || 0).getTime());
+  }
+  return signups.filter((row) => {
+    const at = accountCreated.get(String(row.user_id)) || 0;
+    if (!at) return false;
+    return (byPair.get(`${row.campaign_id}|${row.email}`) || []).some((time) => time <= at && at - time <= CREDIT_WINDOW_MS);
+  });
+}
+
 function revenueKindOf(row) {
   if (!positive(row)) return 'trial';
   return row.revenue_kind || (row.billing_reason === 'subscription_cycle' ? 'renewal' : 'first');
@@ -81,20 +131,28 @@ function summarize(sends, events, payments, signups, enrollments, keys, trialUse
   const delivered = events.filter((row) => row.kind === 'delivered' && inKeys(row.campaign_id)).length;
   const scoped = payments.filter((row) => inKeys(row.campaign_id));
   const paid = scoped.filter(positive);
-  const customers = new Set(paid.map((row) => String(row.user_id || row._id)));
+  const customers = new Set(paid.filter((row) => revenueKindOf(row) === 'first').map((row) => String(row.user_id || row._id)));
+  const renewalCustomers = new Set(paid.filter((row) => revenueKindOf(row) === 'renewal').map((row) => String(row.user_id || row._id)));
   const joined = signups.filter((row) => inKeys(row.campaign_id));
   const signupEmails = new Set(joined.map((row) => row.email));
   const trials = new Set(joined.filter((row) => row.user_id && trialUsers.has(row.user_id)).map((row) => row.user_id));
   for (const row of scoped) if (!positive(row) && row.user_id) trials.add(String(row.user_id));
   const trialToPaid = new Set([...customers].filter((id) => trialUsers.has(id)));
   const freeProfileToPaid = new Set([...customers].filter((id) => !trialUsers.has(id)));
-  const upgrades = extras.upgradesByCampaign
-    ? keys.reduce((sum, key) => sum + Number(extras.upgradesByCampaign.get(key) || 0), 0)
-    : paid.filter((row) => revenueKindOf(row) === 'upgrade').length;
+  const upgrades = paid.filter((row) => revenueKindOf(row) === 'upgrade').length;
+  const emailedNoClick = [...recipients].filter((email) => !clickers.has(email)).length;
+  const forecast = extras.forecastByCampaign
+    ? keys.reduce((sum, key) => {
+      const row = extras.forecastByCampaign.get(key) || {};
+      return { expected: sum.expected + Number(row.expected_cents || 0), possible: sum.possible + Number(row.possible_cents || 0), mrr: sum.mrr + Number(row.mrr_cents || 0) };
+    }, { expected: 0, possible: 0, mrr: 0 })
+    : { expected: 0, possible: 0, mrr: 0 };
   const mrrByUser = extras.mrrByUser || new Map();
   const mrrCents = [...customers].reduce((sum, id) => sum + Number(mrrByUser.get(id) || 0), 0);
   const enrolled = (status) => enrollments.filter((row) => inKeys(row._id?.key) && (!status || row._id?.status === status)).reduce((sum, row) => sum + row.count, 0);
-  const revenue = (kind) => paid.filter((row) => !kind || revenueKindOf(row) === kind).reduce((sum, row) => sum + Number(row.amount_cents || 0), 0);
+  const revenue = (kind) => paid.filter((row) => !kind || revenueKindOf(row) === kind).reduce((sum, row) => sum + netCents(row), 0);
+  const gross = paid.reduce((sum, row) => sum + Number(row.amount_cents || 0), 0);
+  const refunded = paid.reduce((sum, row) => sum + Number(row.refunded_cents || 0) + Number(row.disputed_cents || 0), 0);
   const ctaCounts = new Map();
   for (const row of clicks) {
     const label = String(row.link || 'primary').trim() || 'primary';
@@ -129,6 +187,9 @@ function summarize(sends, events, payments, signups, enrollments, keys, trialUse
     signups: signupEmails.size,
     trials: trials.size,
     conversions: customers.size,
+    new_customers: customers.size,
+    renewals: renewalCustomers.size,
+    emailed_no_click: emailedNoClick,
     conversion_rate: rate(customers.size, recipients.size),
     signup_conversion_rate: rate(customers.size, signupEmails.size),
     trial_to_paid_conversions: trialToPaid.size,
@@ -137,9 +198,14 @@ function summarize(sends, events, payments, signups, enrollments, keys, trialUse
     subscription_upgrades: upgrades,
     payments: paid.length,
     revenue_cents: revenue(),
+    gross_revenue_cents: gross,
+    refunded_cents: refunded,
     first_revenue_cents: revenue('first'),
     renewal_revenue_cents: revenue('renewal'),
-    mrr_cents: mrrCents,
+    upgrade_revenue_cents: revenue('upgrade'),
+    mrr_cents: extras.forecastByCampaign ? forecast.mrr : mrrCents,
+    expected_earnings_cents: forecast.expected,
+    possible_earnings_cents: forecast.possible,
     contacts: enrolled(),
     active: enrolled('active'),
     paused: enrolled('paused'),
@@ -163,8 +229,76 @@ function variantSide(sends, payments, signups, variant, stepId = '') {
     signups: joined.size,
     conversions: customers.size,
     conversion_rate: rate(customers.size, sentRows.length),
-    revenue_cents: paid.reduce((sum, row) => sum + Number(row.amount_cents || 0), 0),
+    revenue_cents: paid.reduce((sum, row) => sum + netCents(row), 0),
   };
+}
+
+const FORECAST_PAID = ['active', 'trialing', 'past_due'];
+
+/**
+ * Per campaign: monthly recurring revenue and expected earnings (renewals due in
+ * the next 30 days, leaving out plans set to cancel), plus possible earnings from
+ * open trials and checkouts. Possible earnings are never added to expected.
+ */
+export async function campaignForecast(ids, payments, now = new Date()) {
+  const result = new Map(ids.map((id) => [id, { mrr_cents: 0, expected_cents: 0, possible_cents: 0, expected_people: [], possible_people: [] }]));
+  if (!ids.length) return result;
+  const firstPayments = await SubscriptionPayment.find({ amount_cents: { $gt: 0 }, revenue_kind: 'first', user_id: { $ne: null }, purchase_type: { $ne: 'storefront_template' } })
+    .sort({ paid_at: 1 })
+    .select('user_id campaign_id original_campaign_id')
+    .lean();
+  const campaignByUser = new Map();
+  for (const row of firstPayments) {
+    const uid = String(row.user_id);
+    if (!campaignByUser.has(uid)) campaignByUser.set(uid, row.original_campaign_id || (row.campaign_id !== RENEWAL_KEY ? row.campaign_id : ''));
+  }
+  for (const row of payments) if (row.user_id && row.campaign_id && !campaignByUser.has(String(row.user_id))) campaignByUser.set(String(row.user_id), row.campaign_id);
+  const userIds = [...campaignByUser.keys()].filter((uid) => ids.includes(campaignByUser.get(uid)));
+  if (!userIds.length) return result;
+  const horizon = new Date(now.getTime() + 30 * DAY_MS);
+  const [proSubs, clientSubs, openCheckouts, users] = await Promise.all([
+    Subscription.find({ user_id: { $in: userIds } }).select('user_id plan_key status billing_period current_period_end cancel_at_period_end trial_end').lean(),
+    ClientSubscription.find({ user_id: { $in: userIds } }).select('user_id tier status billing_period current_period_end cancel_at_period_end').lean(),
+    CheckoutIntent.find({ user_id: { $in: userIds }, status: 'open' }).select('user_id plan_key billing_period audience').lean(),
+    User.find({ _id: { $in: userIds } }).select('email role client_trial_ends_at').lean(),
+  ]);
+  const emailByUser = new Map(users.map((user) => [String(user._id), String(user.email || '').toLowerCase()]));
+  const add = (uid, field, cents, due = null) => {
+    const entry = result.get(campaignByUser.get(uid));
+    if (!entry || !(cents > 0)) return;
+    entry[field] += cents;
+    const list = field === 'expected_cents' ? entry.expected_people : field === 'possible_cents' ? entry.possible_people : null;
+    if (list) list.push({ user_id: uid, email: emailByUser.get(uid) || '', amount_cents: cents, due_at: due });
+  };
+  const paidUsers = new Set();
+  for (const sub of [...proSubs.map((row) => ({ ...row, monthly: monthlyMrrCentsForProfessionalSub(row), charge: String(row.billing_period) === 'year' ? monthlyMrrCentsForProfessionalSub(row) * 12 : monthlyMrrCentsForProfessionalSub(row) })),
+    ...clientSubs.map((row) => ({ ...row, monthly: monthlyMrrCentsForClientSub(row), charge: ['year', 'yearly', 'annual'].includes(String(row.billing_period)) ? monthlyMrrCentsForClientSub(row) * 12 : monthlyMrrCentsForClientSub(row) }))]) {
+    const uid = String(sub.user_id);
+    if (sub.status === 'active') {
+      const entry = result.get(campaignByUser.get(uid));
+      if (entry) entry.mrr_cents += sub.monthly;
+    }
+    if (!FORECAST_PAID.includes(String(sub.status))) continue;
+    paidUsers.add(uid);
+    const due = sub.current_period_end ? new Date(sub.current_period_end) : null;
+    if (due && due >= now && due <= horizon && !sub.cancel_at_period_end) add(uid, 'expected_cents', sub.charge, due);
+    if (sub.status === 'trialing') add(uid, 'possible_cents', sub.charge, sub.trial_end || due);
+  }
+  for (const sub of proSubs) {
+    const uid = String(sub.user_id);
+    if (sub.status === 'free_trial' && sub.trial_end && new Date(sub.trial_end) >= now && !paidUsers.has(uid)) add(uid, 'possible_cents', monthlyMrrCentsForProfessionalSub(sub), sub.trial_end);
+  }
+  for (const user of users) {
+    const uid = String(user._id);
+    if (user.role === 'client' && user.client_trial_ends_at && new Date(user.client_trial_ends_at) >= now && !paidUsers.has(uid)) add(uid, 'possible_cents', monthlyMrrCentsForClientSub({ tier: 'essential', billing_period: 'month' }), user.client_trial_ends_at);
+  }
+  for (const intent of openCheckouts) {
+    const uid = String(intent.user_id);
+    if (paidUsers.has(uid)) continue;
+    const monthly = intent.audience === 'client' ? monthlyMrrCentsForClientSub({ tier: intent.plan_key, billing_period: intent.billing_period }) : monthlyMrrCentsForProfessionalSub({ plan_key: intent.plan_key, billing_period: intent.billing_period });
+    add(uid, 'possible_cents', String(intent.billing_period) === 'year' ? monthly * 12 : monthly, null);
+  }
+  return result;
 }
 
 function variantResult(sends, payments, signups, stepId = '') {
@@ -212,8 +346,8 @@ function loadRawCampaignStats(ids, dateFilter) {
   const value = Promise.all([
     ids.length ? CampaignEvent.find({ campaign_id: { $in: ids }, ...dateFilter('createdAt') }).select('campaign_id step_id variant cycle email kind message_id occurred_at detail link createdAt').batchSize(5000).lean() : [],
     ids.length ? EmailDelivery.find({ ...deliveryKeyFilter, ...dateFilter('createdAt') }).select('idempotency_key status last_error provider_message_id createdAt updatedAt').batchSize(5000).lean() : [],
-    ids.length ? SubscriptionPayment.find({ campaign_id: { $in: ids }, ...dateFilter('paid_at') }).select('campaign_id step_id variant link user_id amount_cents billing_period billing_reason revenue_kind plan_key paid_at createdAt').lean() : [],
-    ids.length ? User.find({ 'acquisition.campaign_id': { $in: ids } }).select('email role acquisition.campaign_id acquisition.step_id acquisition.variant client_trial_started_at').lean() : [],
+    ids.length ? SubscriptionPayment.find({ campaign_id: { $in: ids }, purchase_type: { $ne: 'storefront_template' }, ...dateFilter('paid_at') }).select('campaign_id step_id variant link user_id amount_cents refunded_cents disputed_cents billing_period billing_reason revenue_kind plan_key paid_at createdAt').lean() : [],
+    ids.length ? User.find({ 'acquisition.campaign_id': { $in: ids } }).select('email role acquisition.campaign_id acquisition.step_id acquisition.variant client_trial_started_at createdAt').lean() : [],
     ids.length ? EmailCampaignEnrollment.find({ campaign_key: { $in: ids } }).select('campaign_key email user_id variant status createdAt').batchSize(5000).lean() : [],
     CheckoutIntent.countDocuments({ status: 'paid', 'recovery_sent.0': { $exists: true }, ...dateFilter('updatedAt') }),
   ]).then(([rawEvents, rawDeliveries, rawPayments, signups, contacts, recoveredCheckouts]) => ({
@@ -366,19 +500,21 @@ async function buildCampaignStats(keys, {
   }
   const enrollments = [...enrollMap.values()];
 
-  const signupRows = [];
+  const signupCandidates = [];
   const signupSeen = new Set();
   const trialCandidates = new Map();
+  const accountCreated = new Map();
   const addSignup = (row) => {
     const pair = `${row.campaign_id}|${row.email}`;
     if (!ids.includes(row.campaign_id) || signupSeen.has(pair)) return;
     if (allowedEmails && !allowedEmails.has(row.email)) return;
     signupSeen.add(pair);
-    signupRows.push(row);
+    signupCandidates.push(row);
   };
   for (const row of signups) {
     const campaignId = row.acquisition?.campaign_id;
     if (campaignId === 'clients' && row.role !== 'client') continue;
+    if (!accountById.has(String(row._id))) accountById.set(String(row._id), row);
     trialCandidates.set(String(row._id), row);
     addSignup({ campaign_id: campaignId, email: String(row.email || row._id).toLowerCase(), user_id: String(row._id), step_id: row.acquisition?.step_id || '', variant: row.acquisition?.variant || '' });
   }
@@ -392,6 +528,26 @@ async function buildCampaignStats(keys, {
     trialCandidates.set(String(account._id), account);
     addSignup({ campaign_id: row.campaign_key, email, user_id: String(account._id), step_id: '', variant: row.variant || '' });
   }
+  // A signup counts only after a click, and only inside the selected date range.
+  const missingCreated = signupCandidates.map((row) => row.user_id).filter((id) => !accountById.has(id));
+  if (missingCreated.length) {
+    const extra = await User.find({ _id: { $in: missingCreated } }).select('createdAt client_trial_started_at').lean();
+    for (const row of extra) accountById.set(String(row._id), row);
+  }
+  for (const row of signupCandidates) {
+    const created = accountById.get(String(row.user_id))?.createdAt;
+    if (created) accountCreated.set(String(row.user_id), new Date(created).getTime());
+  }
+  const signupEmailsForClicks = [...new Set(signupCandidates.map((row) => row.email))];
+  const signupClicks = signupEmailsForClicks.length
+    ? await CampaignEvent.find({ email: { $in: signupEmailsForClicks }, kind: 'clicked', campaign_id: { $in: ids } }).select('campaign_id email occurred_at createdAt').lean()
+    : [];
+  const range = dateFilter('createdAt').createdAt || null;
+  const signupRows = clickedBeforeSignup(signupCandidates, signupClicks, accountCreated).filter((row) => {
+    if (!range) return true;
+    const at = accountCreated.get(String(row.user_id)) || 0;
+    return (!range.$gte || at >= range.$gte.getTime()) && (!range.$lte || at <= range.$lte.getTime());
+  });
 
   const candidateIds = [...trialCandidates.keys()];
   const trialUsers = new Set(candidateIds.filter((id) => trialCandidates.get(id)?.client_trial_started_at));
@@ -467,15 +623,16 @@ async function buildCampaignStats(keys, {
       }
     }
   }
-  const extras = { mrrByUser, abandonedCheckoutRecoveries: recoveredCheckouts, upgradesByCampaign };
+  const forecastByCampaign = await campaignForecast(ids, payments, now);
+  const extras = { mrrByUser, abandonedCheckoutRecoveries: recoveredCheckouts, upgradesByCampaign, forecastByCampaign };
   const totals = summarize(all, events, payments, signupRows, enrollments, ids, trialUsers, extras);
-  const roles = ids.map((id) => ({ key: id, ...summarize(all, events, payments, signupRows, enrollments, [id], trialUsers, { mrrByUser }) }));
+  const roles = ids.map((id) => ({ key: id, ...summarize(all, events, payments, signupRows, enrollments, [id], trialUsers, { mrrByUser, forecastByCampaign }) }));
   const roleOf = new Map(known.map((item) => [item.key, item.role]));
   const byRole = Object.keys(ROLE_LABELS)
     .map((role) => {
       const roleKeys = ids.filter((id) => roleOf.get(id) === role);
       if (!roleKeys.length) return null;
-      return { role, label: ROLE_LABELS[role], campaigns: roleKeys.length, ...summarize(all, events, payments, signupRows, enrollments, roleKeys, trialUsers, { mrrByUser }) };
+      return { role, label: ROLE_LABELS[role], campaigns: roleKeys.length, ...summarize(all, events, payments, signupRows, enrollments, roleKeys, trialUsers, { mrrByUser, forecastByCampaign }) };
     })
     .filter(Boolean);
   const scopedSends = all.filter((send) => ids.includes(send.campaign_id));

@@ -13,6 +13,8 @@ import ChatConversation from '../../models/ChatConversation.js';
 import ChatMessage from '../../models/ChatMessage.js';
 import { parsePageLimitPagination } from '../../utils/pagination.js';
 import { emitAdminPlatformLead } from '../realtime/workspaceSocket.js';
+import { loadLeadSubscription } from './leadSubscriptionDetail.js';
+import { leadAccountFacts, loadLeadCampaignMemberships, deriveLeadStageLabel } from './leadCampaignMembership.js';
 import logger from '../../utils/logger.js';
 import {
   cleanDisplayText,
@@ -23,7 +25,7 @@ import {
   userChatTurns,
 } from './adminPipelineStage.js';
 
-const SUBSCRIBED = ['free_trial', 'trialing', 'active', 'past_due'];
+const SUBSCRIBED = ['trialing', 'active', 'past_due'];
 // Admin lead pipeline should only include homepage chatbot and direct inquiry records.
 // Property-match records are a separate lead detail surface and should not be counted here.
 const DESK_SOURCES = ['landing_chat', 'direct_inquiry', 'campaign'];
@@ -69,7 +71,7 @@ function deskTopic(row) {
 export async function presentInquiries(inquiries, { fullTranscript = false } = {}) {
   const emails = [...new Set(inquiries.map((row) => text(row.email).toLowerCase()).filter(Boolean))];
   const emailUsers = emails.length
-    ? await User.find({ email: { $in: emails } }).collation({ locale: 'en', strength: 2 }).select('_id email first_name last_name phone role').lean()
+    ? await User.find({ email: { $in: emails } }).collation({ locale: 'en', strength: 2 }).select('_id email first_name last_name phone role createdAt acquisition.campaign_id profile_image').lean()
     : [];
   const userIds = [
     ...new Set([
@@ -93,19 +95,31 @@ export async function presentInquiries(inquiries, { fullTranscript = false } = {
     if (!enrollmentByEmail.has(key)) enrollmentByEmail.set(key, row);
   }
   const [users, profiles, proSubs, clientSubs] = await Promise.all([
-    userIds.length ? User.find({ _id: { $in: userIds } }).select('first_name last_name email phone role').lean() : [],
+    userIds.length ? User.find({ _id: { $in: userIds } }).select('first_name last_name email phone role createdAt acquisition.campaign_id profile_image').lean() : [],
     userIds.length ? ProfessionalProfile.find({ user_id: { $in: userIds } }).select('user_id phone').lean() : [],
     userIds.length
-      ? Subscription.find({ user_id: { $in: userIds }, status: { $in: SUBSCRIBED } }).select('user_id').lean()
+      ? Subscription.find({ user_id: { $in: userIds }, status: { $in: SUBSCRIBED } }).select('user_id plan_key').lean()
       : [],
     userIds.length
-      ? ClientSubscription.find({ user_id: { $in: userIds }, status: { $in: ['trialing', 'active', 'past_due'] } }).select('user_id').lean()
+      ? ClientSubscription.find({ user_id: { $in: userIds }, status: { $in: ['trialing', 'active', 'past_due'] } }).select('user_id tier').lean()
       : [],
   ]);
   const subscribed = new Set([
     ...proSubs.map((row) => String(row.user_id)),
     ...clientSubs.map((row) => String(row.user_id)),
   ]);
+  const planByUser = new Map([
+    ...proSubs.map((row) => [String(row.user_id), row.plan_key || '']),
+    ...clientSubs.map((row) => [String(row.user_id), row.tier || '']),
+  ]);
+  const SubscriptionPayment = (await import('../../models/SubscriptionPayment.js')).default;
+  const revenueRows = subscribed.size && SubscriptionPayment.db?.readyState === 1
+    ? await SubscriptionPayment.aggregate([
+      { $match: { user_id: { $in: [...subscribed].map((id) => new mongoose.Types.ObjectId(id)) }, amount_cents: { $gt: 0 }, purchase_type: { $ne: 'storefront_template' } } },
+      { $group: { _id: '$user_id', paid: { $sum: '$amount_cents' }, refunded: { $sum: { $add: [{ $ifNull: ['$refunded_cents', 0] }, { $ifNull: ['$disputed_cents', 0] }] } } } },
+    ])
+    : [];
+  const revenueByUser = new Map(revenueRows.map((row) => [String(row._id), Math.max(0, Number(row.paid || 0) - Number(row.refunded || 0))]));
   const usersById = new Map(users.map((user) => [String(user._id), user]));
   const profilePhoneByUser = new Map(profiles.map((profile) => [String(profile.user_id), profile.phone]));
   const usersByEmail = new Map(emailUsers.map((user) => [text(user.email).toLowerCase(), user]));
@@ -148,6 +162,11 @@ export async function presentInquiries(inquiries, { fullTranscript = false } = {
       chat_state: row.chat_state || null,
       chat_events: Array.isArray(row.chat_events) ? row.chat_events : [],
       on_plan: Boolean(user && subscribed.has(String(user._id))),
+      signed_up_at: user?.createdAt || null,
+      profile_image: text(user?.profile_image) || null,
+      plan: user && subscribed.has(String(user._id)) ? (planByUser.get(String(user._id)) || '') : '',
+      revenue_cents: user ? (revenueByUser.get(String(user._id)) || 0) : 0,
+      signup_campaign: user?.acquisition?.campaign_id || '',
       created_at: row.createdAt || null,
       transcript: Array.isArray(row.transcript)
         ? (fullTranscript ? row.transcript : row.transcript.slice(-12)).map((item) => ({
@@ -407,6 +426,10 @@ export async function getAdminSalesLeadService(id) {
   ]);
   await attachCallEligibility([item], [row]);
   item.campaign_enrollments = history.campaign_enrollments;
+  item.subscription = await loadLeadSubscription(row).catch(() => null);
+  const accountFacts = await leadAccountFacts(row).catch(() => null);
+  item.campaign_memberships = await loadLeadCampaignMemberships(row, accountFacts).catch(() => []);
+  item.stage_auto = deriveLeadStageLabel({ row, facts: accountFacts, campaignFinished: item.campaign_memberships.some((m) => m.kind === 'role' && m.status === 'completed'), clicked: (history.campaign_emails || []).some((e) => (e.events || []).includes('clicked')), emailed: (history.campaign_emails || []).length > 0 });
   item.campaign_emails = history.campaign_emails;
   const legacy = Array.isArray(row.guide_emails) ? row.guide_emails : [];
   if (legacy.length) {

@@ -87,6 +87,7 @@ import {
 import { deleteAdminSalesLeadService, deleteBouncedSalesLeadsService, getAdminSalesLeadService, listAdminSalesPipelineService, moveAdminLeadStageService, updateAdminSalesLeadRoleService } from '../services/admin/adminSalesPipelineService.js';
 import { decideSalesCallQueueService, listSalesCallQueueService, pauseSalesCallListService } from '../services/admin/salesCallQueueService.js';
 import { addSalesLeadToCampaignService } from '../services/admin/salesLeadCampaignService.js';
+import { leadCampaignEnrollmentActionService } from '../services/admin/leadCampaignEnrollmentAction.js';
 import { salesLeadCallLinkService, saveAdminCallPermissionService } from '../services/admin/callPermissionService.js';
 import { readNurtureFollowupState, saveNurtureFollowupEnabled } from '../jobs/nurtureFollowupJob.js';
 import { closeAdminLeadService, insightAdminLeadService } from '../services/admin/adminLeadGuideEmailService.js';
@@ -374,6 +375,7 @@ export const adminUpdateSalesLeadRole = handle((req) => updateAdminSalesLeadRole
 export const adminDecideSalesCallQueue = handle((req) => decideSalesCallQueueService(req.params.id, req.body, req.user));
 export const adminListSalesCallQueue = handle(() => listSalesCallQueueService());
 export const adminPauseSalesCallList = handle((req) => pauseSalesCallListService(req.body || {}, req.user));
+export const adminLeadCampaignEnrollmentAction = handle((req) => leadCampaignEnrollmentActionService(req.params.id, req.body || {}, req.user));
 export const adminAddSalesLeadToCampaign = handle((req) => addSalesLeadToCampaignService(req.params.id, req.body || {}, req.user));
 export const adminSalesLeadCallLink = handle((req) => salesLeadCallLinkService(req.params.id));
 export const adminSaveSalesLeadCallPermission = handle((req) => saveAdminCallPermissionService(req.params.id, req.body || {}, req.user));

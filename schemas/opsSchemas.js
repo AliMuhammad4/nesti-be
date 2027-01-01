@@ -44,7 +44,7 @@ export const enterpriseInquiryCreateSchema = Joi.object({
   email: Joi.string().email().allow('', null),
   phone: str.max(40),
   full_name: str.max(160),
-  interest_role: Joi.string().valid('agent', 'mortgage_broker', 'lawyer', 'client', '').allow(null, ''),
+  interest_role: Joi.string().valid('agent', 'mortgage_broker', 'lawyer', 'client', 'investor', 'other', '').allow(null, ''),
   source: Joi.string().valid('demo', 'contact', 'inquiry', 'support', 'direct_inquiry', 'newsletter').default('inquiry'),
   city: Joi.string().allow('', null).max(120),
   country: Joi.string().allow('', null).max(80),
@@ -62,7 +62,8 @@ export const adminPipelineStageSchema = Joi.object({
 });
 
 export const adminSalesCallQueueSchema = Joi.object({
-  action: Joi.string().valid('approve', 'snooze', 'skip', 'reopen', 'team_result', 'enqueue').required(),
+  action: Joi.string().valid('approve', 'snooze', 'skip', 'remove', 'reopen', 'team_result', 'enqueue').required(),
+  save_permission: Joi.boolean().optional(),
   outcome: Joi.string().valid('interested', 'callback', 'declined', 'plan_recommended', 'no_answer', 'do_not_call', 'needs_review').optional(),
   snooze_until: Joi.string().isoDate().allow('', null).optional(),
   skip_reason: Joi.string().trim().max(240).allow('', null).optional(),

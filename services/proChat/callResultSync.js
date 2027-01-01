@@ -4,9 +4,8 @@ import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
 import User from '../../models/User.js';
 import Subscription from '../../models/Subscription.js';
 import ClientSubscription from '../../models/ClientSubscription.js';
-import { nextWeekdayWindow, zoneForRegion } from '../campaign/campaignSchedule.js';
-import { isSuppressed, suppressEmail } from '../campaign/campaignLedger.js';
-import { stopJourneys } from '../campaign/campaignJourney.js';
+import { nextWeekdayWindow, zoneForRegionKnown, zoneForPhone } from '../campaign/campaignSchedule.js';
+import { isSuppressed } from '../campaign/campaignLedger.js';
 import { ACQUISITION_PAID_STATUSES } from '../campaign/campaignEligibility.js';
 import { bumpSalesPipelineVersion } from '../admin/salesPipelineVersion.js';
 
@@ -34,6 +33,18 @@ async function hasActiveSubscription(address) {
   const [pro, client] = await Promise.all([
     Subscription.exists({ user_id: user._id, status: { $in: ACQUISITION_PAID_STATUSES } }),
     ClientSubscription.exists({ user_id: user._id, status: { $in: ACQUISITION_PAID_STATUSES } }),
+  ]);
+  return Boolean(pro || client);
+}
+
+async function hasPaidPlanNow(address) {
+  if (!address) return false;
+  const user = await User.findOne(emailFilter(address)).select('_id').lean();
+  if (!user?._id) return false;
+  const paidNow = ['active', 'trialing', 'past_due'];
+  const [pro, client] = await Promise.all([
+    Subscription.exists({ user_id: user._id, status: { $in: paidNow } }),
+    ClientSubscription.exists({ user_id: user._id, status: { $in: paidNow } }),
   ]);
   return Boolean(pro || client);
 }
@@ -83,13 +94,13 @@ export async function resumeHeldRoleEmails(now = new Date()) {
     if (await hasActiveSubscription(address)) {
       row.status = 'stopped';
       row.held = false;
-      row.stop_reason = 'paid';
+      row.stop_reason = await hasPaidPlanNow(address) ? 'paid' : 'signed_up';
       row.next_send_at = null;
       await row.save();
       continue;
     }
     const lead = await EnterpriseInquiry.findOne(emailFilter(address)).sort({ updatedAt: -1 }).select('close_outcome email_opted_out voice_pipeline.do_not_call').lean();
-    if (!lead || lead.close_outcome === 'won' || lead.close_outcome === 'lost' || lead.email_opted_out || lead.voice_pipeline?.do_not_call) continue;
+    if (!lead || lead.close_outcome === 'won' || lead.close_outcome === 'lost' || lead.email_opted_out) continue;
     row.status = 'active';
     row.held = false;
     row.stop_reason = '';
@@ -114,7 +125,8 @@ export async function syncCallResult({ callId, inquiryId, outcome, plan = '', no
   if (!effective) return { ok: false };
 
   const now = new Date();
-  const tz = text(inquiry.call_queue?.timezone) || zoneForRegion(inquiry.city || inquiry.country) || '';
+  // Unknown regions stay unknown and are held for an admin instead of falling back to Toronto.
+  const tz = text(inquiry.call_queue?.timezone) || zoneForRegionKnown(inquiry.city || inquiry.country) || zoneForPhone(phone) || '';
   const waitUntil = new Date(now.getTime() + SEVEN_DAYS_MS);
 
   if (effective === 'dial_failed') {
@@ -139,8 +151,6 @@ export async function syncCallResult({ callId, inquiryId, outcome, plan = '', no
           voice_outcome_note: text(note).slice(0, 240),
           voice_outcome_at: now,
           'voice_pipeline.do_not_call': true,
-          email_opted_out: true,
-          email_opted_out_at: now,
           close_outcome: 'lost',
           closed_at: now,
           status: 'resolved',
@@ -149,10 +159,7 @@ export async function syncCallResult({ callId, inquiryId, outcome, plan = '', no
         },
       },
     );
-    if (address) {
-      await suppressEmail(address, 'do_not_call', 'voice');
-      await stopJourneys(address, { reason: 'voice_do_not_call' });
-    }
+    // Do-not-call stops calls and role-campaign emails only. Other emails follow their own rules.
     await stopRoleEmails(address, 'voice_do_not_call');
     if (callId) await ProfessionalCall.updateOne({ _id: callId }, { $set: { result_synced_at: now, voice_outcome: 'do_not_call' } });
     await bumpSalesPipelineVersion();

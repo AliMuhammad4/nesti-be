@@ -6,7 +6,7 @@ import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
 import { allCampaigns, stepsFor } from './campaignCatalog.js';
 import { parseDeliveryKey } from './campaignStats.js';
-import { campaignDeliveryKeyFilter, lifecycleDeliveryKeyFilter, prefixRange } from './deliveryKeyRange.js';
+import { campaignDeliveryKeyFilter, prefixRange } from './deliveryKeyRange.js';
 import { LIFECYCLE_GROUP_KEYS, LIFECYCLE_GROUP_NAMES } from './lifecycleTemplates.js';
 import { lifecycleDeliveryFilter, lifecycleEventCampaignIds, lifecycleGroupForDelivery, lifecycleStepFromKey, lifecycleStepLabel } from './lifecycleAdmin/lifecycleControl.js';
 import { parseRenewalDeliveryKey } from './renewal/renewalMembership.js';
@@ -53,10 +53,10 @@ function timeOf(value) {
   return Number.isNaN(t) ? 0 : t;
 }
 
-async function roleCampaignRows(ids, known, now) {
+async function roleCampaignRows(ids, known, now, preloadedEvents = null) {
   if (!ids.length) return [];
   const [events, deliveries] = await Promise.all([
-    CampaignEvent.find({ campaign_id: { $in: ids } }).select('campaign_id step_id variant cycle email kind occurred_at detail createdAt').batchSize(5000).lean(),
+    preloadedEvents ? preloadedEvents.filter((row) => ids.includes(row.campaign_id)) : CampaignEvent.find({ campaign_id: { $in: ids } }).select('campaign_id step_id variant cycle email kind occurred_at detail createdAt').batchSize(5000).lean(),
     EmailDelivery.find(campaignDeliveryKeyFilter(ids)).select('idempotency_key status last_error createdAt updatedAt').batchSize(5000).lean(),
   ]);
   const sends = new Map();
@@ -125,23 +125,29 @@ async function roleCampaignRows(ids, known, now) {
   });
 }
 
-async function lifecycleRows(groups) {
+async function lifecycleRows(groups, preloadedEvents = null) {
   if (!groups.length) return [];
   const filters = groups.map((key) => lifecycleDeliveryFilter(key));
   const eventIds = [...new Set(groups.flatMap((key) => lifecycleEventCampaignIds(key)))];
-  const [stored, events] = await Promise.all([
-    EmailDelivery.find(filters.length === 1 ? filters[0] : { $or: filters }).select('recipient status idempotency_key provider_message_id createdAt updatedAt settled_at last_error').limit(20000).batchSize(5000).lean(),
-    eventIds.length ? CampaignEvent.find({ campaign_id: { $in: eventIds } }).select('campaign_id step_id email kind occurred_at createdAt detail message_id').batchSize(5000).lean() : [],
-  ]);
+  const stored = await EmailDelivery.find(filters.length === 1 ? filters[0] : { $or: filters }).select('recipient status idempotency_key provider_message_id createdAt updatedAt settled_at last_error').limit(20000).batchSize(5000).lean();
   const keys = stored.map((d) => String(d.idempotency_key || '')).filter(Boolean);
   const messageIds = stored.map((d) => String(d.provider_message_id || '')).filter(Boolean);
-  const [detailEvents, messageEvents] = await Promise.all([
-    keys.length ? CampaignEvent.find({ detail: { $in: keys } }).select('campaign_id step_id email kind occurred_at createdAt detail message_id').batchSize(5000).lean() : [],
-    messageIds.length ? CampaignEvent.find({ message_id: { $in: messageIds } }).select('campaign_id step_id email kind occurred_at createdAt detail message_id').batchSize(5000).lean() : [],
-  ]);
-  const eventById = new Map();
-  for (const ev of [...events, ...detailEvents, ...messageEvents]) eventById.set(String(ev._id), ev);
-  const allEvents = [...eventById.values()];
+  let allEvents;
+  if (preloadedEvents) {
+    const keySet = new Set(keys);
+    const messageSet = new Set(messageIds);
+    const idSet = new Set(eventIds);
+    allEvents = preloadedEvents.filter((ev) => idSet.has(ev.campaign_id) || keySet.has(String(ev.detail || '')) || messageSet.has(String(ev.message_id || '')));
+  } else {
+    const [events, detailEvents, messageEvents] = await Promise.all([
+      eventIds.length ? CampaignEvent.find({ campaign_id: { $in: eventIds } }).select('campaign_id step_id email kind occurred_at createdAt detail message_id').batchSize(5000).lean() : [],
+      keys.length ? CampaignEvent.find({ detail: { $in: keys } }).select('campaign_id step_id email kind occurred_at createdAt detail message_id').batchSize(5000).lean() : [],
+      messageIds.length ? CampaignEvent.find({ message_id: { $in: messageIds } }).select('campaign_id step_id email kind occurred_at createdAt detail message_id').batchSize(5000).lean() : [],
+    ]);
+    const eventById = new Map();
+    for (const ev of [...events, ...detailEvents, ...messageEvents]) eventById.set(String(ev._id), ev);
+    allEvents = [...eventById.values()];
+  }
   const known = new Set(keys);
   const deliveries = [...stored];
   for (const ev of allEvents) {
@@ -216,15 +222,23 @@ async function lifecycleRows(groups) {
   });
 }
 
-async function renewalRows() {
+async function renewalRows(preloadedEvents = null) {
   const deliveries = await EmailDelivery.find({ source: 'campaign_journey', ...prefixRange('renewal:') }).select('recipient status idempotency_key createdAt updatedAt settled_at last_error').batchSize(5000).lean();
   const keys = deliveries.map((d) => String(d.idempotency_key || '')).filter(Boolean);
   const emails = [...new Set(deliveries.map((d) => String(d.recipient || '').toLowerCase()).filter(Boolean))];
-  const events = keys.length || emails.length ? await CampaignEvent.find({
-    campaign_id: RENEWAL_KEY,
-    kind: { $in: ['delivered', 'opened', 'clicked'] },
-    $or: [...(keys.length ? [{ detail: { $in: keys } }] : []), ...(emails.length ? [{ email: { $in: emails } }] : [])],
-  }).select('step_id email kind occurred_at createdAt detail').lean() : [];
+  const engagementKinds = ['delivered', 'opened', 'clicked'];
+  let events = [];
+  if (preloadedEvents) {
+    const keySet = new Set(keys);
+    const emailSet = new Set(emails);
+    events = preloadedEvents.filter((ev) => ev.campaign_id === RENEWAL_KEY && engagementKinds.includes(ev.kind) && (keySet.has(String(ev.detail || '')) || emailSet.has(String(ev.email || '').trim().toLowerCase())));
+  } else if (keys.length || emails.length) {
+    events = await CampaignEvent.find({
+      campaign_id: RENEWAL_KEY,
+      kind: { $in: engagementKinds },
+      $or: [...(keys.length ? [{ detail: { $in: keys } }] : []), ...(emails.length ? [{ email: { $in: emails } }] : [])],
+    }).select('step_id email kind occurred_at createdAt detail').lean();
+  }
   const byKey = new Map();
   const byEmailStep = new Map();
   for (const ev of events) {
@@ -303,6 +317,32 @@ async function namesFor(rows, keys) {
   });
 }
 
+const ROWS_FRESH_MS = 15 * 1000;
+const rowsCache = new Map();
+
+function loadScopeRows(scope, roleIds, groups, renewal, known, now) {
+  const held = rowsCache.get(scope);
+  if (held && (held.pending || Date.now() - held.at < ROWS_FRESH_MS)) return held.value;
+  const value = CampaignEvent.find({}).select('campaign_id step_id variant cycle email kind occurred_at detail message_id createdAt').batchSize(5000).lean().then((events) => Promise.all([
+    roleCampaignRows(roleIds, known, now, events),
+    lifecycleRows(groups, events),
+    renewal ? renewalRows(events) : [],
+  ])).then((parts) => parts.flat());
+  const entry = { at: Infinity, pending: true, value };
+  rowsCache.set(scope, entry);
+  value.then(() => {
+    entry.at = Date.now();
+    entry.pending = false;
+  }, () => {
+    if (rowsCache.get(scope) === entry) rowsCache.delete(scope);
+  });
+  return value;
+}
+
+export function clearSentEmailHistoryCache() {
+  rowsCache.clear();
+}
+
 export async function sentEmailHistory({ campaign = 'all', page = 1, limit = 20, search = '', status = 'all' } = {}, now = new Date()) {
   const known = await allCampaigns();
   const roleKeys = known.map((item) => item.key).filter((key) => key !== RENEWAL_KEY);
@@ -323,12 +363,7 @@ export async function sentEmailHistory({ campaign = 'all', page = 1, limit = 20,
   } else {
     return null;
   }
-  const parts = await Promise.all([
-    roleCampaignRows(roleIds, known, now),
-    lifecycleRows(groups),
-    renewal ? renewalRows() : [],
-  ]);
-  const all = parts.flat();
+  const all = await loadScopeRows(scope, roleIds, groups, renewal, known, now);
   const term = String(search || '').trim().toLowerCase().slice(0, 80);
   let named = all;
   if (term) {

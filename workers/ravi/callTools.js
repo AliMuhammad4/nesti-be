@@ -43,6 +43,7 @@ export function createCallTools(c) {
           userId: caller.userId,
           planLabel: args?.plan,
           campaignId: caller.campaignId,
+          email: caller.email,
         });
         if (link.url) {
           await ProfessionalCall.updateOne({ _id: callId }, { $set: { voice_checkout_url: link.url } });

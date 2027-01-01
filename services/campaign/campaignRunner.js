@@ -21,6 +21,8 @@ import { activeAnnualPercent, publishedContent, renderCampaignEmail } from './ca
 import { greetingName } from './contactName.js';
 import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import User from '../../models/User.js';
+import Subscription from '../../models/Subscription.js';
+import ClientSubscription from '../../models/ClientSubscription.js';
 import { runCampaignLifecycle } from './campaignLifecycle.js';
 import { conversionPriority, conversionPriorityBatch } from './campaignPriority.js';
 
@@ -75,7 +77,7 @@ async function currentFirstName(row) {
 }
 
 async function salesBlock(row) {
-  const leads = await EnterpriseInquiry.find({ email: row.email }).select('close_outcome email_opted_out closed_at voice_pipeline.do_not_call pipeline_stage voice_outcome voice_outcome_at').lean();
+  const leads = await EnterpriseInquiry.find({ email: row.email }).select('close_outcome email_opted_out closed_at voice_pipeline.do_not_call pipeline_stage voice_outcome voice_outcome_at call_queue.last_called_at voice_pipeline.updated_at reopened_at createdAt').lean();
   if (!leads.length) return null;
   if (leads.some((lead) => lead.voice_pipeline?.do_not_call)) return 'stop';
   if (leads.some((lead) => lead.close_outcome === 'won' || lead.close_outcome === 'lost')) {
@@ -84,8 +86,16 @@ async function salesBlock(row) {
     const restartedAt = restarted ? new Date(restarted.occurred_at || restarted.createdAt).getTime() : 0;
     if (!restartedAt || restartedAt < closedAt) return 'stop';
   }
-  if (leads.some((lead) => lead.pipeline_stage === 'calling' || lead.voice_outcome === 'callback')) return 'pause';
+  // Sales conversations pause role emails for 7 days after the last conversation or call result.
   const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const lastTouch = (lead) => Math.max(
+    new Date(lead.voice_outcome_at || 0).getTime(),
+    new Date(lead.call_queue?.last_called_at || 0).getTime(),
+    new Date(lead.voice_pipeline?.updated_at || 0).getTime(),
+    new Date(lead.reopened_at || 0).getTime(),
+    new Date(lead.createdAt || 0).getTime(),
+  );
+  if (leads.some((lead) => (lead.pipeline_stage === 'calling' || lead.voice_outcome === 'callback') && lastTouch(lead) > weekAgo)) return 'pause';
   if (leads.some((lead) => (lead.pipeline_stage === 'ready' || ['interested', 'plan_recommended'].includes(lead.voice_outcome)) && new Date(lead.voice_outcome_at || 0).getTime() > weekAgo)) return 'pause';
   return null;
 }
@@ -134,7 +144,7 @@ export async function sendDueCampaignBatch(now = new Date()) {
     const blocked = blockReasons.get(address) || '';
     if (blocked) {
       row.status = 'stopped';
-      row.stop_reason = blocked;
+      row.stop_reason = await stopReasonForBlock(blocked, row, address);
       await row.save();
       continue;
     }
@@ -347,6 +357,18 @@ async function ensureCampaignIndexes() {
       logger.warn('Campaign event index was not created', { index: options.name, message: error?.message });
     }
   }
+}
+
+async function stopReasonForBlock(blocked, row, address) {
+  if (blocked !== 'paid') return blocked;
+  const user = row.user_id ? { _id: row.user_id } : await User.findOne({ email: address }).collation({ locale: 'en', strength: 2 }).select('_id').lean();
+  if (!user?._id) return blocked;
+  const paidNow = ['active', 'trialing', 'past_due'];
+  const [pro, client] = await Promise.all([
+    Subscription.exists({ user_id: user._id, status: { $in: paidNow } }),
+    ClientSubscription.exists({ user_id: user._id, status: { $in: paidNow } }),
+  ]);
+  return pro || client ? 'paid' : 'signed_up';
 }
 
 async function runCampaignTick() {

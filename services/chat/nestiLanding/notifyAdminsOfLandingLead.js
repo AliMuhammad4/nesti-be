@@ -156,7 +156,7 @@ export async function placeLandingChatOnSubscriptionDesk({ leadMatch, contactInf
     status: 'pending',
     pipeline_stage: 'new',
   });
-  if (text(factors.audience_role)) queueAutoEnrollNewLead(created);
+  queueAutoEnrollNewLead(created);
   return created;
 }
 

@@ -18,6 +18,13 @@ const subscriptionPaymentSchema = new mongoose.Schema({
   link: { type: String, default: '' },
   revenue_kind: { type: String, default: '' },
   attribution_checked_at: { type: Date, default: null },
+  refunded_cents: { type: Number, default: 0 },
+  refunded_at: { type: Date, default: null },
+  disputed_cents: { type: Number, default: 0 },
+  dispute_status: { type: String, default: '' },
+  stripe_charge_id: { type: String, default: '' },
+  original_campaign_id: { type: String, default: '' },
+  purchase_type: { type: String, default: '' },
 }, { timestamps: true });
 
 subscriptionPaymentSchema.index({ stripe_invoice_id: 1 }, { unique: true });

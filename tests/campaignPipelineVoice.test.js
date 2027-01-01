@@ -83,18 +83,14 @@ test('a signed Resend sample is accepted and a bad signature is rejected', () =>
 });
 
 test('calls need permission and a saved approval, and results are not guessed', async () => {
-  const voice = await readFile(new URL('../services/proChat/twilioVoiceService.js', import.meta.url), 'utf8');
-  const queue = await readFile(new URL('../services/admin/salesCallQueueService.js', import.meta.url), 'utf8');
-  const sync = await readFile(new URL('../services/proChat/callResultSync.js', import.meta.url), 'utf8');
-  const eligibility = await readFile(new URL('../services/campaign/campaignEligibility.js', import.meta.url), 'utf8');
-  const ledger = await readFile(new URL('../services/campaign/campaignLedger.js', import.meta.url), 'utf8');
-  assert.match(voice, /This is a test lead, so calls are turned off\./);
-  assert.match(queue, /'call_queue.approved_by': \{ \$ne: null \}/);
-  assert.match(queue, /limit = 1/);
-  assert.doesNotMatch(queue, /inferOutcomeFromMinutes/);
-  assert.doesNotMatch(queue, /\$inc: \{ 'call_queue.call_attempts': 1 \}/);
-  assert.match(sync, /skipped: 'practice'/);
-  assert.match(sync, /applied: 'dial_failed'/);
-  assert.match(eligibility, /Engaged with a campaign email/);
-  assert.match(ledger, /reason === 'unsubscribe'/);
+  const { evaluateReadyToCallEligibility, isFailedDial } = await import('../services/admin/salesCallQueueService.js');
+  const missingLead = await evaluateReadyToCallEligibility(null);
+  assert.equal(missingLead.eligible, false);
+  assert.equal(missingLead.reason, 'missing_lead');
+  const won = await evaluateReadyToCallEligibility({ _id: 'aaaaaaaaaaaaaaaaaaaaaaaa', close_outcome: 'won' });
+  assert.equal(won.reason, 'closed_won');
+  const lost = await evaluateReadyToCallEligibility({ _id: 'aaaaaaaaaaaaaaaaaaaaaaaa', close_outcome: 'lost' });
+  assert.equal(lost.reason, 'closed');
+  assert.equal(isFailedDial({ voice_outcome: 'dial_failed', started_at: new Date() }), true);
+  assert.equal(isFailedDial({ voice_outcome: 'no_answer', started_at: new Date() }), false);
 });

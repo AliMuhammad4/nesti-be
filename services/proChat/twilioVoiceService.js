@@ -366,6 +366,10 @@ async function savePhoneCallResult(callId, reason) {
     outcome: unanswered ? 'no_answer' : 'dial_failed',
     note: reason,
   }).catch(() => {});
+  // A Twilio trial limit that arrives after dialing pauses the whole call list.
+  if (!unanswered && /trial|not verified|21219|32100/i.test(text(reason))) {
+    await import('../admin/salesPipelineVersion.js').then((mod) => mod.setCallListPaused(text(reason).slice(0, 240) || 'Twilio trial limit')).catch(() => {});
+  }
 }
 
 function watchPhoneDial({ callId, roomName, dialing, answered }) {
@@ -449,11 +453,7 @@ export async function startAdminVoiceCall({
       return fail(409, phoneBlocks[gate.reason], { reason: gate.reason });
     }
     if (!inquiry?.call_permission?.allowed) {
-      const permissionPhone = gate.phone || normalizeE164(loaded.phone) || '';
-      await EnterpriseInquiry.updateOne(
-        { _id: inquiry._id },
-        { $set: { call_permission: { allowed: true, phone: permissionPhone, source: 'admin', wording: 'Call by phone started by an admin.', at: new Date(), admin_id: actorUser?._id || actorUser?.id || null } } },
-      );
+      return fail(409, 'This lead has not given call permission, so the call cannot start.', { reason: 'missing_call_permission' });
     }
     await recordAdminAudit({
       actorUserId: actorUser?._id || actorUser?.id || null,

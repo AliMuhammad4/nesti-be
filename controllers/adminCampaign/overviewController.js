@@ -11,7 +11,7 @@ import EnterpriseInquiry from '../../models/EnterpriseInquiry.js';
 import EmailSuppression from '../../models/EmailSuppression.js';
 import EmailDelivery from '../../models/EmailDelivery.js';
 import CampaignTemplate from '../../models/CampaignTemplate.js';
-import { campaignStats } from '../../services/campaign/campaignStats.js';
+import { campaignStats, emailedNoClickPeople } from '../../services/campaign/campaignStats.js';
 import { lifecycleChartStats, lifecycleCurrentEmails, prefetchLifecycleSent } from '../../services/campaign/lifecycleAdmin/lifecycleData.js';
 import { LIFECYCLE_GROUP_KEYS } from '../../services/campaign/lifecycleTemplates.js';
 import { renewalAnalytics } from '../../services/campaign/renewal/renewalAnalytics.js';
@@ -23,6 +23,8 @@ const LIFECYCLE_LABELS = {
   behavioral_automation: 'Behavioral automation',
 };
 import { nextWeekdayWindow } from '../../services/campaign/campaignSchedule.js';
+import { automatedCampaignResults, rangeFromQuery } from '../../services/campaign/automatedCampaignResults.js';
+import { billingHealth } from '../../services/billing/stripeReconcileService.js';
 
 export function uniqueStudioContactCount(groups) {
   const emails = new Set();
@@ -114,7 +116,26 @@ async function overviewActions(now, releaseByKey, campaigns, allEnrollments) {
     clicked_unsigned: emails.filter((email) => !known.has(email)).length,
     unpublished: keys.map((key) => ({ key, count: unpublished.get(key) || 0 })).filter((row) => row.count),
     webhook_configured: Boolean(String(process.env.RESEND_WEBHOOK_SECRET || '').trim()),
+    billing: await billingHealth().catch(() => null),
   };
+}
+
+const MONEY_FIELDS = ['signups', 'trials', 'conversions', 'new_customers', 'renewals', 'subscription_upgrades', 'revenue_cents', 'first_revenue_cents', 'renewal_revenue_cents', 'upgrade_revenue_cents', 'refunded_cents', 'mrr_cents', 'expected_earnings_cents', 'possible_earnings_cents'];
+
+/** Put real signup and revenue results on the automated campaign rows, and add them to the totals. */
+async function withAutomatedResults(rows, totals, range) {
+  const keys = rows.map((row) => row.key).filter(Boolean);
+  const results = await automatedCampaignResults(keys, range).catch(() => new Map());
+  for (const row of rows) {
+    const real = results.get(row.key);
+    if (real) Object.assign(row, real);
+  }
+  if (totals) {
+    for (const field of MONEY_FIELDS) {
+      totals[field] = (totals[field] || 0) + rows.reduce((sum, row) => sum + (results.get(row.key)?.[field] || 0), 0);
+    }
+  }
+  return rows;
 }
 
 export async function adminCampaignOverview(req, res) {
@@ -261,11 +282,8 @@ export async function adminCampaignOverview(req, res) {
     analyticsTotals.clicks = (base.clicks || 0) + (rt?.clicks || 0) + lifecycleTotals.reduce((total, chart) => total + (chart?.totals?.clicks || chart?.totals?.clickers || 0), 0);
     analyticsTotals.unsubscribed = (base.unsubscribed || 0) + (rt?.unsubscribed || 0);
     analyticsTotals.complained = (base.complained || 0) + (rt?.complained || 0);
-    analyticsTotals.subscription_upgrades = (base.subscription_upgrades || 0) + (rt?.upgrades_attributed || 0);
-    analyticsTotals.conversions = (base.conversions || 0) + (rt?.renewals_attributed || 0) + (rt?.upgrades_attributed || 0);
-    analyticsTotals.revenue_cents = (base.revenue_cents || 0) + (rt?.renewal_revenue_cents || 0);
-    analyticsTotals.renewal_revenue_cents = (base.renewal_revenue_cents || 0) + (rt?.renewal_revenue_cents || 0);
-    analyticsTotals.mrr_cents = (base.mrr_cents || 0) + (rt?.renewal_mrr_cents || 0);
+    await withAutomatedResults(graphRoles.filter((row) => LIFECYCLE_GROUP_KEYS.includes(row.key) || row.key === 'subscription_renewal'), analyticsTotals, { start: null, end: null });
+    analyticsTotals.emailed_no_click = (await emailedNoClickPeople([...campaigns.map((item) => item.key), ...LIFECYCLE_GROUP_KEYS, 'subscription_renewal'])).length;
     const reached = analyticsTotals.recipients || 0;
     const opened = (base.opened || 0) + lifecycleTotals.reduce((total, chart) => total + (chart?.totals?.opened || 0), 0) + (rt?.opened || 0);
     analyticsTotals.opened = opened;
@@ -538,11 +556,9 @@ export async function adminCampaignAnalytics(req, res) {
     analyticsTotals.clicks = (base.clicks || 0) + (rt?.clicks || 0) + lifecycleCharts.reduce((total, chart) => total + (chart?.totals?.clicks || chart?.totals?.clickers || 0), 0);
     analyticsTotals.unsubscribed = (base.unsubscribed || 0) + (rt?.unsubscribed || 0);
     analyticsTotals.complained = (base.complained || 0) + (rt?.complained || 0);
-    analyticsTotals.subscription_upgrades = (base.subscription_upgrades || 0) + (rt?.upgrades_attributed || 0);
-    analyticsTotals.conversions = (base.conversions || 0) + (rt?.renewals_attributed || 0) + (rt?.upgrades_attributed || 0);
-    analyticsTotals.revenue_cents = (base.revenue_cents || 0) + (rt?.renewal_revenue_cents || 0);
-    analyticsTotals.renewal_revenue_cents = (base.renewal_revenue_cents || 0) + (rt?.renewal_revenue_cents || 0);
-    analyticsTotals.mrr_cents = (base.mrr_cents || 0) + (rt?.renewal_mrr_cents || 0);
+    const analyticsRange = rangeTotals ? rangeFromQuery({ days, startDate: filters.startDate, endDate: filters.endDate }) : { start: null, end: null };
+    await withAutomatedResults(extraRows.map((row) => Object.assign(row, { key: row.role })), analyticsTotals, analyticsRange);
+    analyticsTotals.emailed_no_click = (await emailedNoClickPeople([...known.map((item) => item.key), ...LIFECYCLE_GROUP_KEYS, 'subscription_renewal'], analyticsRange)).length;
     const people = analyticsTotals.recipients || 0;
     const opened = (base.opened || 0) + lifecycleCharts.reduce((total, chart) => total + (chart?.totals?.opened || 0), 0) + (rt?.opened || 0);
     analyticsTotals.opened = opened;

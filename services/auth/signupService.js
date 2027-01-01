@@ -115,9 +115,19 @@ export function acquisitionFromPayload(payload = {}) {
   };
 }
 
+/** Same as acquisitionFromPayload, but credit needs a campaign click in the 30 days before signup. */
+export async function creditedAcquisitionFromPayload(payload = {}) {
+  const base = acquisitionFromPayload(payload);
+  if (!base.campaign_id) return base;
+  const { signupCredit } = await import('../campaign/campaignCredit.js');
+  const credit = await signupCredit({ email: payload.email, token: payload.campaign_token });
+  if (credit) return { ...base, step_id: credit.step_id, variant: credit.variant, link: credit.link || base.link, campaign_id: credit.campaign_id };
+  return { ...base, campaign_id: '', step_id: '', variant: '', link: '', token: '', first_touch_at: null };
+}
+
 export const signupService = async (payload) => {
   const { email, password, first_name, last_name, role, phone, invite_token } = payload;
-  const acquisition = acquisitionFromPayload(payload);
+  const acquisition = await creditedAcquisitionFromPayload(payload);
   const normalizedEmail = String(email || '').toLowerCase().trim();
   const firstName = String(first_name || '').trim();
   const lastName = String(last_name || '').trim();

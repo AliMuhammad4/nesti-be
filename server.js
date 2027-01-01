@@ -6,6 +6,7 @@ import { initWorkspaceSocket } from './services/realtime/workspaceSocket.js';
 import { scheduleMonthlyRewardJob } from './jobs/rewardMonthlyJob.js';
 import { scheduleNurtureFollowupJob } from './jobs/nurtureFollowupJob.js';
 import { scheduleTrialNoticeJob } from './jobs/trialNoticeJob.js';
+import { scheduleStripeReconcileJob } from './jobs/stripeReconcileJob.js';
 import { scheduleCalendlyWebhookRetryJob } from './services/calendly/calendlyWebhookQueue.js';
 import { startCallMinutesReconciliation } from './services/proChat/callMinutesService.js';
 import { startRecordingIngestion } from './services/proChat/recordingIngestionService.js';
@@ -66,6 +67,7 @@ async function startServer() {
       logger.warn('Admin read snapshot startup skipped', { message: error?.message });
     });
     scheduleTrialNoticeJob();
+    scheduleStripeReconcileJob();
     scheduleCalendlyWebhookRetryJob();
     void resumeMissingAdminLeadInsights().catch((error) => {
       logger.warn('Missing admin lead insights were not resumed', { message: error?.message });

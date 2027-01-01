@@ -4,10 +4,40 @@ import ClientSubscription from '../../models/ClientSubscription.js';
 import SubscriptionPayment from '../../models/SubscriptionPayment.js';
 import CheckoutIntent from '../../models/CheckoutIntent.js';
 import EmailCampaignEnrollment from '../../models/EmailCampaignEnrollment.js';
-import CampaignEvent from '../../models/CampaignEvent.js';
 import { readCampaignToken } from './campaignCore.js';
+import { paymentCredit } from './campaignCredit.js';
+import { invoiceIsStorefrontTemplate } from '../billing/storefrontTemplates/unlock.js';
 
 const ID_PATTERN = /^[a-f0-9]{24}$/i;
+const PLAN_RANK = { basic: 1, essential: 1, standard: 2, plus: 2, enterprise: 3, premium: 3, pro: 3 };
+
+function planRank(plan) {
+  return PLAN_RANK[String(plan || '').toLowerCase().replace(/^client_/, '')] || 0;
+}
+
+/** A refund cannot take more than the payment itself. */
+export function refundedCentsFor(amountCents, charge) {
+  return Math.min(Number(amountCents || 0), Math.max(0, Number(charge?.amount_refunded || 0)));
+}
+
+/** An open or lost dispute holds the disputed amount; a won dispute holds nothing. */
+export function disputedCentsFor(amountCents, dispute, { closed = false } = {}) {
+  const status = String(dispute?.status || '');
+  const lost = closed && status !== 'won' && status !== 'warning_closed';
+  const open = !closed && !['won', 'warning_closed'].includes(status);
+  return open || lost ? Math.min(Number(amountCents || 0), Number(dispute?.amount || 0)) : 0;
+}
+
+/** The invoice's real paid time, falling back to when the invoice was created. */
+export function invoicePaidAt(invoice, fallback = new Date()) {
+  const seconds = Number(invoice?.status_transitions?.paid_at || 0) || Number(invoice?.created || 0);
+  return seconds > 0 ? new Date(seconds * 1000) : fallback;
+}
+
+function invoiceChargeId(invoice) {
+  const raw = invoice?.charge || invoice?.payments?.data?.[0]?.payment?.charge || '';
+  return String(typeof raw === 'object' ? raw?.id || '' : raw || '');
+}
 
 export async function stopJourneys(email, { paid = false, userId = null, reason = '' } = {}) {
   const address = String(email || '').trim().toLowerCase();
@@ -61,60 +91,8 @@ async function payerFor(customerId, meta = {}) {
   return { userId, professional, client };
 }
 
-async function touchForUser(userId, before, meta = {}) {
-  const intent = userId
-    ? await CheckoutIntent.findOne({ user_id: userId, campaign_id: { $gt: '' }, createdAt: { $lte: before } })
-      .sort({ updatedAt: -1 })
-      .select('campaign_id step_id variant link')
-      .lean()
-    : null;
-  if (intent) return { campaign_id: intent.campaign_id, step_id: intent.step_id || '', variant: intent.variant || '', link: intent.link || '' };
-  if (meta.campaign_id) {
-    return { campaign_id: String(meta.campaign_id), step_id: String(meta.step_id || ''), variant: String(meta.variant || ''), link: '' };
-  }
-  if (!userId) return null;
-  const user = await User.findById(userId).select('acquisition').lean();
-  const acquisition = user?.acquisition;
-  if (!acquisition?.campaign_id) return null;
-  return { campaign_id: acquisition.campaign_id, step_id: acquisition.step_id || '', variant: acquisition.variant || '', link: acquisition.link || '' };
-}
-
-const RENEWAL_ATTRIBUTION_MS = 30 * 24 * 60 * 60 * 1000;
-
-async function recentRenewalTouch(userId, before) {
-  if (!userId) return null;
-  const end = new Date(before);
-  if (Number.isNaN(end.getTime())) return null;
-  const user = await User.findById(userId).select('email').lean();
-  const email = String(user?.email || '').trim().toLowerCase();
-  if (!email) return null;
-  const since = new Date(end.getTime() - RENEWAL_ATTRIBUTION_MS);
-  const event = await CampaignEvent.findOne({
-    campaign_id: 'subscription_renewal',
-    email,
-    kind: { $in: ['sent', 'clicked', 'queued'] },
-    createdAt: { $gte: since, $lte: end },
-  }).sort({ createdAt: -1 }).select('step_id variant createdAt occurred_at').lean();
-  if (!event) return null;
-  return { step_id: event.step_id || '', variant: event.variant || 'a', at: new Date(event.createdAt || event.occurred_at) };
-}
-
-async function paymentTouch(userId, before, meta = {}) {
-  const renewal = await recentRenewalTouch(userId, before);
-  if (renewal) {
-    const intent = userId
-      ? await CheckoutIntent.findOne({ user_id: userId, campaign_id: { $gt: '' }, createdAt: { $lte: before } })
-        .sort({ updatedAt: -1 })
-        .select('campaign_id updatedAt createdAt')
-        .lean()
-      : null;
-    const intentAt = intent ? new Date(intent.updatedAt || intent.createdAt || 0).getTime() : 0;
-    const fresherAcquisition = intent && intent.campaign_id !== 'subscription_renewal' && intentAt > renewal.at.getTime();
-    if (!fresherAcquisition) {
-      return { campaign_id: 'subscription_renewal', step_id: renewal.step_id, variant: renewal.variant, link: '' };
-    }
-  }
-  return touchForUser(userId, before, meta);
+async function paymentTouch(userId, before, firstPayment) {
+  return paymentCredit({ userId, paidAt: before, firstPayment });
 }
 
 async function settlePaidUser(userId, amountCents) {
@@ -138,24 +116,47 @@ async function settlePaidUser(userId, amountCents) {
   }
 }
 
-async function revenueKind(userId, amountCents, billingReason, paidAt) {
+async function earlierPaid(userId, paidAt, invoiceId) {
+  if (!userId) return null;
+  return SubscriptionPayment.findOne({
+    user_id: userId,
+    amount_cents: { $gt: 0 },
+    paid_at: { $lt: paidAt },
+    stripe_invoice_id: { $ne: invoiceId },
+    purchase_type: { $ne: 'storefront_template' },
+  }).sort({ paid_at: -1 }).select('plan_key').lean();
+}
+
+export function revenueKindFor({ amountCents, billingReason, planKey, previous }) {
   if (amountCents <= 0) return 'trial';
-  if (billingReason === 'subscription_cycle') return 'renewal';
-  if (!userId) return 'first';
-  const earlier = await SubscriptionPayment.exists({ user_id: userId, amount_cents: { $gt: 0 }, paid_at: { $lt: paidAt } });
-  return earlier ? 'renewal' : 'first';
+  if (!previous) return 'first';
+  if (billingReason !== 'subscription_cycle' && planRank(planKey) > planRank(previous.plan_key) && previous.plan_key) return 'upgrade';
+  return 'renewal';
+}
+
+async function revenueKind(userId, amountCents, billingReason, paidAt, planKey, invoiceId) {
+  const previous = amountCents > 0 ? await earlierPaid(userId, paidAt, invoiceId) : null;
+  return revenueKindFor({ amountCents, billingReason, planKey, previous });
 }
 
 export async function recordPaidInvoice(invoice) {
   const invoiceId = String(invoice?.id || '').trim();
   if (!invoiceId) return null;
+  if (invoiceIsStorefrontTemplate(invoice)) return null;
   const customerId = String(typeof invoice.customer === 'object' ? invoice.customer?.id || '' : invoice.customer || '').trim();
   const meta = invoiceMetadata(invoice);
+  if (meta.purchase_type === 'storefront_template') return null;
   const { userId, professional, client } = await payerFor(customerId, meta);
-  const paidAt = new Date();
+  if (!professional && !client && customerId) {
+    const known = await SubscriptionPayment.exists({ stripe_customer_id: customerId });
+    if (!known && !meta.plan_key && !meta.tier) return null;
+  }
+  const paidAt = invoicePaidAt(invoice);
   const amountCents = Number(invoice.amount_paid || 0);
   const billingReason = String(invoice.billing_reason || '');
-  const touch = await paymentTouch(userId, paidAt, meta);
+  const planKey = professional?.plan_key || client?.tier || String(meta.plan_key || meta.tier || '');
+  const kind = await revenueKind(userId, amountCents, billingReason, paidAt, planKey, invoiceId);
+  const touch = await paymentTouch(userId, paidAt, kind === 'first' || kind === 'trial');
   const audience = professional ? 'professional' : client ? 'client' : meta.audience === 'client' || meta.tier ? 'client' : meta.plan_key ? 'professional' : 'client';
   const row = await SubscriptionPayment.findOneAndUpdate(
     { stripe_invoice_id: invoiceId },
@@ -164,17 +165,19 @@ export async function recordPaidInvoice(invoice) {
         stripe_invoice_id: invoiceId,
         stripe_customer_id: customerId,
         stripe_subscription_id: invoiceSubscriptionId(invoice),
+        stripe_charge_id: invoiceChargeId(invoice),
         user_id: userId || null,
         amount_cents: amountCents,
         currency: invoice.currency || 'usd',
         billing_period: professional?.billing_period || client?.billing_period || String(meta.billing_period || ''),
-        plan_key: professional?.plan_key || client?.tier || String(meta.plan_key || meta.tier || ''),
+        plan_key: planKey,
         audience,
         campaign_id: touch?.campaign_id || '',
+        original_campaign_id: touch?.original_campaign_id || '',
         step_id: touch?.step_id || '',
         variant: touch?.variant || '',
         link: touch?.link || '',
-        revenue_kind: await revenueKind(userId, amountCents, billingReason, paidAt),
+        revenue_kind: kind,
         paid_at: paidAt,
         billing_reason: billingReason,
         attribution_checked_at: userId ? paidAt : null,
@@ -185,7 +188,64 @@ export async function recordPaidInvoice(invoice) {
   if (row && !row.user_id && userId) {
     await SubscriptionPayment.updateOne({ _id: row._id, user_id: null }, { $set: { user_id: userId, stripe_customer_id: row.stripe_customer_id || customerId } });
   }
+  if (row && !row.stripe_charge_id && invoiceChargeId(invoice)) {
+    await SubscriptionPayment.updateOne({ _id: row._id }, { $set: { stripe_charge_id: invoiceChargeId(invoice) } });
+  }
   await settlePaidUser(userId, Number(row?.amount_cents ?? amountCents));
+  return true;
+}
+
+async function paymentForCharge({ invoiceId = '', chargeId = '', customerId = '' }) {
+  if (invoiceId) {
+    const byInvoice = await SubscriptionPayment.findOne({ stripe_invoice_id: invoiceId }).lean();
+    if (byInvoice) return byInvoice;
+  }
+  if (chargeId) {
+    const byCharge = await SubscriptionPayment.findOne({ stripe_charge_id: chargeId }).lean();
+    if (byCharge) return byCharge;
+  }
+  if (customerId && !invoiceId) {
+    return SubscriptionPayment.findOne({ stripe_customer_id: customerId, amount_cents: { $gt: 0 } }).sort({ paid_at: -1 }).lean();
+  }
+  return null;
+}
+
+function idOf(value) {
+  return String(typeof value === 'object' ? value?.id || '' : value || '').trim();
+}
+
+/** A refund lowers the payment's net amount. Returns false when the charge is not a plan payment. */
+export async function recordChargeRefund(charge) {
+  const payment = await paymentForCharge({ invoiceId: idOf(charge?.invoice), chargeId: idOf(charge?.id) });
+  if (!payment) return false;
+  const refunded = refundedCentsFor(payment.amount_cents, charge);
+  await SubscriptionPayment.updateOne(
+    { _id: payment._id },
+    { $set: { refunded_cents: refunded, refunded_at: refunded ? new Date() : null, stripe_charge_id: payment.stripe_charge_id || idOf(charge?.id) } },
+  );
+  return true;
+}
+
+/** An open or lost dispute holds back the disputed amount; a won dispute releases it. */
+export async function recordDispute(dispute, { closed = false } = {}) {
+  const chargeId = idOf(dispute?.charge);
+  let invoiceId = '';
+  if (chargeId && !await SubscriptionPayment.exists({ stripe_charge_id: chargeId })) {
+    try {
+      const { getStripeClient } = await import('../billing/stripeClient.js');
+      const charge = await getStripeClient().charges.retrieve(chargeId);
+      invoiceId = idOf(charge?.invoice);
+    } catch {
+      invoiceId = '';
+    }
+  }
+  const payment = await paymentForCharge({ invoiceId, chargeId });
+  if (!payment) return false;
+  const status = String(dispute?.status || '');
+  await SubscriptionPayment.updateOne(
+    { _id: payment._id },
+    { $set: { dispute_status: status, disputed_cents: disputedCentsFor(payment.amount_cents, dispute, { closed }), stripe_charge_id: payment.stripe_charge_id || chargeId } },
+  );
   return true;
 }
 
@@ -214,11 +274,13 @@ export async function backfillPaymentAttribution({ customerId = '', limit = 50 }
       if (!row.billing_period) set.billing_period = payer?.professional?.billing_period || payer?.client?.billing_period || '';
       if (payer?.professional) set.audience = 'professional';
     }
+    const paidAt = row.paid_at || row.createdAt || new Date();
+    const kind = row.revenue_kind || await revenueKind(userId, Number(row.amount_cents || 0), row.billing_reason || '', paidAt, row.plan_key, row.stripe_invoice_id);
+    if (!row.revenue_kind) set.revenue_kind = kind;
     if (!row.campaign_id) {
-      const touch = await paymentTouch(userId, row.paid_at || row.createdAt || new Date());
-      if (touch) Object.assign(set, { campaign_id: touch.campaign_id, step_id: touch.step_id, variant: touch.variant, link: touch.link });
+      const touch = await paymentTouch(userId, paidAt, kind === 'first' || kind === 'trial');
+      if (touch) Object.assign(set, { campaign_id: touch.campaign_id, original_campaign_id: touch.original_campaign_id || '', step_id: touch.step_id, variant: touch.variant, link: touch.link });
     }
-    if (!row.revenue_kind) set.revenue_kind = await revenueKind(userId, Number(row.amount_cents || 0), row.billing_reason || '', row.paid_at || row.createdAt || new Date());
     const result = await SubscriptionPayment.updateOne({ _id: row._id, campaign_id: row.campaign_id || '', user_id: row.user_id || null }, { $set: set });
     if (!result.modifiedCount) continue;
     filled += 1;
@@ -227,9 +289,21 @@ export async function backfillPaymentAttribution({ customerId = '', limit = 50 }
   return filled;
 }
 
+/** Checkout credit: the last campaign clicked in the last 30 days, else a signed token whose campaign was clicked. */
+export async function checkoutTouch(user, token) {
+  const fromToken = touchFromToken(token);
+  const credit = await paymentCredit({ userId: user?._id, email: user?.email, paidAt: new Date(), firstPayment: true }).catch(() => null);
+  if (credit?.campaign_id) return { campaign_id: credit.campaign_id, step_id: credit.step_id || '', variant: credit.variant || '', link: credit.link || '' };
+  if (!fromToken) return null;
+  const { lastClickCredit } = await import('./campaignCredit.js');
+  const click = await lastClickCredit({ email: user?.email, campaignIds: [fromToken.campaign_id] }).catch(() => null);
+  return click ? fromToken : null;
+}
+
 export async function openCheckoutIntent(user, { planKey, billingPeriod, audience, touch = null }) {
   if (!user?._id) return null;
-  const source = touch?.campaign_id ? touch : user.acquisition?.campaign_id ? user.acquisition : null;
+  const clicked = await paymentCredit({ userId: user._id, email: user.email, paidAt: new Date(), firstPayment: true }).catch(() => null);
+  const source = clicked?.campaign_id ? clicked : touch?.campaign_id ? touch : null;
   const set = {
     plan_key: planKey || '',
     billing_period: billingPeriod || 'month',

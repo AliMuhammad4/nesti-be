@@ -11,7 +11,8 @@ import { pickSalesPhone } from '../proChat/voicePhone.js';
 import { bumpSalesPipelineVersion } from '../admin/salesPipelineVersion.js';
 
 const ROLE_KEYS = new Set(['realtors', 'mortgage_brokers', 'lawyers', 'clients']);
-const PAID = ['free_trial', 'trialing', 'active', 'past_due'];
+// A free trial is not paid, so free-trial members who click still become leads.
+const PAID = ['trialing', 'active', 'past_due'];
 
 function text(value) {
   return String(value || '').trim();

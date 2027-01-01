@@ -20,8 +20,8 @@ const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_CALLING_MS = 30 * 60 * 1000;
 const RETRY_MIN_GAP_MS = 24 * 60 * 60 * 1000;
 const MAX_CALL_ATTEMPTS = 3;
-const PAID_PRO_STATUSES = ['free_trial', 'trialing', 'active', 'past_due'];
-const PAID_CLIENT_STATUSES = ['free_trial', 'trialing', 'active', 'past_due'];
+const PAID_PRO_STATUSES = ['trialing', 'active', 'past_due'];
+const PAID_CLIENT_STATUSES = ['trialing', 'active', 'past_due'];
 const STAGE_RANK = { '': 0, new: 1, calling: 2, ready_to_call: 3, meeting_qualified: 4, ready: 5 };
 const ACTIVE_QUEUE_STATUSES = ['pending', 'approved', 'calling', 'retry', 'snoozed'];
 
@@ -120,7 +120,7 @@ async function isPaidSubscriber(userId) {
 const DIAL_FAILURE_PATTERN = /sip|trial|twilio|livekit|rejected|timed? ?out|could not be started|not verified|failed/i;
 const UNANSWERED_PATTERN = /rang (for \d+ seconds )?without an answer|hung up before answering|was not answered/i;
 
-function isFailedDial(call) {
+export function isFailedDial(call) {
   if (!call) return false;
   if (call.voice_outcome === 'dial_failed') return true;
   const message = text(call.transcription_error_message);
@@ -154,15 +154,29 @@ async function wasCalledRecently(inquiry, address, now) {
   return recent.some((call) => !isFailedDial(call));
 }
 
+/** Compare two phone numbers by the last 10 digits after putting each in one format. */
+export function phonesMatch(left, right) {
+  const a = (normalizeE164(left) || text(left)).replace(/\D/g, '');
+  const b = (normalizeE164(right) || text(right)).replace(/\D/g, '');
+  const digits = b.slice(-10);
+  return Boolean(digits.length >= 7 && a.endsWith(digits));
+}
+
 async function hasDoNotCall(inquiry, address) {
   if (inquiry?.voice_pipeline?.do_not_call) return true;
   const ids = [String(inquiry._id)];
-  const phone = text(inquiry?.phone);
+  const phone = normalizeE164(inquiry?.phone) || text(inquiry?.phone);
   const siblingFilter = [];
   if (address) siblingFilter.push(emailFilter(address));
-  if (phone) siblingFilter.push({ phone });
+  // Phone numbers are compared in one format, with the last digits catching older saved formats.
+  const digits = phone.replace(/\D/g, '').slice(-10);
+  if (digits.length >= 7) siblingFilter.push({ phone: new RegExp(digits.split('').join('\\D*') + '\\D*$') });
   if (siblingFilter.length) {
-    const siblings = await EnterpriseInquiry.find({ $or: siblingFilter }).select('_id voice_pipeline.do_not_call').lean();
+    const siblings = (await EnterpriseInquiry.find({ $or: siblingFilter }).select('_id email phone voice_pipeline.do_not_call').lean())
+      .filter((row) => {
+        if (address && normEmail(row.email) === address) return true;
+        return phonesMatch(phone, row.phone);
+      });
     if (siblings.some((s) => s.voice_pipeline?.do_not_call)) return true;
     for (const s of siblings) {
       const sid = String(s._id);
@@ -182,9 +196,6 @@ export async function evaluateReadyToCallEligibility(inquiry, { skipCooldown = f
   const address = normEmail(inquiry.email);
   if (inquiry.close_outcome === 'won') return { eligible: false, reason: 'closed_won' };
   if (inquiry.close_outcome === 'lost') return { eligible: false, reason: 'closed' };
-  if (address && await EmailSuppression.exists({ email: address, reason: /^do_not_call$/i })) {
-    return { eligible: false, reason: 'do_not_call' };
-  }
   if (await hasDoNotCall(inquiry, address)) {
     return { eligible: false, reason: 'do_not_call' };
   }
@@ -194,15 +205,16 @@ export async function evaluateReadyToCallEligibility(inquiry, { skipCooldown = f
     return { eligible: false, reason: 'test_record', phone, region, timezone: '' };
   }
   const timezone = (region ? zoneForRegionKnown(region) : '') || zoneForPhone(e164PhoneForZone(inquiry, phone));
-  const permittedPhone = normalizeE164(inquiry.call_permission?.phone) || text(inquiry.call_permission?.phone);
-  const hasCallConsent = Boolean(inquiry.call_permission?.allowed && (!permittedPhone || permittedPhone === phone || !phone));
-  if (!hasCallConsent) return { eligible: false, reason: 'missing_call_permission', phone, region, timezone };
   if (await isPaidSubscriber(user?._id || inquiry.user_id)) {
     return { eligible: false, reason: 'paid_subscriber', phone, region, timezone };
   }
   if (!skipCooldown && await wasCalledRecently(inquiry, address, now)) {
     return { eligible: false, reason: 'called_within_7_days', phone, region, timezone };
   }
+  // Ravi calls only with saved call permission for this number and a known time zone.
+  const permittedPhone = normalizeE164(inquiry.call_permission?.phone) || text(inquiry.call_permission?.phone);
+  const hasCallConsent = Boolean(inquiry.call_permission?.allowed && (!permittedPhone || permittedPhone === phone));
+  if (!hasCallConsent) return { eligible: false, reason: 'missing_call_permission', phone, region, timezone };
   if (!timezone) return { eligible: false, reason: 'unknown_region', phone, region, timezone: '' };
   return { eligible: true, phone, region, timezone };
 }
@@ -252,7 +264,14 @@ export async function syncCampaignEngagementToPipeline({ email, kind, campaignId
     const permPhone = normalizeE164(inquiry.call_permission?.phone) || text(inquiry.call_permission?.phone);
     const permitted = Boolean(inquiry.call_permission?.allowed && (!permPhone || permPhone === phone));
     const blockedReason = ['closed_won', 'opted_out', 'suppressed', 'do_not_call', 'test_record', 'paid_subscriber'].includes(gate.reason);
-    if (permitted && inquiry.close_outcome !== 'won' && inquiry.close_outcome !== 'lost' && phone && !blockedReason) {
+    const teamReason = !phone ? 'No phone number is saved, so the team should follow up.' : !permitted ? 'No call permission is saved, so the team should follow up.' : '';
+    if (teamReason && inquiry.close_outcome !== 'won' && inquiry.close_outcome !== 'lost' && !blockedReason) {
+      // Clickers Ravi cannot call go to the Team list with the reason.
+      await EnterpriseInquiry.updateOne(
+        { _id: inquiry._id },
+        { $set: { call_queue: { status: 'pending', trigger: kind, route: 'team', approved_by: null, approved_at: null, scheduled_at: null, snooze_until: null, skip_reason: '', hold_reason: teamReason, call_attempts: Number(inquiry.call_queue?.call_attempts || 0), last_called_at: inquiry.call_queue?.last_called_at || null, last_call_id: inquiry.call_queue?.last_call_id || null, previous_stage: text(inquiry.pipeline_stage) || 'new', timezone: gate.timezone || '' } } },
+      );
+    } else if (permitted && inquiry.close_outcome !== 'won' && inquiry.close_outcome !== 'lost' && phone && !blockedReason) {
       const prevStage = text(inquiry.pipeline_stage) || 'new';
       await EnterpriseInquiry.updateOne(
         { _id: inquiry._id },
@@ -334,6 +353,22 @@ export async function decideSalesCallQueueService(id, body = {}, actorUser = nul
   if (!row) return fail(404, 'Sales lead not found.');
   const now = new Date();
   const actorId = actorUser?._id || actorUser?.id || null;
+  let adminPermission = null;
+
+  if (['enqueue', 'approve'].includes(action) && body?.save_permission === true && !actorId) {
+    return fail(403, 'An admin is required to save call permission.');
+  }
+
+  const permissionAudit = async () => {
+    if (!adminPermission) return;
+    await recordAdminAudit({
+      actorUserId: actorId,
+      action: 'sales.lead.call_permission',
+      targetType: 'sales_lead',
+      targetId: String(row._id),
+      meta: { allowed: true, phone: adminPermission.phone, approved_by: String(actorId), source: 'admin', queue_action: action },
+    });
+  };
 
   if (action === 'enqueue') {
     const status = text(row.call_queue?.status);
@@ -341,25 +376,30 @@ export async function decideSalesCallQueueService(id, body = {}, actorUser = nul
       return fail(409, 'This lead is already on the call list.');
     }
     const gate = await evaluateReadyToCallEligibility(row, { now });
-    if (!gate.eligible && !['missing_call_permission', 'unknown_region'].includes(gate.reason)) {
-      return fail(409, 'This lead cannot join the call list.', { reason: gate.reason || '' });
+    if (gate.reason === 'missing_call_permission' && body?.save_permission === true && actorId) {
+      const { CALL_PERMISSION_WORDING } = await import('./callPermissionService.js');
+      adminPermission = {
+        allowed: true,
+        phone: gate.phone,
+        source: 'admin',
+        wording: CALL_PERMISSION_WORDING,
+        at: now,
+        admin_id: actorId,
+      };
+    }
+    if (!gate.eligible && !adminPermission && !['unknown_region'].includes(gate.reason)) {
+      return fail(409, gate.reason === 'missing_call_permission' ? 'Save call permission for this lead before adding it to the call list.' : 'This lead cannot join the call list.', { reason: gate.reason || '' });
     }
     const tz = gate.timezone || '';
     const held = !tz;
     const scheduledAt = held ? null : nextWeekdayWindow(now, tz);
-    const phone = gate.phone || normalizeE164(row.phone) || text(row.phone);
-    const permissionSet = row.call_permission?.allowed ? {} : {
-      call_permission: {
-        allowed: true,
-        phone,
-        source: 'admin',
-        wording: 'Added to the call list by an admin.',
-        at: now,
-        admin_id: actorId,
-      },
-    };
+    const permissionSet = adminPermission ? { call_permission: adminPermission } : {};
+    const permissionGuard = adminPermission ? {
+      'voice_pipeline.do_not_call': { $ne: true },
+      close_outcome: { $nin: ['won', 'lost'] },
+    } : {};
     const updated = await EnterpriseInquiry.findOneAndUpdate(
-      { _id: row._id, $or: [{ 'call_queue.status': { $in: ['', 'skipped', 'cancelled', 'done', null] } }, { 'call_queue.status': { $exists: false } }] },
+      { _id: row._id, ...permissionGuard, $or: [{ 'call_queue.status': { $in: ['', 'skipped', 'cancelled', 'done', null] } }, { 'call_queue.status': { $exists: false } }] },
       {
         $set: {
           ...permissionSet,
@@ -384,7 +424,8 @@ export async function decideSalesCallQueueService(id, body = {}, actorUser = nul
       },
       { new: true },
     ).lean();
-    if (!updated) return fail(409, 'This lead is already on the call list.');
+    if (!updated) return fail(409, adminPermission ? 'This lead changed before it could be added to the call list. Refresh and try again.' : 'This lead is already on the call list.');
+    await permissionAudit();
     await recordAdminAudit({
       actorUserId: actorId,
       action: 'sales.call_queue.enqueue',
@@ -421,7 +462,23 @@ export async function decideSalesCallQueueService(id, body = {}, actorUser = nul
   }
 
   if (action === 'approve') {
-    const gate = await evaluateReadyToCallEligibility(row, { now });
+    let gate = await evaluateReadyToCallEligibility(row, { now });
+    if (gate.reason === 'missing_call_permission' && body?.save_permission === true && actorId) {
+      if (gate.timezone) {
+        const { CALL_PERMISSION_WORDING } = await import('./callPermissionService.js');
+        adminPermission = {
+          allowed: true,
+          phone: gate.phone,
+          source: 'admin',
+          wording: CALL_PERMISSION_WORDING,
+          at: now,
+          admin_id: actorId,
+        };
+        gate = { ...gate, eligible: true, reason: '' };
+      } else {
+        gate = { ...gate, reason: 'unknown_region' };
+      }
+    }
     if (gate.reason === 'unknown_region' || (gate.eligible && !gate.timezone)) {
       await EnterpriseInquiry.updateOne(
         { _id: row._id },
@@ -430,21 +487,20 @@ export async function decideSalesCallQueueService(id, body = {}, actorUser = nul
       invalidateSyncCaches();
       return fail(400, 'Lead region is unknown, so the call is held.');
     }
-    if (!gate.eligible && gate.reason !== 'missing_call_permission') {
-      return fail(409, 'This lead is not eligible for a call.', { reason: gate.reason || '' });
+    if (!gate.eligible) {
+      return fail(409, gate.reason === 'missing_call_permission' ? 'This lead has not given call permission, so it cannot be approved for Ravi.' : 'This lead is not eligible for a call.', { reason: gate.reason || '' });
     }
     const tz = gate.timezone;
     const scheduledAt = nextWeekdayWindow(now, tz);
-    if (!row.call_permission?.allowed) {
-      await EnterpriseInquiry.updateOne(
-        { _id: row._id },
-        { $set: { call_permission: { allowed: true, phone: gate.phone || normalizeE164(row.phone) || text(row.phone), source: 'admin', wording: 'Approved for the call list by an admin.', at: now, admin_id: actorId } } },
-      );
-    }
     const updated = await EnterpriseInquiry.findOneAndUpdate(
-      { _id: row._id, 'call_queue.status': { $in: ['pending', 'held', 'needs_review', '', null] } },
+      {
+        _id: row._id,
+        'call_queue.status': { $in: ['pending', 'held', 'needs_review', '', null] },
+        ...(adminPermission ? { 'voice_pipeline.do_not_call': { $ne: true }, close_outcome: { $nin: ['won', 'lost'] } } : {}),
+      },
       {
         $set: {
+          ...(adminPermission ? { call_permission: adminPermission, 'call_queue.route': 'ravi' } : {}),
           pipeline_stage: text(row.pipeline_stage) === 'calling' || text(row.pipeline_stage) === 'ready' ? row.pipeline_stage : 'new',
           'call_queue.status': 'approved',
           'call_queue.approved_by': actorId,
@@ -458,6 +514,7 @@ export async function decideSalesCallQueueService(id, body = {}, actorUser = nul
       { new: true },
     ).lean();
     if (!updated) return fail(409, 'This lead is already approved or not pending review.');
+    await permissionAudit();
     await recordAdminAudit({
       actorUserId: actorId,
       action: 'sales.call_queue.approve',
@@ -470,7 +527,7 @@ export async function decideSalesCallQueueService(id, body = {}, actorUser = nul
         timezone: tz,
         trigger: text(row.call_queue?.trigger),
         transcription_consent: true,
-        consent_source: 'admin_click',
+        consent_source: adminPermission ? 'admin' : (text(row.call_permission?.source) || 'saved_permission'),
       },
     });
     invalidateSyncCaches();
@@ -799,10 +856,46 @@ export async function listSalesCallQueueService() {
     item.recent_email_at = sent?.createdAt || null;
   }
   const paused = await import('./salesPipelineVersion.js').then((mod) => mod.readCallListPaused()).catch(() => '');
+  const teamRows = await EnterpriseInquiry.find({
+    $or: [
+      { source: { $in: ['landing_chat', 'direct_inquiry', 'campaign'] } },
+      { source: 'contact', campaign_id: { $nin: ['', null] } },
+    ],
+    close_outcome: { $nin: ['won', 'lost'] },
+    'call_queue.route': 'team',
+    'call_queue.status': { $in: ['pending', 'needs_review', 'held'] },
+  }).sort({ updatedAt: -1 }).limit(200).lean();
+  const listed = new Set([...rows, ...teamRows].map((row) => String(row._id)));
+  const clickers = await CampaignEvent.distinct('email', { kind: 'clicked' });
+  const extra = clickers.length
+    ? await EnterpriseInquiry.find({
+      email: { $in: clickers.map((email) => String(email || '').toLowerCase()).filter(Boolean) },
+      close_outcome: { $nin: ['won', 'lost'] },
+      $or: [
+        { source: { $in: ['landing_chat', 'direct_inquiry', 'campaign'] } },
+        { source: 'contact', campaign_id: { $nin: ['', null] } },
+      ],
+    }).sort({ updatedAt: -1 }).limit(200).lean()
+    : [];
+  for (const row of extra) {
+    if (listed.has(String(row._id))) continue;
+    const gate = await evaluateReadyToCallEligibility(row);
+    if (['closed_won', 'closed', 'do_not_call', 'test_record', 'paid_subscriber'].includes(gate.reason)) continue;
+    const phone = gate.phone || '';
+    const permPhone = normalizeE164(row.call_permission?.phone) || text(row.call_permission?.phone);
+    const permitted = Boolean(row.call_permission?.allowed && (!permPhone || permPhone === phone));
+    const teamReason = !phone ? 'No phone number is saved, so the team should follow up.' : !permitted ? 'No call permission is saved, so the team should follow up.' : '';
+    if (!teamReason) continue;
+    teamRows.push({ ...row, call_queue: { ...(row.call_queue || {}), hold_reason: teamReason } });
+    listed.add(String(row._id));
+  }
+  const teamPresented = await presentInquiries(teamRows);
+  const team = teamPresented.map((item, index) => ({ ...item, team_reason: text(teamRows[index]?.call_queue?.hold_reason) || 'The team should follow up.' }));
   return ok({
     items,
     paused,
     ravi: items,
+    team,
   });
 }
 

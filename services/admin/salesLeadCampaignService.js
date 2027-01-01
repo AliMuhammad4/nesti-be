@@ -145,6 +145,7 @@ export async function addSalesLeadToCampaignService(id, body = {}, actorUser = n
 const AUTO_ENROLL_CAMPAIGN_KEY = { agent: 'realtors', mortgage_broker: 'mortgage_brokers', lawyer: 'lawyers', client: 'clients' };
 
 export function autoEnrollCampaignKey(role) {
+  if (text(role).toLowerCase() === 'investor') return 'clients';
   return AUTO_ENROLL_CAMPAIGN_KEY[canonicalCampaignRole(role)] || '';
 }
 

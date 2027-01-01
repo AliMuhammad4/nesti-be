@@ -29,6 +29,10 @@ const HANDLED_EVENT_TYPES = new Set([
   'subscription_schedule.canceled',
   'invoice.paid',
   'invoice.payment_failed',
+  'charge.refunded',
+  'charge.dispute.created',
+  'charge.dispute.updated',
+  'charge.dispute.closed',
 ]);
 
 const STALE_PROCESSING_MS = 5 * 60 * 1000;
@@ -189,6 +193,10 @@ async function processStripeEvent(event) {
           const { reconcilePaidMembership } = await import('../services/campaign/renewalCampaign.js');
           await reconcilePaidMembership(userId);
         }
+        if (userId) {
+          const { syncLeadJoinedForUser } = await import('../services/campaign/leadSubscriptionSync.js');
+          await syncLeadJoinedForUser(userId);
+        }
       } catch (error) {
         logger.warn('Campaign payment backfill skipped', { error: error?.message });
       }
@@ -235,6 +243,18 @@ async function processStripeEvent(event) {
     case 'invoice.payment_failed':
       result = await updateInvoicePaymentState(event.data.object, 'failed', event.id, event.created);
       break;
+    case 'charge.refunded': {
+      const { recordChargeRefund } = await import('../services/campaign/campaignJourney.js');
+      result = await recordChargeRefund(event.data.object);
+      break;
+    }
+    case 'charge.dispute.created':
+    case 'charge.dispute.updated':
+    case 'charge.dispute.closed': {
+      const { recordDispute } = await import('../services/campaign/campaignJourney.js');
+      result = await recordDispute(event.data.object, { closed: event.type === 'charge.dispute.closed' });
+      break;
+    }
     default:
       return null;
   }
